@@ -4,17 +4,20 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"testing"
 
 	"rm2video/internal/adapters/fake"
 	"rm2video/internal/app"
+	"rm2video/internal/domain"
 	"rm2video/internal/ports"
 )
 
-// The fake chapter in pipeline_test.go makes 7 provider calls, in order:
-// keyframe sc1-sh1..sh3 ($0.04 each), speech for sc1-sh3 (~$0.00074),
-// keyframe sc1-sh4, animate sc1-sh4 (4s × $0.11 = $0.44), keyframe sc2-sh1.
-// About $0.641 in total.
+// The fake chapter in pipeline_test.go makes 7 paid provider calls, in
+// order: keyframe sc1-sh1..sh3 ($0.04 each), speech for sc1-sh3
+// (~$0.00074), keyframe sc1-sh4, animate sc1-sh4 (4s × $0.11 = $0.44),
+// keyframe sc2-sh1. About $0.641 in total. Before them come the fake LLM
+// steps bible and scenes, which are free; llm_steps_test.go prices them.
 
 // meter counts real provider calls, so a test can prove that a refused call
 // never reached the provider.
@@ -47,6 +50,73 @@ func (i meteredImages) Keyframe(ctx context.Context, req ports.KeyframeRequest) 
 		out.CostUSD = *i.billUSD
 	}
 	return out, err
+}
+
+// meteredAnalyzer and meteredWriter wrap the fake LLM steps. By default
+// they are free like the fakes; quoteUSD and bills give them a price, one
+// bill per attempt, the last one accepted unless err is set.
+type meteredAnalyzer struct {
+	fake.Analyzer
+	m        *meter
+	name     string // overrides Name, i.e. the analyzer's cache identity
+	quoteUSD float64
+	bills    []float64
+	err      error // returned together with the billed attempts
+}
+
+func attempts(bills []float64, failed bool) []ports.LLMAttempt {
+	out := make([]ports.LLMAttempt, len(bills))
+	for i, b := range bills {
+		out[i] = ports.LLMAttempt{CostUSD: b, Rejected: failed || i < len(bills)-1}
+	}
+	return out
+}
+
+func (a meteredAnalyzer) Name() string {
+	if a.name != "" {
+		return a.name
+	}
+	return a.Analyzer.Name()
+}
+
+func (a meteredAnalyzer) EstimateBible(context.Context, []domain.Chapter, domain.StoryBible) (float64, error) {
+	return a.quoteUSD, nil
+}
+
+func (a meteredAnalyzer) ExtractBible(ctx context.Context, chs []domain.Chapter, prev domain.StoryBible) (domain.StoryBible, ports.LLMCall, error) {
+	a.m.calls++
+	bible, call, err := a.Analyzer.ExtractBible(ctx, chs, prev)
+	if a.bills != nil {
+		call.Attempts = attempts(a.bills, a.err != nil)
+	}
+	if a.err != nil {
+		return domain.StoryBible{}, call, a.err
+	}
+	return bible, call, err
+}
+
+type meteredWriter struct {
+	fake.Screenwriter
+	m        *meter
+	quoteUSD float64
+	bills    []float64
+	got      *ports.ScenesRequest // if set, records the last request
+}
+
+func (w meteredWriter) EstimateScenes(context.Context, ports.ScenesRequest) (float64, error) {
+	return w.quoteUSD, nil
+}
+
+func (w meteredWriter) WriteScenes(ctx context.Context, req ports.ScenesRequest) ([]domain.Scene, ports.LLMCall, error) {
+	w.m.calls++
+	if w.got != nil {
+		*w.got = req
+	}
+	scenes, call, err := w.Screenwriter.WriteScenes(ctx, req)
+	if w.bills != nil {
+		call.Attempts = attempts(w.bills, false)
+	}
+	return scenes, call, err
 }
 
 type meteredVideo struct {
@@ -88,7 +158,7 @@ func TestRunChapterStopsBeforeExceedingBudget(t *testing.T) {
 		wantShot  string // refused shot; empty means the run succeeds
 		wantStep  string
 	}{
-		{name: "below the first call", maxUSD: 0.01, wantCalls: 0, wantShot: "demo-ch001-sc1-sh1", wantStep: "keyframe"},
+		{name: "below the first paid call", maxUSD: 0.01, wantCalls: 0, wantShot: "demo-ch001-sc1-sh1", wantStep: "keyframe"},
 		{name: "enough for keyframes, not the clip", maxUSD: 0.5, wantCalls: 5, wantShot: "demo-ch001-sc1-sh4", wantStep: "animate"},
 		{name: "enough for the chapter", maxUSD: 1, wantCalls: 7},
 	}
@@ -119,11 +189,23 @@ func TestRunChapterStopsBeforeExceedingBudget(t *testing.T) {
 			if got := res.Ledger.Total(); got > tc.maxUSD {
 				t.Errorf("spent $%.4f, limit $%.4f", got, tc.maxUSD)
 			}
-			if paid := len(res.Ledger.Entries) - res.Ledger.CacheHits(); paid != tc.wantCalls {
-				t.Errorf("ledger has %d paid entries, want one per call (%d)", paid, tc.wantCalls)
+			if paid := paidShotEntries(res.Ledger); paid != tc.wantCalls {
+				t.Errorf("ledger has %d paid shot entries, want one per call (%d)", paid, tc.wantCalls)
 			}
 		})
 	}
+}
+
+// paidShotEntries counts render calls in the ledger: not cached, and booked
+// against a shot rather than the chapter like the LLM steps.
+func paidShotEntries(l app.Ledger) int {
+	n := 0
+	for _, e := range l.Entries {
+		if !e.Cached && e.ShotID != "" {
+			n++
+		}
+	}
+	return n
 }
 
 func TestRunChapterRequiresPositiveBudget(t *testing.T) {
@@ -240,20 +322,28 @@ func TestInvalidReportedCostStopsTheRun(t *testing.T) {
 	}
 }
 
-// failingPut is a store whose writes fail, like a full disk.
+// failingPut is a store whose writes fail, like a full disk. Only keys with
+// the given prefix fail, so the free LLM steps before the first paid call
+// still get stored.
 type failingPut struct {
 	ports.AssetStore
-	err error
+	prefix string
+	err    error
 }
 
-func (f failingPut) Put(context.Context, string, []byte, string) error { return f.err }
+func (f failingPut) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	if strings.HasPrefix(key, f.prefix) {
+		return f.err
+	}
+	return f.AssetStore.Put(ctx, key, data, contentType)
+}
 
 // A paid call must show up in the ledger even if saving its result fails,
 // otherwise the money spent becomes invisible.
 func TestPaidCallIsRecordedWhenStoreFails(t *testing.T) {
 	errDisk := errors.New("disk full")
 	p, m := meteredPipeline(t, t.TempDir(), 1)
-	p.Store = failingPut{AssetStore: p.Store, err: errDisk}
+	p.Store = failingPut{AssetStore: p.Store, prefix: "keyframe/", err: errDisk}
 	res, err := p.RunChapter(context.Background(), project(), 1)
 	if !errors.Is(err, errDisk) {
 		t.Fatalf("want the store error, got %v", err)

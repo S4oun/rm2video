@@ -92,8 +92,8 @@ func TestChapterStepAttemptsReachRunRecord(t *testing.T) {
 		wantRej  []bool
 		wantCost float64
 	}{
-		{"accepted on the second try", retried([]float64{0.01, 0.02}, true, nil), nil, []bool{true, false}, 0.03},
-		{"gave up after paying", retried([]float64{0.01, 0.01, 0.01}, false, errGaveUp), errGaveUp, []bool{true, true, true}, 0.03},
+		{"accepted on the second try", gen(tries(0.01, 0.02), nil), nil, []bool{true, false}, 0.03},
+		{"gave up after paying", gen(tries(0.01, 0.01, 0.01), errGaveUp), errGaveUp, []bool{true, true, true}, 0.03},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

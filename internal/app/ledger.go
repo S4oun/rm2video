@@ -19,6 +19,10 @@ type LedgerEntry struct {
 	// Rejected marks a response that was paid for but not used: it failed
 	// validation, was refused, or the call failed after it.
 	Rejected bool `json:"rejected,omitempty"`
+	// Estimated marks a cost the provider did not report, e.g. a paid
+	// response that could not be read, or an invalid reported cost; CostUSD
+	// is then an upper bound (docs/adr/0008-llm-adapters.md).
+	Estimated bool `json:"estimated,omitempty"`
 	// Key is the asset the step produced, tried to produce, or read from
 	// the cache. It ties money to an asset, so a shot that reuses a cached
 	// asset keeps the price paid for it (docs/adr/0013-run-journal.md).

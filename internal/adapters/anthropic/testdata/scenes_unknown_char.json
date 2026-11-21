@@ -1,0 +1,41 @@
+[
+  {
+    "id": "demo-ch001-sc1",
+    "chapter_id": "demo-ch001",
+    "summary": "Рен ждёт Аки у дома, и они идут в школу.",
+    "shots": [
+      {
+        "id": "demo-ch001-sc1-sh1",
+        "scene_id": "demo-ch001-sc1",
+        "order": 1,
+        "duration_sec": 3,
+        "tier": "T1",
+        "camera": "wide establishing",
+        "characters": [],
+        "location_id": "loc-1",
+        "action": "Пустая утренняя улица в мягком свете.",
+        "dialogue": [{ "character_id": "", "text": "Утро было тихим." }],
+        "mood": "спокойствие",
+        "status": "planned",
+        "take": 0,
+        "cost_usd": 0
+      },
+      {
+        "id": "demo-ch001-sc1-sh2",
+        "scene_id": "demo-ch001-sc1",
+        "order": 2,
+        "duration_sec": 4,
+        "tier": "T2",
+        "camera": "medium two-shot",
+        "characters": ["char-1", "char-3"],
+        "location_id": "loc-1",
+        "action": "Аки выбегает из дома, Рен ждёт у калитки.",
+        "dialogue": [{ "character_id": "char-2", "text": "Ты опять опоздала, Аки." }],
+        "mood": "лёгкий упрёк",
+        "status": "planned",
+        "take": 0,
+        "cost_usd": 0
+      }
+    ]
+  }
+]

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"rm2video/internal/adapters/fake"
@@ -128,7 +129,7 @@ type journalSpy struct {
 	seen    *[]ports.RunRecord
 }
 
-func (a journalSpy) ExtractBible(ctx context.Context, chs []domain.Chapter, prev domain.StoryBible) (domain.StoryBible, error) {
+func (a journalSpy) ExtractBible(ctx context.Context, chs []domain.Chapter, prev domain.StoryBible) (domain.StoryBible, ports.LLMCall, error) {
 	recs, err := a.journal.Runs(ctx, project().ID)
 	if err != nil {
 		a.t.Error(err)
@@ -198,8 +199,10 @@ func TestCrashedRunKeepsWhatItPaid(t *testing.T) {
 		t.Errorf("outcome %q, want %q", rec.Outcome, ports.RunUnfinished)
 	}
 	l := ledgerOf(t, rec)
-	if paid := len(l.Entries) - l.CacheHits(); paid != 2 {
-		t.Errorf("want the 2 keyframes paid before the crash on disk, got %d paid entries", paid)
+	// The free fake LLM steps come first and are on record too; the paid
+	// render calls are the two keyframes before the crash.
+	if paid := paidShotEntries(l); paid != 2 {
+		t.Errorf("want the 2 keyframes paid before the crash on disk, got %d paid shot entries", paid)
 	}
 	if want := 2 * fake.KeyframeUSD; math.Abs(rec.SpentUSD-want) > 1e-9 || math.Abs(l.Total()-want) > 1e-9 {
 		t.Errorf("record spent $%.4f, ledger $%.4f, want $%.4f", rec.SpentUSD, l.Total(), want)
@@ -321,15 +324,17 @@ func (j failingJournal) UpdateRun(ctx context.Context, rec ports.RunRecord) erro
 // does not start, and one that cannot record a payment stops.
 func TestRunStopsWhenJournalFails(t *testing.T) {
 	errDisk := errors.New("disk full")
+	// With "update fails" the first booked call is the LLM bible step, so
+	// the run stops right after it: no render call is made.
 	tests := []struct {
-		name      string
-		journal   func(ports.RunJournal) ports.RunJournal
-		wantErr   error
-		wantCalls int
+		name         string
+		journal      func(ports.RunJournal) ports.RunJournal
+		wantErr      error
+		wantAnalyzed bool
 	}{
-		{"no journal", func(ports.RunJournal) ports.RunJournal { return nil }, app.ErrNoRunJournal, 0},
-		{"start fails", func(j ports.RunJournal) ports.RunJournal { return failingJournal{RunJournal: j, startErr: errDisk} }, errDisk, 0},
-		{"update fails", func(j ports.RunJournal) ports.RunJournal { return failingJournal{RunJournal: j, updateErr: errDisk} }, errDisk, 1},
+		{"no journal", func(ports.RunJournal) ports.RunJournal { return nil }, app.ErrNoRunJournal, false},
+		{"start fails", func(j ports.RunJournal) ports.RunJournal { return failingJournal{RunJournal: j, startErr: errDisk} }, errDisk, false},
+		{"update fails", func(j ports.RunJournal) ports.RunJournal { return failingJournal{RunJournal: j, updateErr: errDisk} }, errDisk, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -342,20 +347,26 @@ func TestRunStopsWhenJournalFails(t *testing.T) {
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("want %v, got %v", tc.wantErr, err)
 			}
-			if m.calls != tc.wantCalls {
-				t.Errorf("provider calls = %d, want %d", m.calls, tc.wantCalls)
+			if m.calls != 0 {
+				t.Errorf("render calls = %d, want 0", m.calls)
 			}
-			if analyzed != (tc.wantCalls > 0) {
-				t.Errorf("analyzer called = %v", analyzed)
+			if analyzed != tc.wantAnalyzed {
+				t.Errorf("analyzer called = %v, want %v", analyzed, tc.wantAnalyzed)
 			}
 		})
 	}
 }
 
-// crashingPut is a store that dies while writing an asset.
+// crashingPut is a store that dies while writing a keyframe. The free fake
+// LLM steps before it are stored normally.
 type crashingPut struct{ ports.AssetStore }
 
-func (crashingPut) Put(context.Context, string, []byte, string) error { panic("killed while storing") }
+func (c crashingPut) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	if strings.HasPrefix(key, "keyframe/") {
+		panic("killed while storing")
+	}
+	return c.AssetStore.Put(ctx, key, data, contentType)
+}
 
 // The payment is on disk before the asset: a process killed while storing
 // it must not leave a paid asset that later runs treat as free.
@@ -377,8 +388,15 @@ func TestPaymentIsRecordedBeforeAssetIsStored(t *testing.T) {
 	if len(recs) != 1 || recs[0].SpentUSD != fake.KeyframeUSD {
 		t.Fatalf("want the paid keyframe on record, got %+v", recs)
 	}
-	if l := ledgerOf(t, recs[0]); len(l.Entries) != 1 || l.Entries[0].Key == "" {
-		t.Errorf("want one paid entry with its asset key, got %+v", l.Entries)
+	l := ledgerOf(t, recs[0])
+	var keyframes []app.LedgerEntry
+	for _, e := range l.Entries {
+		if e.Step == "keyframe" {
+			keyframes = append(keyframes, e)
+		}
+	}
+	if len(keyframes) != 1 || keyframes[0].Key == "" || keyframes[0].Cached {
+		t.Errorf("want one paid keyframe entry with its asset key, got %+v", l.Entries)
 	}
 }
 
@@ -448,5 +466,99 @@ func TestUnreadableLedgerStopsTheRun(t *testing.T) {
 	}
 	if recs := records(t, p); len(recs) != 1 {
 		t.Errorf("want no new record, got %d records", len(recs))
+	}
+}
+
+// 0.4 on top of 0.12: the LLM steps of a run land in its saved record with
+// every attempt numbered and booked to the chapter, and a rerun from the
+// cache pays nothing for them.
+func TestLLMAttemptsReachTheSavedRunRecord(t *testing.T) {
+	root := t.TempDir()
+	ctx := context.Background()
+	llm := func(p *app.Pipeline) *meter {
+		m := &meter{}
+		p.Analyzer = meteredAnalyzer{m: m, quoteUSD: 0.05, bills: []float64{0.01, 0.02}}
+		p.Writer = meteredWriter{m: m, quoteUSD: 0.05, bills: []float64{0.03}}
+		return m
+	}
+
+	first := newPipeline(t, root)
+	llm(first)
+	if _, err := first.RunChapter(ctx, project(), 1); err != nil {
+		t.Fatal(err)
+	}
+	recs := records(t, first)
+	if len(recs) != 1 {
+		t.Fatalf("want one run record, got %d", len(recs))
+	}
+	type row struct {
+		step     string
+		attempt  int
+		cost     float64
+		rejected bool
+	}
+	want := []row{{app.StepBible, 1, 0.01, true}, {app.StepBible, 2, 0.02, false}, {app.StepScenes, 1, 0.03, false}}
+	var got []row
+	for _, e := range ledgerOf(t, recs[0]).Entries {
+		if e.ChapterID == "" {
+			continue
+		}
+		if e.ShotID != "" || e.Key == "" || e.Cached {
+			t.Errorf("LLM entry on record %+v, want a paid chapter entry with its asset key", e)
+		}
+		got = append(got, row{e.Step, e.Attempt, e.CostUSD, e.Rejected})
+	}
+	if len(got) != len(want) {
+		t.Fatalf("LLM entries on record %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i].step != want[i].step || got[i].attempt != want[i].attempt ||
+			got[i].rejected != want[i].rejected || math.Abs(got[i].cost-want[i].cost) > 1e-12 {
+			t.Errorf("record entry %d: %+v, want %+v", i, got[i], want[i])
+		}
+	}
+
+	again := newPipeline(t, root)
+	m := llm(again)
+	res, err := again.RunChapter(ctx, project(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.calls != 0 || res.Ledger.Total() != 0 {
+		t.Fatalf("rerun made %d LLM calls and spent $%v, want neither", m.calls, res.Ledger.Total())
+	}
+	recs = records(t, again)
+	if len(recs) != 2 || recs[1].SpentUSD != 0 {
+		t.Fatalf("want a second, free run on record, got %+v", recs)
+	}
+	for _, step := range []string{app.StepBible, app.StepScenes} {
+		if !hasChapterStep(ledgerOf(t, recs[1]), step, "demo-ch001") {
+			t.Errorf("second record has no cached %s entry", step)
+		}
+	}
+	if _, calls := ledgerOf(t, recs[1]).FirstTry(app.StepBible, app.StepScenes); calls != 0 {
+		t.Errorf("second record counts %d LLM calls, want 0", calls)
+	}
+}
+
+// An empty chapter, e.g. a heading with no text after it, is refused before
+// the run starts: no provider is called, nothing is billed, no record.
+func TestEmptyChapterReachesNoProvider(t *testing.T) {
+	for _, text := range []string{"", "  \n\n "} {
+		p, m := meteredPipeline(t, t.TempDir(), 10)
+		analyzed := false
+		p.Analyzer = spyAnalyzer{called: &analyzed}
+		proj := project()
+		proj.Chapters[0].Text = text
+		res, err := p.RunChapter(context.Background(), proj, 1)
+		if !errors.Is(err, domain.ErrEmptyChapter) {
+			t.Errorf("text %q: want ErrEmptyChapter, got %v", text, err)
+		}
+		if analyzed || m.calls != 0 || len(res.Ledger.Entries) != 0 {
+			t.Errorf("text %q: a provider was reached", text)
+		}
+		if recs := records(t, p); len(recs) != 0 || res.RunID != "" {
+			t.Errorf("text %q: an empty chapter must leave no run record, got %+v", text, recs)
+		}
 	}
 }
