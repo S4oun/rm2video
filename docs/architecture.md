@@ -19,7 +19,7 @@ flowchart LR
 
 | Слой | Что лежит | Может импортировать |
 |---|---|---|
-| `domain` | Project, StoryBible, Scene, Shot, статусы, уровни рендера, валидация | только stdlib |
+| `domain` | Project, права на исходник, StoryBible, Scene, Shot, статусы, уровни рендера, валидация | только stdlib |
 | `ports` | Интерфейсы: StoryAnalyzer, Screenwriter, ImageGenerator, VideoProvider, SpeechSynth, AssetStore, ProjectRepository | `domain` |
 | `app` | Pipeline, кэш генераций, Ledger, VideoRouter | `domain`, `ports` |
 | `ingest` | Нарезка ранобе на главы (позже — CBZ/PDF манги) | `domain` |
@@ -32,7 +32,9 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-  A[Глава] --> B[StoryAnalyzer → Story Bible]
+  A[Глава] --> P{Проект валиден,<br/>права заявлены?}
+  P -- нет --> X
+  P -- да --> B[StoryAnalyzer → Story Bible]
   B --> C{Bible валидна?}
   C -- нет --> X[ошибка]
   C -- да --> D[Screenwriter → сцены и кадры]
@@ -49,6 +51,8 @@ flowchart TD
   K --> L
   L --> M[Сохранить сцены и Ledger]
 ```
+
+Проект валидируется до первого обращения к провайдеру. У проекта должно быть заявлено основание, по которому исходник можно адаптировать: `Project.Rights` = `own`, `licensed` или `public_domain`. Значения по умолчанию нет, в CLI это обязательный флаг `-rights`. Без него запуск завершается с `ErrRightsRequired`, и текст не уходит даже в StoryAnalyzer ([ADR-0007](adr/0007-project-rights.md)).
 
 Каждая генерация проходит через `Pipeline.cached`:
 

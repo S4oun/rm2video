@@ -30,9 +30,17 @@ jobs:
         run: go test -race ./...
       - name: demo run is idempotent
         run: |
-          go run ./cmd/rm2v -in testdata/demo.txt -out out > first.json
-          go run ./cmd/rm2v -in testdata/demo.txt -out out > second.json
+          go run ./cmd/rm2v -in testdata/demo.txt -rights own -out out > first.json
+          go run ./cmd/rm2v -in testdata/demo.txt -rights own -out out > second.json
           python3 -c "import json; s=json.load(open('second.json')); assert s['spent_usd']==0 and s['cache_hits']==s['steps'], s"
+      # -rights has no default (docs/adr/0007-project-rights.md): a run
+      # without it must fail before anything is written or sent.
+      - name: run without -rights is refused
+        run: |
+          if go run ./cmd/rm2v -in testdata/demo.txt -out no-rights; then
+            echo "rm2v ran without -rights"; exit 1
+          fi
+          test ! -e no-rights/projects
 
   python:
     runs-on: ubuntu-latest
