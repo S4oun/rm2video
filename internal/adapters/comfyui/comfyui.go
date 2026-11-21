@@ -118,6 +118,10 @@ func New(cfg Config) (*Client, error) {
 	// sha256 writes never fail.
 	_, _ = fmt.Fprintf(h, "%s|%dx%d|%s|%s|%s", cfg.Checkpoint, cfg.SheetWidth, cfg.SheetHeight,
 		promptVersion, sheetLead, negativePrompt)
+	for _, a := range []domain.AspectRatio{domain.AspectVertical, domain.AspectHorizontal, domain.AspectSquare} {
+		w, hh, _ := keyframeSize(a)
+		_, _ = fmt.Fprintf(h, "|%s=%dx%d", a, w, hh)
+	}
 	for _, name := range []string{wfSheet, wfKeyframe, wfKeyframeRef} {
 		raw, err := c.loadTemplate(name)
 		if err != nil {

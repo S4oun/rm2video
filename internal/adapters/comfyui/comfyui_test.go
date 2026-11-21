@@ -40,6 +40,9 @@ type comfy struct {
 	deleted []string // prompt ids removed from the queue
 	image   []byte
 	delay   map[string]time.Duration // per route, before answering
+	// onHistory runs on every /history poll, after /prompt has answered,
+	// so a test can cancel at a known point instead of racing a deadline.
+	onHistory func()
 }
 
 func newComfy(t *testing.T, script map[string][]reply) (*comfy, *httptest.Server) {
@@ -62,6 +65,9 @@ func (c *comfy) serve(w http.ResponseWriter, r *http.Request) {
 	defer c.mu.Unlock()
 	n := c.calls[route]
 	c.calls[route]++
+	if route == "/history" && c.onHistory != nil {
+		c.onHistory()
+	}
 
 	switch route {
 	case "/prompt":
@@ -334,7 +340,7 @@ func TestErrors(t *testing.T) {
 		{
 			name:        "never finishes",
 			script:      func(s map[string][]reply) { s["/history"] = []reply{{file: "history_pending.json"}} },
-			timeout:     30 * time.Millisecond,
+			timeout:     300 * time.Millisecond, // ample for /prompt to answer first
 			want:        ErrTimeout,
 			wantPrompts: 1,
 		},
@@ -387,11 +393,12 @@ func TestCancelledContextStopsWaiting(t *testing.T) {
 	s["/history"] = []reply{{file: "history_pending.json"}}
 	fc, srv := newComfy(t, s)
 	c := newClient(t, srv.URL)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	fc.onHistory = cancel // the prompt is queued by now
 	_, err := c.CharacterSheet(ctx, ports.CharacterSheetRequest{Appearance: "a"})
-	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrTimeout) {
-		t.Fatalf("the caller's deadline is not the adapter's timeout: got %v", err)
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrTimeout) {
+		t.Fatalf("the caller's cancel is not the adapter's timeout: got %v", err)
 	}
 	if len(fc.deleted) != 1 || fc.deleted[0] != "5d2c7f0e-9a41-4c8e-b3a2-1f0e6d9c4b17" {
 		t.Errorf("an abandoned prompt must leave the queue, deleted %v", fc.deleted)
@@ -421,8 +428,8 @@ func TestRequestTimeoutIsNotWorkflowTimeout(t *testing.T) {
 		cfg.Attempts = 1
 	})
 	_, err := c.CharacterSheet(context.Background(), ports.CharacterSheetRequest{Appearance: "a"})
-	if err == nil || errors.Is(err, ErrTimeout) {
-		t.Fatalf("want a request error that is not ErrTimeout, got %v", err)
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrTimeout) || !strings.Contains(err.Error(), "download image") {
+		t.Fatalf("want the download's own timeout, not ErrTimeout, got %v", err)
 	}
 }
 
