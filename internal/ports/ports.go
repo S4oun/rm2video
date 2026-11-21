@@ -21,6 +21,11 @@ type Generated struct {
 	ContentType string
 	Provider    string  // e.g. "fake", "seedance-2.5", "kling-4.0"
 	CostUSD     float64 // what this single call cost
+	// Estimated means CostUSD is an upper bound, not a bill: the call failed
+	// after the provider may have done and billed the work (a timeout, a
+	// cut-off or unusable answer). An adapter returns such a Generated
+	// together with the error, so the money is booked rather than lost.
+	Estimated bool
 }
 
 // LLMAttempt is one billed model response within an LLM call.
@@ -75,7 +80,9 @@ type Screenwriter interface {
 	WriteScenes(ctx context.Context, req ScenesRequest) ([]domain.Scene, LLMCall, error)
 }
 
-// KeyframeRequest asks for one still image of a shot.
+// KeyframeRequest asks for one still image of a shot. Shot.DurationSec and
+// the line timings are zero: a still does not depend on them, and keeping
+// them out of the request keeps them out of the keyframe cache key.
 type KeyframeRequest struct {
 	Shot       domain.Shot
 	Characters []domain.Character // resolved from the bible, with ref images
@@ -111,15 +118,32 @@ type VideoProvider interface {
 
 // SpeechRequest asks for one spoken line.
 type SpeechRequest struct {
-	VoiceID string
+	// Voice is the provider voice the project cast for the speaker
+	// (domain.VoiceCast). Empty means nobody was cast: the adapter uses
+	// its default for Speaker or fails if it has none.
+	Voice string
+	// Speaker is the character id, empty for the narrator. Adapters use it
+	// to pick a stable default voice.
+	Speaker string
 	Text    string
 	Mood    string
 }
 
-// SpeechSynth is a TTS backend.
+// SpeechSynth is a TTS backend. Speech is generated before the keyframe and
+// the clip: the length of a shot's audio fixes the shot's duration
+// (docs/adr/0009-voice-first.md).
 type SpeechSynth interface {
+	// Name identifies the provider and its output format. It is part of
+	// the speech cache key, so switching providers does not serve audio
+	// made by the previous one.
+	Name() string
 	EstimateSpeak(ctx context.Context, req SpeechRequest) (float64, error)
 	Speak(ctx context.Context, req SpeechRequest) (Generated, error)
+	// Duration returns the length in seconds of audio that Speak returned.
+	// It is pure: no I/O, the same bytes always give the same length. The
+	// pipeline calls it on fresh and on cached audio alike, so a rerun
+	// fixes the same duration and hits the same animation cache key.
+	Duration(audio []byte) (float64, error)
 }
 
 // AssetStore keeps binaries by content-addressed key.

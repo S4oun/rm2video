@@ -26,9 +26,6 @@ var (
 	ErrInvalidTarget = errors.New("target duration must be a finite number of seconds, zero or more")
 )
 
-// NarratorVoice is used for lines without a speaker.
-const NarratorVoice = "narrator"
-
 // Pipeline runs one chapter through every stage. Fields are ports, so any
 // stage can be swapped for a real provider or a fake without touching logic.
 type Pipeline struct {
@@ -43,7 +40,16 @@ type Pipeline struct {
 
 	// TargetSec is the intended video length of one chapter in seconds,
 	// passed to the screenwriter (60 in phase 0). Zero means no target.
+	// Once every shot is voiced, a chapter that runs past it by more than
+	// domain.RuntimeTolerance is not drawn or animated, unless
+	// AcceptLength is set (docs/adr/0009-voice-first.md).
 	TargetSec float64
+
+	// AcceptLength renders a chapter that voices longer than TargetSec
+	// allows. It is the way out of ErrOverTarget: it is part of no cache
+	// key, so the rerun takes the script and the speech from the cache and
+	// pays only for the pictures.
+	AcceptLength bool
 
 	// MaxUSD caps what one RunChapter call may spend on providers. It must
 	// be positive: there is no unlimited mode. Cache hits cost nothing and
@@ -64,6 +70,9 @@ type Result struct {
 	Scenes  []domain.Scene
 	Ledger  Ledger
 	RunID   string // the run's record in Pipeline.Runs; empty if none was made
+	// Runtime is the chapter's length against TargetSec, known once every
+	// shot is voiced.
+	Runtime domain.Runtime
 }
 
 // runState is what one RunChapter call accumulates while rendering.
@@ -118,8 +127,15 @@ type attempt struct {
 	estimated bool // the real bill is unknown; costUSD is an upper bound
 }
 
-// single wraps a provider that answers with one response per call.
-func single(out ports.Generated, err error) (outcome, error) { return outcome{Generated: out}, err }
+// single wraps a provider that answers with one response per call. A
+// failed call that may have been billed (Generated.Estimated) is booked as
+// one rejected attempt at its estimate.
+func single(out ports.Generated, err error) (outcome, error) {
+	if out.Estimated {
+		return outcome{Generated: out, attempts: []attempt{{costUSD: out.CostUSD, estimated: true}}}, err
+	}
+	return outcome{Generated: out}, err
+}
 
 // RunChapter extracts the bible, writes scenes and renders every shot.
 // Running it twice with the same inputs and store generates nothing new:
@@ -200,22 +216,39 @@ func (p *Pipeline) runChapter(
 		return Result{Ledger: run.ledger}, fmt.Errorf("screenwriter output: %w", err)
 	}
 
+	// Every shot is voiced before any is drawn: speech fixes the durations,
+	// and a chapter that runs over its target stops here, before the
+	// expensive steps (docs/adr/0009-voice-first.md).
+	for i := range scenes {
+		for j := range scenes[i].Shots {
+			if err := p.voice(ctx, run, proj.Voices, &scenes[i].Shots[j]); err != nil {
+				return Result{Ledger: run.ledger}, fmt.Errorf("voice shot %s: %w", scenes[i].Shots[j].ID, err)
+			}
+		}
+	}
+	runtime := domain.ChapterRuntime(scenes, p.TargetSec)
+	if err := runtime.Check(); err != nil && !p.AcceptLength {
+		// Like any stopped run, nothing is saved (docs/adr/0013-run-journal.md);
+		// the script and the speech stay in the cache for a rerun with
+		// AcceptLength.
+		return Result{Ledger: run.ledger, Runtime: runtime}, err
+	}
 	for i := range scenes {
 		for j := range scenes[i].Shots {
 			if err := p.renderShot(ctx, run, proj.Bible, &scenes[i].Shots[j]); err != nil {
-				return Result{Ledger: run.ledger}, fmt.Errorf("render shot %s: %w", scenes[i].Shots[j].ID, err)
+				return Result{Ledger: run.ledger, Runtime: runtime}, fmt.Errorf("render shot %s: %w", scenes[i].Shots[j].ID, err)
 			}
 		}
 	}
 	run.chargeShots(scenes)
 
 	if err := p.Repo.SaveProject(ctx, proj); err != nil {
-		return Result{Ledger: run.ledger}, fmt.Errorf("save project: %w", err)
+		return Result{Ledger: run.ledger, Runtime: runtime}, fmt.Errorf("save project: %w", err)
 	}
 	if err := p.Repo.SaveScenes(ctx, proj.ID, index, scenes); err != nil {
-		return Result{Ledger: run.ledger}, fmt.Errorf("save scenes: %w", err)
+		return Result{Ledger: run.ledger, Runtime: runtime}, fmt.Errorf("save scenes: %w", err)
 	}
-	return Result{Project: proj, Scenes: scenes, Ledger: run.ledger}, nil
+	return Result{Project: proj, Scenes: scenes, Ledger: run.ledger, Runtime: runtime}, nil
 }
 
 // LLM steps of a chapter, as they appear in the ledger.
@@ -318,7 +351,11 @@ func decodeStrict(data []byte, v any) error {
 	return nil
 }
 
+// renderShot makes the keyframe and, for T2/T3, the clip of a voiced shot:
+// the clip is made for the duration its speech fixed.
 func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.StoryBible, s *domain.Shot) error {
+	// Taken after voicing, so the duration from speech is part of the clip
+	// key. The keyframe key leaves it out (keyframeFingerprint).
 	fp := fingerprint(*s)
 	var keyframe []byte
 
@@ -338,7 +375,7 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 			c, _ := bible.Character(id) // existence checked by Shot.Validate
 			chars = append(chars, c)
 		}
-		req := ports.KeyframeRequest{Shot: fp, Characters: chars, Style: p.Style}
+		req := ports.KeyframeRequest{Shot: keyframeFingerprint(fp), Characters: chars, Style: p.Style}
 		data, key, err := p.cached(ctx, run, forShot(s), "keyframe", req, generation{
 			estimate: func() (float64, error) { return p.Images.EstimateKeyframe(ctx, req) },
 			call:     func() (outcome, error) { return single(p.Images.Keyframe(ctx, req)) },
@@ -353,46 +390,62 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 		return err
 	}
 
-	if s.Tier.NeedsVideoModel() {
-		prov, err := p.Video.Pick(s.Tier)
-		if err != nil {
-			return err
+	if !s.Tier.NeedsVideoModel() {
+		return nil
+	}
+	prov, err := p.Video.Pick(s.Tier)
+	if err != nil {
+		return err
+	}
+	req := ports.AnimateRequest{Shot: fp, Keyframe: keyframe, WithAudio: s.Tier == domain.TierHero}
+	keyMaterial := struct {
+		Provider string
+		Shot     domain.Shot
+		Keyframe string
+	}{prov.Name(), fp, sum(keyframe)}
+	_, key, err := p.cached(ctx, run, forShot(s), "animate", keyMaterial, generation{
+		estimate: func() (float64, error) { return prov.EstimateAnimate(ctx, req) },
+		call:     func() (outcome, error) { return single(prov.Animate(ctx, req)) },
+	})
+	if err != nil {
+		return err
+	}
+	s.Assets = append(s.Assets, domain.AssetRef{Kind: domain.AssetClip, Key: key})
+	return s.Transition(domain.ShotAnimated)
+}
+
+// voice speaks every line of the shot in the voice the project cast and
+// fixes the shot's timing from the audio. The length is read from the audio
+// bytes on cache hits as well, so a rerun fixes the same duration and the
+// clip stays cached. The i-th speech asset of the shot is the i-th line,
+// which also names it in Line.AudioKey.
+func (p *Pipeline) voice(ctx context.Context, run *runState, cast domain.VoiceCast, s *domain.Shot) error {
+	audio := make([]domain.LineAudio, 0, len(s.Dialogue))
+	for i, line := range s.Dialogue {
+		req := ports.SpeechRequest{
+			Voice: cast.Voice(line.CharacterID), Speaker: line.CharacterID, Text: line.Text, Mood: s.Mood,
 		}
-		req := ports.AnimateRequest{Shot: fp, Keyframe: keyframe, WithAudio: s.Tier == domain.TierHero}
+		// Take is in the key, so a rejected shot is voiced anew as well.
 		keyMaterial := struct {
 			Provider string
-			Shot     domain.Shot
-			Keyframe string
-		}{prov.Name(), fp, sum(keyframe)}
-		_, key, err := p.cached(ctx, run, forShot(s), "animate", keyMaterial, generation{
-			estimate: func() (float64, error) { return prov.EstimateAnimate(ctx, req) },
-			call:     func() (outcome, error) { return single(prov.Animate(ctx, req)) },
-		})
-		if err != nil {
-			return err
-		}
-		s.Assets = append(s.Assets, domain.AssetRef{Kind: domain.AssetClip, Key: key})
-		if err := s.Transition(domain.ShotAnimated); err != nil {
-			return err
-		}
-	}
-
-	for _, line := range s.Dialogue {
-		voice := NarratorVoice
-		if c, ok := bible.Character(line.CharacterID); ok && c.VoiceID != "" {
-			voice = c.VoiceID
-		}
-		req := ports.SpeechRequest{VoiceID: voice, Text: line.Text, Mood: s.Mood}
-		_, key, err := p.cached(ctx, run, forShot(s), "speech", req, generation{
+			Take     int
+			Request  ports.SpeechRequest
+		}{p.Speech.Name(), s.Take, req}
+		data, key, err := p.cached(ctx, run, forShot(s), "speech", keyMaterial, generation{
 			estimate: func() (float64, error) { return p.Speech.EstimateSpeak(ctx, req) },
 			call:     func() (outcome, error) { return single(p.Speech.Speak(ctx, req)) },
 		})
 		if err != nil {
 			return err
 		}
+		sec, err := p.Speech.Duration(data)
+		if err != nil {
+			return fmt.Errorf("speech: %s: line %d: audio length: %w", p.Speech.Name(), i+1, err)
+		}
+		audio = append(audio, domain.LineAudio{Key: key, DurationSec: sec})
 		s.Assets = append(s.Assets, domain.AssetRef{Kind: domain.AssetSpeech, Key: key})
 	}
-	return s.Transition(domain.ShotVoiced)
+	return s.MarkVoiced(audio)
 }
 
 // costTarget is what a generation is booked against: a shot, or a whole
@@ -544,13 +597,28 @@ func (p *Pipeline) cached(
 	return out.Data, key, nil
 }
 
-// fingerprint is the part of a shot that affects generation. Status, assets
-// and cost change during rendering and must not change cache keys.
+// fingerprint is the part of a shot that affects generation. Status, assets,
+// cost and per-line audio change during rendering and must not change cache
+// keys; the shot duration fixed from speech stays in.
 func fingerprint(s domain.Shot) domain.Shot {
 	s.Status = ""
 	s.Assets = nil
 	s.CostUSD = 0
+	lines := make([]domain.Line, len(s.Dialogue))
+	for i, l := range s.Dialogue {
+		lines[i] = domain.Line{CharacterID: l.CharacterID, Text: l.Text}
+	}
+	if s.Dialogue != nil {
+		s.Dialogue = lines
+	}
 	return s
+}
+
+// keyframeFingerprint leaves the duration out as well: a still does not
+// depend on it, so a recast voice of another length does not redraw it.
+func keyframeFingerprint(fp domain.Shot) domain.Shot {
+	fp.DurationSec = 0
+	return fp
 }
 
 func firstAsset(s domain.Shot, kind domain.AssetKind) (domain.AssetRef, bool) {

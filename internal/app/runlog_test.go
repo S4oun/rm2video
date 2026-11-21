@@ -63,10 +63,12 @@ func TestRunJournalRecordsOutcome(t *testing.T) {
 	}{
 		{name: "success", maxUSD: 1, wantOutcome: ports.RunSucceeded, wantSpent: true},
 		{name: "budget stop", maxUSD: 0.5, wantOutcome: ports.RunBudgetExceeded, wantErr: app.ErrBudgetExceeded, wantSpent: true},
-		{name: "provider error", maxUSD: 1, imagesErr: errProvider, wantOutcome: ports.RunFailed, wantErr: errProvider},
+		// The chapter is voiced before the first keyframe fails (ADR-0009),
+		// so a run stopped there has paid for its speech.
+		{name: "provider error", maxUSD: 1, imagesErr: errProvider, wantOutcome: ports.RunFailed, wantErr: errProvider, wantSpent: true},
 		{
 			name: "canceled", maxUSD: 1, imagesErr: fmt.Errorf("request: %w", context.Canceled),
-			wantOutcome: ports.RunCanceled, wantErr: context.Canceled,
+			wantOutcome: ports.RunCanceled, wantErr: context.Canceled, wantSpent: true,
 		},
 	}
 	for _, tc := range tests {
@@ -179,8 +181,8 @@ func (i crashingImages) Keyframe(ctx context.Context, req ports.KeyframeRequest)
 // A run that dies mid-way stays on record as unfinished, with every call it
 // paid for before dying.
 func TestCrashedRunKeepsWhatItPaid(t *testing.T) {
-	p, m := meteredPipeline(t, t.TempDir(), 1)
-	p.Images = crashingImages{m: m, crashAt: 3}
+	p, _ := meteredPipeline(t, t.TempDir(), 1)
+	p.Images = crashingImages{m: &meter{}, crashAt: 3}
 	func() {
 		defer func() {
 			if recover() == nil {
@@ -200,11 +202,12 @@ func TestCrashedRunKeepsWhatItPaid(t *testing.T) {
 	}
 	l := ledgerOf(t, rec)
 	// The free fake LLM steps come first and are on record too; the paid
-	// render calls are the two keyframes before the crash.
-	if paid := paidShotEntries(l); paid != 2 {
-		t.Errorf("want the 2 keyframes paid before the crash on disk, got %d paid shot entries", paid)
+	// render calls are the speech of the chapter (ADR-0009) and the two
+	// keyframes before the crash.
+	if paid := paidShotEntries(l); paid != 3 {
+		t.Errorf("want the speech and 2 keyframes paid before the crash on disk, got %d paid shot entries", paid)
 	}
-	if want := 2 * fake.KeyframeUSD; math.Abs(rec.SpentUSD-want) > 1e-9 || math.Abs(l.Total()-want) > 1e-9 {
+	if want := 2*fake.KeyframeUSD + stepSpend(l, "speech"); math.Abs(rec.SpentUSD-want) > 1e-9 || math.Abs(l.Total()-want) > 1e-9 {
 		t.Errorf("record spent $%.4f, ledger $%.4f, want $%.4f", rec.SpentUSD, l.Total(), want)
 	}
 }
@@ -371,7 +374,9 @@ func (c crashingPut) Put(ctx context.Context, key string, data []byte, contentTy
 // The payment is on disk before the asset: a process killed while storing
 // it must not leave a paid asset that later runs treat as free.
 func TestPaymentIsRecordedBeforeAssetIsStored(t *testing.T) {
-	p, m := meteredPipeline(t, t.TempDir(), 1)
+	p, _ := meteredPipeline(t, t.TempDir(), 1)
+	images := &meter{}
+	p.Images = meteredImages{m: images}
 	p.Store = crashingPut{p.Store}
 	func() {
 		defer func() {
@@ -381,14 +386,18 @@ func TestPaymentIsRecordedBeforeAssetIsStored(t *testing.T) {
 		}()
 		_, _ = p.RunChapter(context.Background(), project(), 1)
 	}()
-	if m.calls != 1 {
-		t.Fatalf("provider calls = %d, want 1", m.calls)
+	if images.calls != 1 {
+		t.Fatalf("image calls = %d, want 1", images.calls)
 	}
 	recs := records(t, p)
-	if len(recs) != 1 || recs[0].SpentUSD != fake.KeyframeUSD {
-		t.Fatalf("want the paid keyframe on record, got %+v", recs)
+	if len(recs) != 1 {
+		t.Fatalf("want one run record, got %+v", recs)
 	}
 	l := ledgerOf(t, recs[0])
+	// The speech of the chapter is paid and stored first (ADR-0009).
+	if want := fake.KeyframeUSD + stepSpend(l, "speech"); math.Abs(recs[0].SpentUSD-want) > 1e-12 {
+		t.Fatalf("record spent $%.6f, want the paid keyframe and speech $%.6f", recs[0].SpentUSD, want)
+	}
 	var keyframes []app.LedgerEntry
 	for _, e := range l.Entries {
 		if e.Step == "keyframe" {

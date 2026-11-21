@@ -9,9 +9,20 @@
 // The LLM steps use fakes unless -llm anthropic is given; then the Claude
 // API key is read from the ANTHROPIC_API_KEY environment variable and
 // nowhere else (docs/adr/0008-llm-adapters.md).
+//
+// -tts picks the speech provider: fake (default, offline), qwen (the local
+// Qwen3-TTS worker, see workers/ml) or elevenlabs (key from the
+// ELEVENLABS_API_KEY environment variable, and a voice for every speaker in
+// -voices). -voices casts the project's voices:
+// {"narrator": "<voice>", "characters": {"char-1": "<voice>"}}.
+// See docs/adr/0010-local-tts.md.
+//
+// -target-sec is given to the screenwriter, and a chapter that voices more
+// than 10% longer is not drawn or animated (docs/adr/0009-voice-first.md).
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,9 +35,12 @@ import (
 	"strings"
 
 	"rm2video/internal/adapters/anthropic"
+	"rm2video/internal/adapters/elevenlabs"
 	"rm2video/internal/adapters/fake"
 	"rm2video/internal/adapters/fsstore"
+	"rm2video/internal/adapters/qwentts"
 	"rm2video/internal/adapters/sysclock"
+	"rm2video/internal/adapters/ttskit"
 	"rm2video/internal/app"
 	"rm2video/internal/domain"
 	"rm2video/internal/ingest"
@@ -48,10 +62,29 @@ func run() error {
 	style := flag.String("style", "modern seinen anime, clean line art", "visual style prompt")
 	rights := flag.String("rights", "", "required: basis for adapting the source: own | licensed | public_domain")
 	maxUSD := flag.Float64("max-usd", 1, "spending limit for this run in USD; cache hits are free")
-	targetSec := flag.Float64("target-sec", 60, "intended video length of the chapter in seconds, given to the screenwriter")
+	targetSec := flag.Float64("target-sec", 60,
+		"intended video length of the chapter in seconds: given to the screenwriter, and a chapter that voices longer than it by over 10% is not drawn; 0 disables both")
+	acceptLength := flag.Bool("accept-length", false,
+		"render a chapter that voices more than 10% past -target-sec; the script and speech come from the cache")
 	llmProvider := flag.String("llm", "fake", "LLM for the story bible and scenes: fake | anthropic (key from $ANTHROPIC_API_KEY)")
 	llmModel := flag.String("llm-model", anthropic.DefaultModel, "Claude model for -llm anthropic")
+	voices := flag.String("voices", "", `voice cast file: {"narrator": "<voice>", "characters": {"<character id>": "<voice>"}}`)
+	var tf ttsFlags
+	flag.StringVar(&tf.provider, "tts", "fake", "speech provider: fake | qwen | elevenlabs (key from $ELEVENLABS_API_KEY)")
+	flag.StringVar(&tf.url, "tts-url", "http://127.0.0.1:8090", "qwen: address of the local TTS worker")
+	flag.StringVar(&tf.model, "tts-model", "", "model id; qwen: must be the model the worker loaded")
+	flag.Float64Var(&tf.usdPer1K, "tts-usd-per-1k-chars", 0,
+		"price per 1000 characters for the budget; qwen: your GPU cost (default 0); elevenlabs: required, what your plan bills, at least the list price")
 	flag.Parse()
+
+	speech, err := tf.build()
+	if err != nil {
+		return err
+	}
+	cast, err := loadCast(*voices)
+	if err != nil {
+		return err
+	}
 
 	if *in == "" {
 		return fmt.Errorf("-in is required")
@@ -69,6 +102,7 @@ func run() error {
 		Mode:     domain.AdaptationMode(*mode),
 		Rights:   domain.RightsBasis(*rights),
 		Chapters: ingest.SplitChapters(id, string(text)),
+		Voices:   cast,
 	}
 
 	store, err := fsstore.New(*out)
@@ -85,7 +119,7 @@ func run() error {
 		Writer:   writer,
 		Images:   fake.Images{},
 		Video:    app.NewVideoRouter(fake.Video{}),
-		Speech:   fake.Speech{},
+		Speech:   speech,
 		Store:    store,
 		Repo:     store,
 		Style:    *style,
@@ -93,7 +127,8 @@ func run() error {
 		Runs:     store,
 		Clock:    sysclock.Clock{},
 
-		TargetSec: *targetSec,
+		TargetSec:    *targetSec,
+		AcceptLength: *acceptLength,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -118,6 +153,12 @@ func run() error {
 					be.Step, be.EstimateUSD, math.Ceil((be.SpentUSD+be.EstimateUSD)*100)/100)
 			}
 		}
+		if errors.Is(err, domain.ErrOverTarget) {
+			fmt.Fprintf(os.Stderr, "rm2v: the voiced chapter runs %.1fs against a target of %.0fs; nothing was drawn"+
+				"\nrm2v: to render it as it is, rerun with the same flags plus -accept-length: the script and speech come from the cache"+
+				"\nrm2v: changing -target-sec asks the screenwriter for a new script, which is paid again\n",
+				res.Runtime.TotalSec, res.Runtime.TargetSec)
+		}
 		if errors.Is(err, domain.ErrRightsRequired) {
 			fmt.Fprintln(os.Stderr, "rm2v: pass -rights own | licensed | public_domain; nothing was sent to providers")
 		}
@@ -135,6 +176,8 @@ func run() error {
 		"characters": len(res.Project.Bible.Characters),
 		"scenes":     len(res.Scenes),
 		"spent_usd":  res.Ledger.Total(),
+		"total_sec":  res.Runtime.TotalSec,
+		"target_sec": res.Runtime.TargetSec,
 		"limit_usd":  *maxUSD,
 		"cache_hits": res.Ledger.CacheHits(),
 		"steps":      len(res.Ledger.Entries),
@@ -179,4 +222,54 @@ func llmSteps(provider, model string) (ports.StoryAnalyzer, ports.Screenwriter, 
 		return analyzer, writer, nil
 	}
 	return nil, nil, fmt.Errorf("unknown -llm %q: want fake or anthropic", provider)
+}
+
+type ttsFlags struct {
+	provider, url, model string
+	usdPer1K             float64
+}
+
+// build picks the SpeechSynth. Misconfiguration fails here, before any
+// provider is called. Like the LLM, real TTS is opt-in by flag: a key in
+// the environment alone never switches it on.
+func (f ttsFlags) build() (ports.SpeechSynth, error) {
+	switch f.provider {
+	case "fake":
+		return fake.Speech{}, nil
+	case "qwen":
+		if err := ttskit.CheckPrice(f.usdPer1K); err != nil {
+			return nil, fmt.Errorf("-tts-usd-per-1k-chars: %w", err)
+		}
+		q := qwentts.New(f.url)
+		if f.model != "" {
+			q.Model = f.model
+		}
+		q.USDPer1KChars = f.usdPer1K
+		return q, nil
+	case "elevenlabs":
+		e, err := elevenlabs.New(os.Getenv("ELEVENLABS_API_KEY"), f.model, f.usdPer1K)
+		if err != nil {
+			return nil, fmt.Errorf("-tts elevenlabs: %w", err)
+		}
+		return e, nil
+	}
+	return nil, fmt.Errorf("-tts %q: want fake, qwen or elevenlabs", f.provider)
+}
+
+// loadCast reads the project's voice cast; no file means nobody is cast.
+func loadCast(path string) (domain.VoiceCast, error) {
+	var cast domain.VoiceCast
+	if path == "" {
+		return cast, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return cast, fmt.Errorf("read voices: %w", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cast); err != nil {
+		return cast, fmt.Errorf("parse voices %s: %w", path, err)
+	}
+	return cast, nil
 }

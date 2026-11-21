@@ -6,7 +6,9 @@ package fake
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -25,7 +27,11 @@ const (
 
 // LLMProvider is the provider name the fake LLM steps report. They run no
 // model and bill nothing, so a fake run spends only on image, video and TTS.
-const LLMProvider = "fake-llm"
+// It is part of the LLM cache keys: bump the version when the shape of the
+// bible or scenes changes, so a cached result in the old shape, which no
+// longer decodes, is not served (v2: characters lost voice_id; v3: the
+// screenwriter keeps to the target length).
+const LLMProvider = "fake-llm/v3"
 
 // llmCall is what one fake LLM call reports: one free attempt, accepted.
 func llmCall() ports.LLMCall {
@@ -77,7 +83,7 @@ func (Analyzer) ExtractBible(_ context.Context, chapters []domain.Chapter, prev 
 		}
 		id := fmt.Sprintf("char-%d", len(out.Characters)+1)
 		out.Characters = append(out.Characters, domain.Character{
-			ID: id, Name: n, Appearance: "TBD: describe " + n, VoiceID: "voice-" + id,
+			ID: id, Name: n, Appearance: "TBD: describe " + n,
 		})
 		known[n] = true
 	}
@@ -123,18 +129,12 @@ func (Screenwriter) WriteScenes(_ context.Context, req ports.ScenesRequest) ([]d
 		return nil, ports.LLMCall{}, fmt.Errorf("chapter %d is empty", ch.Index)
 	}
 
+	// Like a real screenwriter asked for TargetSec, the fake stops planning
+	// once the next shot would take the chapter past it.
 	var scenes []domain.Scene
+	planned := 0.0
 	for i, p := range paras {
-		if i%4 == 0 {
-			scenes = append(scenes, domain.Scene{
-				ID: fmt.Sprintf("%s-sc%d", ch.ID, len(scenes)+1), ChapterID: ch.ID, Summary: clip(p, 80),
-			})
-		}
-		sc := &scenes[len(scenes)-1]
 		shot := domain.Shot{
-			ID:          fmt.Sprintf("%s-sh%d", sc.ID, len(sc.Shots)+1),
-			SceneID:     sc.ID,
-			Order:       len(sc.Shots) + 1,
 			DurationSec: 4,
 			Tier:        domain.TierStillMotion,
 			Camera:      "medium",
@@ -155,9 +155,36 @@ func (Screenwriter) WriteScenes(_ context.Context, req ports.ScenesRequest) ([]d
 		case strings.HasPrefix(p, "—") && len(shot.Characters) > 0:
 			shot.Dialogue = []domain.Line{{CharacterID: shot.Characters[0], Text: clip(strings.TrimPrefix(p, "—"), 200)}}
 		}
+		est := plannedSec(shot)
+		if req.TargetSec > 0 && planned > 0 && planned+est > req.TargetSec {
+			break
+		}
+		planned += est
+
+		if i%4 == 0 {
+			scenes = append(scenes, domain.Scene{
+				ID: fmt.Sprintf("%s-sc%d", ch.ID, len(scenes)+1), ChapterID: ch.ID, Summary: clip(p, 80),
+			})
+		}
+		sc := &scenes[len(scenes)-1]
+		shot.ID = fmt.Sprintf("%s-sh%d", sc.ID, len(sc.Shots)+1)
+		shot.SceneID = sc.ID
+		shot.Order = len(sc.Shots) + 1
 		sc.Shots = append(sc.Shots, shot)
 	}
 	return scenes, llmCall(), nil
+}
+
+// plannedSec is how long a shot will last once the fake TTS voices it.
+func plannedSec(s domain.Shot) float64 {
+	if len(s.Dialogue) == 0 {
+		return s.DurationSec
+	}
+	sec := domain.SpeechPadSec
+	for _, l := range s.Dialogue {
+		sec += SpeechSec(l.Text) + domain.LineGapSec
+	}
+	return max(sec-domain.LineGapSec, domain.MinShotSec)
 }
 
 func clip(s string, n int) string {
@@ -204,8 +231,19 @@ func (Video) Animate(_ context.Context, req ports.AnimateRequest) (ports.Generat
 
 func videoCost(req ports.AnimateRequest) float64 { return VideoUSDPerSec * req.Shot.DurationSec }
 
-// Speech is a fake TTS.
+// SpeechCharsPerSec is the speaking rate of the fake TTS, close to calm
+// Russian narration.
+const SpeechCharsPerSec = 14.0
+
+// speechHeader starts every fake audio blob; the length in seconds follows.
+const speechHeader = "FAKE-SPEECH "
+
+// Speech is a fake TTS. Its "audio" is text that carries a plausible length
+// derived from the line, so the pipeline's timing math runs on real
+// numbers.
 type Speech struct{}
+
+func (Speech) Name() string { return "fake-tts" }
 
 // EstimateSpeak is exact: the fake bills per character of the line.
 func (Speech) EstimateSpeak(_ context.Context, req ports.SpeechRequest) (float64, error) {
@@ -213,10 +251,36 @@ func (Speech) EstimateSpeak(_ context.Context, req ports.SpeechRequest) (float64
 }
 
 func (Speech) Speak(_ context.Context, req ports.SpeechRequest) (ports.Generated, error) {
+	sec := SpeechSec(req.Text)
+	voice := req.Voice
+	if voice == "" {
+		voice = "default:" + req.Speaker
+	}
+	data := fmt.Sprintf("%s%s\n%s: %s", speechHeader, strconv.FormatFloat(sec, 'f', 3, 64), voice, req.Text)
 	return ports.Generated{
-		Data: []byte("FAKE-SPEECH " + req.VoiceID + ": " + req.Text), ContentType: "audio/wav",
+		Data: []byte(data), ContentType: "audio/wav",
 		Provider: "fake-tts", CostUSD: speechCost(req),
 	}, nil
+}
+
+// Duration reads the length back from the blob Speak made.
+func (Speech) Duration(audio []byte) (float64, error) {
+	head, _, ok := strings.Cut(string(audio), "\n")
+	num, found := strings.CutPrefix(head, speechHeader)
+	if !ok || !found {
+		return 0, fmt.Errorf("fake-tts: not fake speech audio (%d bytes)", len(audio))
+	}
+	sec, err := strconv.ParseFloat(num, 64)
+	if err != nil {
+		return 0, fmt.Errorf("fake-tts: audio length: %w", err)
+	}
+	return sec, nil
+}
+
+// SpeechSec is how long the fake TTS speaks text, to the millisecond.
+func SpeechSec(text string) float64 {
+	sec := float64(utf8.RuneCountInString(text)) / SpeechCharsPerSec
+	return math.Round(max(sec, 0.3)*1000) / 1000
 }
 
 func speechCost(req ports.SpeechRequest) float64 {

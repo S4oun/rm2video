@@ -4,14 +4,12 @@
     {
       "id": "char-1",
       "name": "Аки",
-      "appearance": "TBD: describe Аки",
-      "voice_id": "voice-char-1"
+      "appearance": "TBD: describe Аки"
     },
     {
       "id": "char-2",
       "name": "Рен",
-      "appearance": "TBD: describe Рен",
-      "voice_id": "voice-char-2"
+      "appearance": "TBD: describe Рен"
     }
   ],
   "locations": []

@@ -6,6 +6,7 @@ JSON Schemas for the data that crosses a process boundary: Go services ⇄ Pytho
 |---|---|---|---|
 | `story_bible.schema.json` | `domain.StoryBible` | StoryAnalyzer (LLM) | every generation step, editor UI |
 | `scenes.schema.json` | `[]domain.Scene` | Screenwriter (LLM) | renderer, review UI, Python workers |
+| `tts_request.schema.json` | `qwentts.Request` | Qwen TTS adapter (`internal/adapters/qwentts`) | local TTS worker (`workers/ml`) |
 
 ## Rules
 

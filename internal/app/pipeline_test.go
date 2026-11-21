@@ -118,8 +118,8 @@ func TestRunChapterRendersEveryShot(t *testing.T) {
 	for _, sc := range res.Scenes {
 		for _, s := range sc.Shots {
 			shots++
-			if s.Status != domain.ShotVoiced {
-				t.Errorf("shot %s ended in %s", s.ID, s.Status)
+			if !s.Rendered() {
+				t.Errorf("shot %s (%s) ended in %s", s.ID, s.Tier, s.Status)
 			}
 			for _, a := range s.Assets {
 				if a.Kind == domain.AssetClip {
