@@ -15,14 +15,16 @@ import (
 	"rm2video/internal/ports"
 )
 
-// negativePrompt is shared by every workflow.
-const negativePrompt = "lowres, worst quality, bad anatomy, bad hands, extra fingers, text, watermark, signature, blurry"
+// Fixed prompt text is part of the provider name and thus of cache keys.
+// Bump promptVersion when changing how keyframePrompt assembles a prompt.
+const (
+	promptVersion  = "1"
+	negativePrompt = "lowres, worst quality, bad anatomy, bad hands, extra fingers, text, watermark, signature, blurry"
+	sheetLead      = "character reference sheet, one character, full body, front view, side view, back view, neutral pose, plain white background"
+)
 
 func sheetPrompt(req ports.CharacterSheetRequest) string {
-	return joinPrompt(
-		"character reference sheet, one character, full body, front view, side view, back view, neutral pose, plain white background",
-		req.Appearance, req.Style,
-	)
+	return joinPrompt(sheetLead, req.Appearance, req.Style)
 }
 
 // keyframePrompt describes the shot. Character names mean nothing to an

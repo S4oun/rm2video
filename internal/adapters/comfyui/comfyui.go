@@ -75,6 +75,9 @@ type Config struct {
 	PollInterval time.Duration // between /history polls, default 1s
 	Timeout      time.Duration // per picture, queue wait included; default 10m
 	HTTP         *http.Client  // default: 60s per request
+	// MaxBytes bounds one response, default 64 MiB. A larger answer is an
+	// error, never a truncated picture that would be cached as complete.
+	MaxBytes int
 }
 
 // Client is a ComfyUI-backed ImageGenerator.
@@ -104,6 +107,7 @@ func New(cfg Config) (*Client, error) {
 	setDefault(&cfg.Backoff, 500*time.Millisecond)
 	setDefault(&cfg.PollInterval, time.Second)
 	setDefault(&cfg.Timeout, 10*time.Minute)
+	setDefault(&cfg.MaxBytes, 64<<20)
 	httpc := cfg.HTTP
 	if httpc == nil {
 		httpc = &http.Client{Timeout: 60 * time.Second}
@@ -112,7 +116,8 @@ func New(cfg Config) (*Client, error) {
 	c := &Client{base: base, cfg: cfg, http: httpc, templates: map[string][]byte{}}
 	h := sha256.New()
 	// sha256 writes never fail.
-	_, _ = fmt.Fprintf(h, "%s|%dx%d", cfg.Checkpoint, cfg.SheetWidth, cfg.SheetHeight)
+	_, _ = fmt.Fprintf(h, "%s|%dx%d|%s|%s|%s", cfg.Checkpoint, cfg.SheetWidth, cfg.SheetHeight,
+		promptVersion, sheetLead, negativePrompt)
 	for _, name := range []string{wfSheet, wfKeyframe, wfKeyframeRef} {
 		raw, err := c.loadTemplate(name)
 		if err != nil {
@@ -124,8 +129,9 @@ func New(cfg Config) (*Client, error) {
 		c.templates[name] = raw
 		h.Write(raw)
 	}
-	// The name is part of every cache key: another checkpoint, size or
-	// workflow must not be served a picture made with the old one.
+	// The name is part of every cache key: another checkpoint, size,
+	// workflow or fixed prompt text must not be served a picture made with
+	// the old one.
 	c.name = "comfyui/" + cfg.Checkpoint + "/" + hex.EncodeToString(h.Sum(nil))[:12]
 	return c, nil
 }
@@ -242,7 +248,9 @@ func (c *Client) run(parent context.Context, workflow string, vars map[string]an
 
 	data, ct, err := c.generate(ctx, graph)
 	if err != nil {
-		if parent.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		// Only the run's own deadline is a timeout of the workflow; a single
+		// HTTP request timing out also matches DeadlineExceeded.
+		if parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			err = fmt.Errorf("%w after %s: %w", ErrTimeout, c.cfg.Timeout, err)
 		}
 		return ports.Generated{}, fmt.Errorf("comfyui: workflow %s: %w", workflow, err)
@@ -257,9 +265,34 @@ func (c *Client) generate(ctx context.Context, graph map[string]any) ([]byte, st
 	}
 	img, err := c.wait(ctx, id)
 	if err != nil {
+		if ctx.Err() != nil {
+			c.abandon(ctx, id)
+		}
 		return nil, "", err
 	}
 	return c.view(ctx, img)
+}
+
+// abandon removes a prompt the caller gave up on from ComfyUI's queue, so
+// the GPU does not draw a picture nobody will collect. It is best effort
+// and runs on a short context of its own, since ctx is already done. A
+// prompt that is already running finishes: /interrupt would stop whatever
+// runs, possibly someone else's job.
+func (c *Client) abandon(ctx context.Context, id string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	body, err := json.Marshal(map[string][]string{"delete": {id}})
+	if err != nil {
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint("queue", nil), bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if resp, err := c.http.Do(req); err == nil {
+		_ = resp.Body.Close() // nothing to do if the cleanup itself fails
+	}
 }
 
 // submit queues the graph and returns its prompt id. A retried submit
@@ -335,11 +368,13 @@ func (c *Client) wait(ctx context.Context, id string) (imageRef, error) {
 				}
 				sort.Strings(nodes)
 				for _, n := range nodes {
-					if imgs := e.Outputs[n].Images; len(imgs) > 0 {
-						return imgs[0], nil
+					for _, img := range e.Outputs[n].Images {
+						if img.Type == "output" { // SaveImage; PreviewImage writes "temp"
+							return img, nil
+						}
 					}
 				}
-				return imageRef{}, fmt.Errorf("%w: prompt %s finished without an image", ErrGeneration, id)
+				return imageRef{}, fmt.Errorf("%w: prompt %s finished without a saved image (no SaveImage output)", ErrGeneration, id)
 			}
 		}
 		if err := sleep(ctx, c.cfg.PollInterval); err != nil {
@@ -428,9 +463,6 @@ func (e *statusError) Error() string {
 	return fmt.Sprintf("%s: HTTP %d: %s", e.op, e.code, snippet(e.body))
 }
 
-// maxBody bounds what is read from one response; a picture is well below.
-const maxBody = 64 << 20
-
 // do sends a request, retrying network errors, 429 and 5xx up to
 // Config.Attempts times with doubling pauses. Other 4xx answers are final.
 // newReq builds a fresh request per attempt because a body can be read once.
@@ -454,11 +486,14 @@ func (c *Client) do(ctx context.Context, op string, newReq func() (*http.Request
 			last = fmt.Errorf("%s: %w", op, err)
 			continue
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(c.cfg.MaxBytes)+1))
 		closeErr := resp.Body.Close()
 		if err := errors.Join(readErr, closeErr); err != nil {
 			last = fmt.Errorf("%s: read response: %w", op, err)
 			continue
+		}
+		if len(body) > c.cfg.MaxBytes {
+			return nil, nil, fmt.Errorf("%s: response is larger than %d bytes", op, c.cfg.MaxBytes)
 		}
 		switch code := resp.StatusCode; {
 		case code >= 200 && code < 300:

@@ -31,13 +31,15 @@ type reply struct {
 // comfy is a scripted ComfyUI. Each route answers with its replies in
 // order and repeats the last one; it records what the adapter sent.
 type comfy struct {
-	t      *testing.T
-	mu     sync.Mutex
-	script map[string][]reply
-	calls  map[string]int
-	graphs []map[string]any
-	upload [][]byte
-	image  []byte
+	t       *testing.T
+	mu      sync.Mutex
+	script  map[string][]reply
+	calls   map[string]int
+	graphs  []map[string]any
+	upload  [][]byte
+	deleted []string // prompt ids removed from the queue
+	image   []byte
+	delay   map[string]time.Duration // per route, before answering
 }
 
 func newComfy(t *testing.T, script map[string][]reply) (*comfy, *httptest.Server) {
@@ -49,12 +51,15 @@ func newComfy(t *testing.T, script map[string][]reply) (*comfy, *httptest.Server
 }
 
 func (c *comfy) serve(w http.ResponseWriter, r *http.Request) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	route := r.URL.Path
 	if strings.HasPrefix(route, "/history/") {
 		route = "/history"
 	}
+	if d := c.delay[route]; d > 0 {
+		time.Sleep(d) // outside the lock: other requests go on
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	n := c.calls[route]
 	c.calls[route]++
 
@@ -67,6 +72,14 @@ func (c *comfy) serve(w http.ResponseWriter, r *http.Request) {
 			c.t.Errorf("prompt body: %v", err)
 		}
 		c.graphs = append(c.graphs, body.Prompt)
+	case "/queue":
+		var body struct {
+			Delete []string `json:"delete"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			c.t.Errorf("queue body: %v", err)
+		}
+		c.deleted = append(c.deleted, body.Delete...)
 	case "/upload/image":
 		f, _, err := r.FormFile("image")
 		if err != nil {
@@ -127,6 +140,7 @@ func happy() map[string][]reply {
 		"/history":      {{file: "history_pending.json"}, {file: "history_success.json"}},
 		"/view":         {{}},
 		"/upload/image": {{file: "upload_ok.json"}},
+		"/queue":        {{}},
 	}
 }
 
@@ -347,6 +361,9 @@ func TestErrors(t *testing.T) {
 			if err != nil && !strings.Contains(err.Error(), "shot sh1") {
 				t.Errorf("error must name the shot: %v", err)
 			}
+			if errors.Is(tc.want, ErrTimeout) && len(fc.deleted) != 1 {
+				t.Errorf("a timed-out prompt must leave the queue, deleted %v", fc.deleted)
+			}
 			if got := fc.count("/prompt"); got != tc.wantPrompts {
 				t.Errorf("/prompt called %d times, want %d", got, tc.wantPrompts)
 			}
@@ -368,13 +385,65 @@ func TestServerDownIsRetriedThenReported(t *testing.T) {
 func TestCancelledContextStopsWaiting(t *testing.T) {
 	s := happy()
 	s["/history"] = []reply{{file: "history_pending.json"}}
-	_, srv := newComfy(t, s)
+	fc, srv := newComfy(t, s)
 	c := newClient(t, srv.URL)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	_, err := c.CharacterSheet(ctx, ports.CharacterSheetRequest{Appearance: "a"})
 	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrTimeout) {
 		t.Fatalf("the caller's deadline is not the adapter's timeout: got %v", err)
+	}
+	if len(fc.deleted) != 1 || fc.deleted[0] != "5d2c7f0e-9a41-4c8e-b3a2-1f0e6d9c4b17" {
+		t.Errorf("an abandoned prompt must leave the queue, deleted %v", fc.deleted)
+	}
+}
+
+// A picture cut at the size limit would be cached as if complete.
+func TestOversizedImageIsAnErrorNotATruncatedPicture(t *testing.T) {
+	fc, srv := newComfy(t, happy())
+	fc.image = bytes.Repeat([]byte{0x89}, 4096)
+	c := newClient(t, srv.URL, func(cfg *Config) { cfg.MaxBytes = 2048 }) // recorded JSON fits
+	out, err := c.CharacterSheet(context.Background(), ports.CharacterSheetRequest{Appearance: "a"})
+	if err == nil || !strings.Contains(err.Error(), "larger than 2048 bytes") {
+		t.Fatalf("want a size error, got %v (%d bytes)", err, len(out.Data))
+	}
+	if fc.count("/view") != 1 {
+		t.Errorf("an oversized answer is final, /view called %d times", fc.count("/view"))
+	}
+}
+
+// One slow HTTP request is not the workflow running out of time.
+func TestRequestTimeoutIsNotWorkflowTimeout(t *testing.T) {
+	fc, srv := newComfy(t, happy())
+	fc.delay = map[string]time.Duration{"/view": 200 * time.Millisecond}
+	c := newClient(t, srv.URL, func(cfg *Config) {
+		cfg.HTTP = &http.Client{Timeout: 20 * time.Millisecond}
+		cfg.Attempts = 1
+	})
+	_, err := c.CharacterSheet(context.Background(), ports.CharacterSheetRequest{Appearance: "a"})
+	if err == nil || errors.Is(err, ErrTimeout) {
+		t.Fatalf("want a request error that is not ErrTimeout, got %v", err)
+	}
+}
+
+func TestOnlySavedImagesAreResults(t *testing.T) {
+	tests := []struct {
+		history string
+		wantErr error
+	}{
+		{"history_preview_and_save.json", nil},
+		{"history_preview_only.json", ErrGeneration},
+	}
+	for _, tc := range tests {
+		t.Run(tc.history, func(t *testing.T) {
+			s := happy()
+			s["/history"] = []reply{{file: tc.history}}
+			_, srv := newComfy(t, s) // /view rejects any file but the SaveImage one
+			_, err := newClient(t, srv.URL).CharacterSheet(context.Background(), ports.CharacterSheetRequest{Appearance: "a"})
+			if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && err != nil) {
+				t.Fatalf("want %v, got %v", tc.wantErr, err)
+			}
+		})
 	}
 }
 
