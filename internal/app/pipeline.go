@@ -131,7 +131,15 @@ func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index in
 	return Result{Project: proj, Scenes: scenes, Ledger: run.ledger}, nil
 }
 
+// renderShot voices the shot first: the length of its speech fixes the
+// duration, and only then are the keyframe and the clip made for it
+// (docs/adr/0008-voice-first.md).
 func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.StoryBible, s *domain.Shot) error {
+	if err := p.voice(ctx, run, bible, s); err != nil {
+		return err
+	}
+	// Taken after voicing, so the duration from speech is part of the
+	// keyframe and clip keys.
 	fp := fingerprint(*s)
 	var keyframe []byte
 
@@ -166,46 +174,62 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 		return err
 	}
 
-	if s.Tier.NeedsVideoModel() {
-		prov, err := p.Video.Pick(s.Tier)
-		if err != nil {
-			return err
-		}
-		req := ports.AnimateRequest{Shot: fp, Keyframe: keyframe, WithAudio: s.Tier == domain.TierHero}
-		keyMaterial := struct {
-			Provider string
-			Shot     domain.Shot
-			Keyframe string
-		}{prov.Name(), fp, sum(keyframe)}
-		_, key, err := p.cached(ctx, run, s, "animate", keyMaterial, generation{
-			estimate: func() (float64, error) { return prov.EstimateAnimate(ctx, req) },
-			call:     func() (ports.Generated, error) { return prov.Animate(ctx, req) },
-		})
-		if err != nil {
-			return err
-		}
-		s.Assets = append(s.Assets, domain.AssetRef{Kind: domain.AssetClip, Key: key})
-		if err := s.Transition(domain.ShotAnimated); err != nil {
-			return err
-		}
+	if !s.Tier.NeedsVideoModel() {
+		return nil
 	}
+	prov, err := p.Video.Pick(s.Tier)
+	if err != nil {
+		return err
+	}
+	req := ports.AnimateRequest{Shot: fp, Keyframe: keyframe, WithAudio: s.Tier == domain.TierHero}
+	keyMaterial := struct {
+		Provider string
+		Shot     domain.Shot
+		Keyframe string
+	}{prov.Name(), fp, sum(keyframe)}
+	_, key, err := p.cached(ctx, run, s, "animate", keyMaterial, generation{
+		estimate: func() (float64, error) { return prov.EstimateAnimate(ctx, req) },
+		call:     func() (ports.Generated, error) { return prov.Animate(ctx, req) },
+	})
+	if err != nil {
+		return err
+	}
+	s.Assets = append(s.Assets, domain.AssetRef{Kind: domain.AssetClip, Key: key})
+	return s.Transition(domain.ShotAnimated)
+}
 
-	for _, line := range s.Dialogue {
+// voice speaks every line of the shot and fixes its duration from the
+// audio. The length is read from the audio bytes on cache hits as well, so
+// a rerun fixes the same duration and the clip stays cached.
+func (p *Pipeline) voice(ctx context.Context, run *runState, bible domain.StoryBible, s *domain.Shot) error {
+	lineSec := make([]float64, 0, len(s.Dialogue))
+	for i, line := range s.Dialogue {
 		voice := NarratorVoice
 		if c, ok := bible.Character(line.CharacterID); ok && c.VoiceID != "" {
 			voice = c.VoiceID
 		}
 		req := ports.SpeechRequest{VoiceID: voice, Text: line.Text, Mood: s.Mood}
-		_, key, err := p.cached(ctx, run, s, "speech", req, generation{
+		// Take is in the key, so a rejected shot is voiced anew as well.
+		keyMaterial := struct {
+			Provider string
+			Take     int
+			Request  ports.SpeechRequest
+		}{p.Speech.Name(), s.Take, req}
+		audio, key, err := p.cached(ctx, run, s, "speech", keyMaterial, generation{
 			estimate: func() (float64, error) { return p.Speech.EstimateSpeak(ctx, req) },
 			call:     func() (ports.Generated, error) { return p.Speech.Speak(ctx, req) },
 		})
 		if err != nil {
 			return err
 		}
+		sec, err := p.Speech.Duration(audio)
+		if err != nil {
+			return fmt.Errorf("speech: line %d: audio length: %w", i+1, err)
+		}
+		lineSec = append(lineSec, sec)
 		s.Assets = append(s.Assets, domain.AssetRef{Kind: domain.AssetSpeech, Key: key})
 	}
-	return s.Transition(domain.ShotVoiced)
+	return s.MarkVoiced(lineSec)
 }
 
 // cached returns the stored blob for keyMaterial or generates and stores it.

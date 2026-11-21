@@ -2,7 +2,10 @@ package domain
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
+	"slices"
 )
 
 // RenderTier is how expensively a shot is rendered.
@@ -43,13 +46,35 @@ const (
 	ShotRejected  ShotStatus = "rejected"
 )
 
-// allowed lists legal transitions. A rejected shot goes back to planned
-// to be regenerated; an approved shot is final until rejected by a reviewer.
+// Shot timing. Speech is generated before the keyframe and the clip, and
+// fixes how long the shot lasts. See docs/adr/0008-voice-first.md.
+const (
+	// MaxShotSec is the longest a shot may last.
+	MaxShotSec = 20.0
+	// MinShotSec is the shortest a shot may last, voiced or not: a still
+	// needs time to be read.
+	MinShotSec = 1.5
+	// SpeechPadSec is the silence added around a shot's speech, split
+	// between a lead-in before the first line and a tail after the last.
+	SpeechPadSec = 0.5
+	// LineGapSec is the pause between consecutive lines of one shot.
+	LineGapSec = 0.3
+)
+
+// ErrSpeechTooLong means a shot's lines do not fit in MaxShotSec once
+// voiced. The shot has to be split. Errors carrying it also match ErrInvalid.
+var ErrSpeechTooLong = errors.New("speech does not fit in one shot")
+
+// allowed lists legal transitions. A shot is voiced first, because speech
+// fixes its duration, then keyframed, then animated if its tier needs a
+// video model. Tier-specific limits are in Shot.canMove. A rejected shot
+// goes back to planned to be regenerated; an approved shot is final until
+// rejected by a reviewer.
 var allowed = map[ShotStatus][]ShotStatus{
-	ShotPlanned:   {ShotKeyframed, ShotVoiced},
-	ShotKeyframed: {ShotAnimated, ShotVoiced, ShotRejected},
-	ShotAnimated:  {ShotVoiced, ShotRejected},
-	ShotVoiced:    {ShotApproved, ShotRejected},
+	ShotPlanned:   {ShotVoiced},
+	ShotVoiced:    {ShotKeyframed, ShotRejected},
+	ShotKeyframed: {ShotAnimated, ShotApproved, ShotRejected},
+	ShotAnimated:  {ShotApproved, ShotRejected},
 	ShotApproved:  {ShotRejected},
 	ShotRejected:  {ShotPlanned},
 }
@@ -62,9 +87,11 @@ type Line struct {
 
 // Shot is the smallest unit that is generated, reviewed and regenerated.
 type Shot struct {
-	ID          string     `json:"id"`
-	SceneID     string     `json:"scene_id"`
-	Order       int        `json:"order"`
+	ID      string `json:"id"`
+	SceneID string `json:"scene_id"`
+	Order   int    `json:"order"`
+	// DurationSec is planned by the screenwriter and fixed by MarkVoiced
+	// from the voiced lines before the keyframe and the clip are made.
 	DurationSec float64    `json:"duration_sec"`
 	Tier        RenderTier `json:"tier"`
 	Camera      string     `json:"camera"`
@@ -81,18 +108,99 @@ type Shot struct {
 	CostUSD float64    `json:"cost_usd"`
 }
 
-// Transition moves the shot to a new status if the move is legal.
+// Transition moves the shot to a new status if the move is legal. The
+// voiced status is reached only through MarkVoiced, which also fixes the
+// duration: a shot must not be keyframed or animated for a guessed length.
 func (s *Shot) Transition(to ShotStatus) error {
-	for _, next := range allowed[s.Status] {
-		if next == to {
-			if s.Status == ShotRejected && to == ShotPlanned {
-				s.startRetake()
-			}
-			s.Status = to
-			return nil
+	if to == ShotVoiced {
+		return invalidf("shot %s: %s is set by MarkVoiced, which fixes the duration from speech", s.ID, to)
+	}
+	return s.move(to)
+}
+
+// MarkVoiced fixes the shot's duration from its voiced lines and moves it
+// from planned to voiced. lineSec holds the length of each line's audio in
+// seconds, in the order of Dialogue.
+//
+// A voiced shot lasts as long as its speech, plus LineGapSec between lines
+// and SpeechPadSec around them, rounded up to 0.1 s and at least
+// MinShotSec; the planned duration is ignored. A shot without lines keeps
+// the planned duration, raised to MinShotSec. Speech longer than MaxShotSec
+// is ErrSpeechTooLong.
+func (s *Shot) MarkVoiced(lineSec []float64) error {
+	if len(lineSec) != len(s.Dialogue) {
+		return invalidf("shot %s: %d voiced lines for %d lines of dialogue", s.ID, len(lineSec), len(s.Dialogue))
+	}
+	d, err := s.voicedDuration(lineSec)
+	if err != nil {
+		return err
+	}
+	if err := s.move(ShotVoiced); err != nil {
+		return err
+	}
+	s.DurationSec = d
+	return nil
+}
+
+func (s Shot) voicedDuration(lineSec []float64) (float64, error) {
+	if len(lineSec) == 0 {
+		return max(s.DurationSec, MinShotSec), nil
+	}
+	total := SpeechPadSec + LineGapSec*float64(len(lineSec)-1)
+	for i, sec := range lineSec {
+		if !(sec > 0) || math.IsInf(sec, 1) { // also rejects NaN
+			return 0, invalidf("shot %s: line %d: invalid audio length %v", s.ID, i+1, sec)
+		}
+		total += sec
+	}
+	// Rounding keeps durations readable and stable; the epsilon stops a
+	// float error from adding a tenth to an exact value.
+	d := max(math.Ceil(total*10-1e-9)/10, MinShotSec)
+	if d > MaxShotSec {
+		return 0, fmt.Errorf("%w: shot %s: %w: needs %.1fs, a shot lasts at most %.0fs",
+			ErrInvalid, s.ID, ErrSpeechTooLong, d, MaxShotSec)
+	}
+	return d, nil
+}
+
+// Rendered reports whether every generation step of the shot's tier is
+// done: the keyframe for T0 and T1, the clip for T2 and T3.
+func (s Shot) Rendered() bool {
+	switch s.Status {
+	case ShotAnimated, ShotApproved:
+		return true
+	case ShotKeyframed:
+		return !s.Tier.NeedsVideoModel()
+	}
+	return false
+}
+
+func (s *Shot) move(to ShotStatus) error {
+	if !s.canMove(to) {
+		return invalidf("shot %s (%s): transition %s -> %s is not allowed", s.ID, s.Tier, s.Status, to)
+	}
+	if s.Status == ShotRejected && to == ShotPlanned {
+		s.startRetake()
+	}
+	s.Status = to
+	return nil
+}
+
+// canMove checks the transition table and the tier: only T2 and T3 are
+// animated, and they cannot be approved before they are.
+func (s Shot) canMove(to ShotStatus) bool {
+	if !slices.Contains(allowed[s.Status], to) {
+		return false
+	}
+	if s.Status == ShotKeyframed {
+		switch to {
+		case ShotAnimated:
+			return s.Tier.NeedsVideoModel()
+		case ShotApproved:
+			return !s.Tier.NeedsVideoModel()
 		}
 	}
-	return invalidf("shot %s: transition %s -> %s is not allowed", s.ID, s.Status, to)
+	return true
 }
 
 // startRetake bumps the take and drops generated assets. Source panels and
@@ -116,8 +224,8 @@ func (s Shot) Validate(b StoryBible) error {
 	if !s.Tier.Valid() {
 		return invalidf("shot %s: unknown tier %q", s.ID, s.Tier)
 	}
-	if s.DurationSec <= 0 || s.DurationSec > 20 {
-		return invalidf("shot %s: duration %.1fs out of range (0, 20]", s.ID, s.DurationSec)
+	if s.DurationSec <= 0 || s.DurationSec > MaxShotSec {
+		return invalidf("shot %s: duration %.1fs out of range (0, %.0f]", s.ID, s.DurationSec, MaxShotSec)
 	}
 	for _, id := range s.Characters {
 		if _, ok := b.Character(id); !ok {

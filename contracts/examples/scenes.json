@@ -13,7 +13,7 @@
         "camera": "medium",
         "characters": [],
         "action": "Утро было тихим.",
-        "status": "voiced",
+        "status": "keyframed",
         "take": 0,
         "assets": [
           {
@@ -35,7 +35,7 @@
           "char-2"
         ],
         "action": "Когда Аки вышла из дома, её уже ждал Рен.",
-        "status": "voiced",
+        "status": "keyframed",
         "take": 0,
         "assets": [
           {
@@ -49,7 +49,7 @@
         "id": "demo-ch001-sc1-sh3",
         "scene_id": "demo-ch001-sc1",
         "order": 3,
-        "duration_sec": 4,
+        "duration_sec": 3.2,
         "tier": "T1",
         "camera": "medium",
         "characters": [
@@ -63,16 +63,16 @@
             "text": "Ты опять опоздала, Аки, — сказал Рен."
           }
         ],
-        "status": "voiced",
+        "status": "keyframed",
         "take": 0,
         "assets": [
           {
-            "kind": "keyframe",
-            "key": "keyframe/d99259e60d1ce7181948a489b6c147c68562bae3f77223aca43a9b32855ff7ca"
+            "kind": "speech",
+            "key": "speech/857a69481528cf52249ed64044a3caf0618e577a981e99a95298c06cfec51627"
           },
           {
-            "kind": "speech",
-            "key": "speech/7e47c576b3839843cbd84e261834e9e87c52c7abf2f5ec762413b1c591f69ff4"
+            "kind": "keyframe",
+            "key": "keyframe/6f2a3fd2ebb8aec73dc5db03547e1fdbb9432a69b60949717edff21fa5bace18"
           }
         ],
         "cost_usd": 0.04074
@@ -88,7 +88,7 @@
           "char-2"
         ],
         "action": "Они пошли к школе, и Рен молчал всю дорогу.",
-        "status": "voiced",
+        "status": "animated",
         "take": 0,
         "assets": [
           {
@@ -120,7 +120,7 @@
           "char-1"
         ],
         "action": "Аки думала о вчерашнем сне.",
-        "status": "voiced",
+        "status": "keyframed",
         "take": 0,
         "assets": [
           {

@@ -41,16 +41,20 @@ flowchart TD
   D --> E{Кадры ссылаются на Bible?}
   E -- нет --> X
   E -- да --> F[Для каждого кадра]
-  F --> G{Уровень}
+  F --> L[TTS по репликам]
+  L --> T{Длительность:<br/>речь + запас ≤ 20 с?}
+  T -- нет --> X
+  T -- да --> G{Уровень}
   G -- T0 --> H[Панель манги]
   G -- T1–T3 --> I[Keyframe через ImageGenerator]
   H --> J{T2/T3?}
   I --> J
-  J -- да --> K[VideoRouter → VideoProvider]
-  J -- нет --> L[TTS по репликам]
-  K --> L
-  L --> M[Сохранить сцены и Ledger]
+  J -- да --> K[VideoRouter → VideoProvider<br/>на длительность из озвучки]
+  J -- нет --> M[Сохранить сцены и Ledger]
+  K --> M
 ```
+
+Озвучка идёт первой, потому что длина аудио задаёт длительность кадра, а keyframe и клип делаются уже под неё ([ADR-0008](adr/0008-voice-first.md)). Длительность озвученного кадра = сумма реплик + 0,3 с между репликами + 0,5 с запаса, с округлением вверх до 0,1 с, не меньше 1,5 с. Кадр без реплик сохраняет план сценариста, но не короче 1,5 с. Длину аудио считает адаптер TTS (`SpeechSynth.Duration`) по байтам, одинаково для свежего и закэшированного аудио, поэтому повторный запуск получает ту же длительность и попадает в кэш клипа.
 
 Проект валидируется до первого обращения к провайдеру. У проекта должно быть заявлено основание, по которому исходник можно адаптировать: `Project.Rights` = `own`, `licensed` или `public_domain`. Значения по умолчанию нет, в CLI это обязательный флаг `-rights`. Без него запуск завершается с `ErrRightsRequired`, и текст не уходит даже в StoryAnalyzer ([ADR-0007](adr/0007-project-rights.md)).
 
@@ -70,18 +74,19 @@ flowchart TD
 ```mermaid
 stateDiagram-v2
   [*] --> planned
-  planned --> keyframed
-  planned --> voiced
-  keyframed --> animated
-  keyframed --> voiced
-  animated --> voiced
-  voiced --> approved
+  planned --> voiced: MarkVoiced, длительность из озвучки
+  voiced --> keyframed
+  keyframed --> animated: только T2/T3
+  keyframed --> approved: только T0/T1
+  animated --> approved
+  voiced --> rejected
   keyframed --> rejected
   animated --> rejected
-  voiced --> rejected
   approved --> rejected
   rejected --> planned
 ```
+
+Переходы и их зависимость от уровня проверяет `domain.Shot`. В `voiced` кадр попадает только через `MarkVoiced`, который фиксирует длительность, поэтому keyframe не может появиться раньше озвучки. Кадр без реплик тоже проходит `voiced` (с пустой озвучкой). Отрендеренный кадр стоит в `keyframed` (T0/T1) или `animated` (T2/T3); проверять это нужно через `Shot.Rendered()`.
 
 `rejected → planned` — путь перегенерации из ревью. При этом переходе растёт счётчик дублей `Shot.Take` и сбрасываются сгенерированные ассеты. `Take` входит в ключ кэша, поэтому новый дубль действительно генерируется заново.
 

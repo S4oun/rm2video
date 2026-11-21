@@ -6,7 +6,9 @@ package fake
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -179,8 +181,19 @@ func (Video) Animate(_ context.Context, req ports.AnimateRequest) (ports.Generat
 
 func videoCost(req ports.AnimateRequest) float64 { return VideoUSDPerSec * req.Shot.DurationSec }
 
-// Speech is a fake TTS.
+// SpeechCharsPerSec is the speaking rate of the fake TTS, close to calm
+// Russian narration.
+const SpeechCharsPerSec = 14.0
+
+// speechHeader starts every fake audio blob; the length in seconds follows.
+const speechHeader = "FAKE-SPEECH "
+
+// Speech is a fake TTS. Its "audio" is text that carries a plausible length
+// derived from the line, so the pipeline's timing math runs on real
+// numbers.
 type Speech struct{}
+
+func (Speech) Name() string { return "fake-tts" }
 
 // EstimateSpeak is exact: the fake bills per character of the line.
 func (Speech) EstimateSpeak(_ context.Context, req ports.SpeechRequest) (float64, error) {
@@ -188,10 +201,32 @@ func (Speech) EstimateSpeak(_ context.Context, req ports.SpeechRequest) (float64
 }
 
 func (Speech) Speak(_ context.Context, req ports.SpeechRequest) (ports.Generated, error) {
+	sec := SpeechSec(req.Text)
+	data := fmt.Sprintf("%s%s\n%s: %s", speechHeader, strconv.FormatFloat(sec, 'f', 3, 64), req.VoiceID, req.Text)
 	return ports.Generated{
-		Data: []byte("FAKE-SPEECH " + req.VoiceID + ": " + req.Text), ContentType: "audio/wav",
+		Data: []byte(data), ContentType: "audio/wav",
 		Provider: "fake-tts", CostUSD: speechCost(req),
 	}, nil
+}
+
+// Duration reads the length back from the blob Speak made.
+func (Speech) Duration(audio []byte) (float64, error) {
+	head, _, ok := strings.Cut(string(audio), "\n")
+	num, found := strings.CutPrefix(head, speechHeader)
+	if !ok || !found {
+		return 0, fmt.Errorf("fake-tts: not fake speech audio (%d bytes)", len(audio))
+	}
+	sec, err := strconv.ParseFloat(num, 64)
+	if err != nil {
+		return 0, fmt.Errorf("fake-tts: audio length: %w", err)
+	}
+	return sec, nil
+}
+
+// SpeechSec is how long the fake TTS speaks text, to the millisecond.
+func SpeechSec(text string) float64 {
+	sec := float64(utf8.RuneCountInString(text)) / SpeechCharsPerSec
+	return math.Round(max(sec, 0.3)*1000) / 1000
 }
 
 func speechCost(req ports.SpeechRequest) float64 {

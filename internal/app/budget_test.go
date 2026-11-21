@@ -11,9 +11,11 @@ import (
 	"rm2video/internal/ports"
 )
 
-// The fake chapter in pipeline_test.go makes 7 provider calls, in order:
-// keyframe sc1-sh1..sh3 ($0.04 each), speech for sc1-sh3 (~$0.00074),
-// keyframe sc1-sh4, animate sc1-sh4 (4s × $0.11 = $0.44), keyframe sc2-sh1.
+// The fake chapter in pipeline_test.go makes 7 provider calls, in order
+// (speech comes before the keyframe of its shot, ADR-0008): keyframe
+// sc1-sh1, keyframe sc1-sh2, speech sc1-sh3 (~$0.00074), keyframe sc1-sh3
+// ($0.04 each keyframe), keyframe sc1-sh4, animate sc1-sh4 (a silent shot
+// keeps the planned 4s: 4s × $0.11 = $0.44), keyframe sc2-sh1.
 // About $0.641 in total.
 
 // meter counts real provider calls, so a test can prove that a refused call
@@ -60,13 +62,13 @@ func (v meteredVideo) Animate(ctx context.Context, req ports.AnimateRequest) (po
 }
 
 type meteredSpeech struct {
-	fake.Speech
+	ports.SpeechSynth
 	m *meter
 }
 
 func (s meteredSpeech) Speak(ctx context.Context, req ports.SpeechRequest) (ports.Generated, error) {
 	s.m.calls++
-	return s.Speech.Speak(ctx, req)
+	return s.SpeechSynth.Speak(ctx, req)
 }
 
 func meteredPipeline(t *testing.T, root string, maxUSD float64) (*app.Pipeline, *meter) {
@@ -75,7 +77,7 @@ func meteredPipeline(t *testing.T, root string, maxUSD float64) (*app.Pipeline, 
 	p := newPipeline(t, root)
 	p.Images = meteredImages{m: m}
 	p.Video = app.NewVideoRouter(meteredVideo{m: m})
-	p.Speech = meteredSpeech{m: m}
+	p.Speech = meteredSpeech{SpeechSynth: fake.Speech{}, m: m}
 	p.MaxUSD = maxUSD
 	return p, m
 }

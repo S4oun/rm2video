@@ -2,6 +2,7 @@ package domain
 
 import (
 	"errors"
+	"math"
 	"testing"
 )
 
@@ -82,15 +83,164 @@ func TestShotValidate(t *testing.T) {
 	}
 }
 
-func TestShotTransitions(t *testing.T) {
-	s := Shot{ID: "s1", Status: ShotPlanned}
-	for _, to := range []ShotStatus{ShotKeyframed, ShotAnimated, ShotVoiced, ShotApproved, ShotRejected, ShotPlanned} {
-		if err := s.Transition(to); err != nil {
-			t.Fatalf("legal transition failed: %v", err)
-		}
+// voiced returns a shot of the tier that has just been voiced.
+func voiced(t *testing.T, tier RenderTier) Shot {
+	t.Helper()
+	s := Shot{ID: "s1", Tier: tier, DurationSec: 4, Status: ShotPlanned}
+	if err := s.MarkVoiced(nil); err != nil {
+		t.Fatal(err)
 	}
-	if err := s.Transition(ShotApproved); err == nil {
-		t.Fatal("planned -> approved must be rejected")
+	return s
+}
+
+// The lifecycle follows ADR-0008: speech first, because it fixes the
+// duration the keyframe and the clip are made for.
+func TestShotLifecycleFollowsTier(t *testing.T) {
+	tests := []struct {
+		name string
+		tier RenderTier
+		path []ShotStatus
+	}{
+		{"T0 panel", TierMotionComic, []ShotStatus{ShotKeyframed, ShotApproved}},
+		{"T1 still", TierStillMotion, []ShotStatus{ShotKeyframed, ShotApproved}},
+		{"T2 clip", TierI2V, []ShotStatus{ShotKeyframed, ShotAnimated, ShotApproved}},
+		{"T3 hero", TierHero, []ShotStatus{ShotKeyframed, ShotAnimated, ShotApproved}},
+		{"rejected after review", TierI2V, []ShotStatus{ShotKeyframed, ShotAnimated, ShotApproved, ShotRejected, ShotPlanned}},
+		{"rejected on audio", TierStillMotion, []ShotStatus{ShotRejected, ShotPlanned}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := voiced(t, tc.tier)
+			for _, to := range tc.path {
+				if err := s.Transition(to); err != nil {
+					t.Fatalf("legal transition failed: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestShotRejectsIllegalTransitions(t *testing.T) {
+	tests := []struct {
+		name string
+		tier RenderTier
+		from ShotStatus
+		to   ShotStatus
+	}{
+		{"keyframe before speech", TierStillMotion, ShotPlanned, ShotKeyframed},
+		{"clip before speech", TierI2V, ShotPlanned, ShotAnimated},
+		{"clip before keyframe", TierI2V, ShotVoiced, ShotAnimated},
+		{"voiced without durations", TierStillMotion, ShotPlanned, ShotVoiced},
+		{"approve unrendered", TierStillMotion, ShotVoiced, ShotApproved},
+		{"animate a still tier", TierStillMotion, ShotKeyframed, ShotAnimated},
+		{"animate a panel", TierMotionComic, ShotKeyframed, ShotAnimated},
+		{"approve T2 without clip", TierI2V, ShotKeyframed, ShotApproved},
+		{"approve T3 without clip", TierHero, ShotKeyframed, ShotApproved},
+		{"planned to approved", TierStillMotion, ShotPlanned, ShotApproved},
+		{"re-voice a keyframed shot", TierStillMotion, ShotKeyframed, ShotVoiced},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := Shot{ID: "s1", Tier: tc.tier, DurationSec: 4, Status: tc.from}
+			if err := s.Transition(tc.to); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("%s -> %s on %s: want ErrInvalid, got %v", tc.from, tc.to, tc.tier, err)
+			}
+			if s.Status != tc.from {
+				t.Fatalf("a refused transition changed the status to %s", s.Status)
+			}
+		})
+	}
+}
+
+func TestMarkVoicedFixesDuration(t *testing.T) {
+	line := Line{Text: "..."}
+	tests := []struct {
+		name    string
+		planned float64
+		lines   []Line
+		lineSec []float64
+		want    float64
+	}{
+		{"silent shot keeps the plan", 4, nil, nil, 4},
+		{"silent shot gets the floor", 0.4, nil, nil, MinShotSec},
+		{"one line plus padding", 10, []Line{line}, []float64{2.6}, 3.1},
+		{"two lines plus gap and padding", 3, []Line{line, line}, []float64{2, 3.15}, 6},
+		{"rounded up to a tenth", 4, []Line{line}, []float64{2.01}, 2.6},
+		{"exact tenth stays", 4, []Line{line}, []float64{2.5}, 3},
+		{"short line gets the floor", 4, []Line{line}, []float64{0.4}, MinShotSec},
+		{"longest line that fits", 4, []Line{line}, []float64{MaxShotSec - SpeechPadSec}, MaxShotSec},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := Shot{ID: "s1", Tier: TierI2V, DurationSec: tc.planned, Dialogue: tc.lines, Status: ShotPlanned}
+			if err := s.MarkVoiced(tc.lineSec); err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(s.DurationSec-tc.want) > 1e-9 {
+				t.Errorf("duration = %v, want %v", s.DurationSec, tc.want)
+			}
+			if s.Status != ShotVoiced {
+				t.Errorf("status = %s, want %s", s.Status, ShotVoiced)
+			}
+		})
+	}
+}
+
+func TestMarkVoicedRejectsBadSpeech(t *testing.T) {
+	line := Line{Text: "..."}
+	tests := []struct {
+		name    string
+		status  ShotStatus
+		lines   []Line
+		lineSec []float64
+		tooLong bool
+	}{
+		{"longer than a shot", ShotPlanned, []Line{line}, []float64{MaxShotSec}, true},
+		{"many lines add up", ShotPlanned, []Line{line, line, line}, []float64{7, 7, 6}, true},
+		{"missing duration", ShotPlanned, []Line{line, line}, []float64{2}, false},
+		{"extra duration", ShotPlanned, nil, []float64{2}, false},
+		{"zero-length audio", ShotPlanned, []Line{line}, []float64{0}, false},
+		{"negative length", ShotPlanned, []Line{line}, []float64{-1}, false},
+		{"NaN length", ShotPlanned, []Line{line}, []float64{math.NaN()}, false},
+		{"infinite length", ShotPlanned, []Line{line}, []float64{math.Inf(1)}, false},
+		{"already keyframed", ShotKeyframed, []Line{line}, []float64{2}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := Shot{ID: "s1", Tier: TierStillMotion, DurationSec: 4, Dialogue: tc.lines, Status: tc.status}
+			err := s.MarkVoiced(tc.lineSec)
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatalf("want ErrInvalid, got %v", err)
+			}
+			if got := errors.Is(err, ErrSpeechTooLong); got != tc.tooLong {
+				t.Fatalf("ErrSpeechTooLong: want %v, got error %v", tc.tooLong, err)
+			}
+			if s.Status != tc.status || s.DurationSec != 4 {
+				t.Fatalf("a refused MarkVoiced changed the shot: %s, %vs", s.Status, s.DurationSec)
+			}
+		})
+	}
+}
+
+func TestShotRendered(t *testing.T) {
+	tests := []struct {
+		tier   RenderTier
+		status ShotStatus
+		want   bool
+	}{
+		{TierStillMotion, ShotVoiced, false},
+		{TierStillMotion, ShotKeyframed, true},
+		{TierMotionComic, ShotKeyframed, true},
+		{TierI2V, ShotKeyframed, false},
+		{TierHero, ShotAnimated, true},
+		{TierI2V, ShotApproved, true},
+		{TierI2V, ShotRejected, false},
+	}
+	for _, tc := range tests {
+		s := Shot{Tier: tc.tier, Status: tc.status}
+		if got := s.Rendered(); got != tc.want {
+			t.Errorf("%s in %s: Rendered() = %v, want %v", tc.tier, tc.status, got, tc.want)
+		}
 	}
 }
 

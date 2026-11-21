@@ -69,10 +69,21 @@ type SpeechRequest struct {
 	Mood    string
 }
 
-// SpeechSynth is a TTS backend.
+// SpeechSynth is a TTS backend. Speech is generated before the keyframe and
+// the clip: the length of a shot's audio fixes the shot's duration
+// (docs/adr/0008-voice-first.md).
 type SpeechSynth interface {
+	// Name identifies the provider and its output format. It is part of
+	// the speech cache key, so switching providers does not serve audio
+	// made by the previous one.
+	Name() string
 	EstimateSpeak(ctx context.Context, req SpeechRequest) (float64, error)
 	Speak(ctx context.Context, req SpeechRequest) (Generated, error)
+	// Duration returns the length in seconds of audio that Speak returned.
+	// It is pure: no I/O, the same bytes always give the same length. The
+	// pipeline calls it on fresh and on cached audio alike, so a rerun
+	// fixes the same duration and hits the same animation cache key.
+	Duration(audio []byte) (float64, error)
 }
 
 // AssetStore keeps binaries by content-addressed key.

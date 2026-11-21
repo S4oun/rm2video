@@ -24,7 +24,7 @@
         "id": { "type": "string", "minLength": 1 },
         "scene_id": { "type": "string", "minLength": 1 },
         "order": { "type": "integer", "minimum": 1 },
-        "duration_sec": { "type": "number", "exclusiveMinimum": 0, "maximum": 20 },
+        "duration_sec": { "type": "number", "exclusiveMinimum": 0, "maximum": 20, "description": "Planned by the screenwriter; before the keyframe the pipeline fixes it from the voiced lines (docs/adr/0008-voice-first.md)." },
         "tier": { "enum": ["T0", "T1", "T2", "T3"] },
         "camera": { "type": "string" },
         "characters": { "type": "array", "items": { "type": "string" } },
