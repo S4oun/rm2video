@@ -5,7 +5,7 @@ package app
 // project for steps that run before shots exist (LLM calls, character
 // sheets); exactly one of ShotID, ChapterID and ProjectID is set.
 type LedgerEntry struct {
-	ShotID    string  `json:"shot_id"`
+	ShotID    string  `json:"shot_id,omitempty"`
 	ChapterID string  `json:"chapter_id,omitempty"`
 	ProjectID string  `json:"project_id,omitempty"`
 	Step      string  `json:"step"`
@@ -19,6 +19,10 @@ type LedgerEntry struct {
 	// Rejected marks a response that was paid for but not used: it failed
 	// validation, was refused, or the call failed after it.
 	Rejected bool `json:"rejected,omitempty"`
+	// Key is the asset the step produced, tried to produce, or read from
+	// the cache. It ties money to an asset, so a shot that reuses a cached
+	// asset keeps the price paid for it (docs/adr/0013-run-journal.md).
+	Key string `json:"key,omitempty"`
 }
 
 // Ledger is the per-run cost record. Unit economics are only knowable if
@@ -37,6 +41,17 @@ func (l Ledger) Total() float64 {
 		t += e.CostUSD
 	}
 	return t
+}
+
+// addPaid adds what was paid for each asset in this ledger to paid. Every
+// billed attempt counts, rejected ones too: they are what it took to get
+// the asset (docs/adr/0013-run-journal.md).
+func (l Ledger) addPaid(paid map[string]float64) {
+	for _, e := range l.Entries {
+		if !e.Cached && e.Key != "" {
+			paid[e.Key] += e.CostUSD
+		}
+	}
 }
 
 // FirstTry counts the generations of the given steps that were made in

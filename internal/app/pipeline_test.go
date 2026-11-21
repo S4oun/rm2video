@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"rm2video/internal/adapters/fake"
 	"rm2video/internal/adapters/fsstore"
@@ -37,8 +38,13 @@ func newPipeline(t *testing.T, root string) *app.Pipeline {
 		Repo:     store,
 		Style:    "modern seinen anime",
 		MaxUSD:   10, // far above a fake chapter; budget_test.go tests the limit
+		Runs:     store,
+		Clock:    &fake.Clock{Start: testStart, Step: time.Second},
 	}
 }
+
+// testStart is when the first run of a test starts by the fake clock.
+var testStart = time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
 
 func project() domain.Project {
 	return domain.Project{
@@ -90,6 +96,9 @@ func TestRunChapterRefusesProjectWithoutRights(t *testing.T) {
 			}
 			if m.calls != 0 || len(res.Ledger.Entries) != 0 {
 				t.Errorf("want no provider calls, got %d calls and %d ledger entries", m.calls, len(res.Ledger.Entries))
+			}
+			if recs := records(t, p); len(recs) != 0 || res.RunID != "" {
+				t.Errorf("a refused project must leave no run record, got %+v", recs)
 			}
 		})
 	}

@@ -20,6 +20,7 @@ import (
 
 	"rm2video/internal/adapters/fake"
 	"rm2video/internal/adapters/fsstore"
+	"rm2video/internal/adapters/sysclock"
 	"rm2video/internal/app"
 	"rm2video/internal/domain"
 	"rm2video/internal/ingest"
@@ -75,6 +76,8 @@ func run() error {
 		Repo:     store,
 		Style:    *style,
 		MaxUSD:   *maxUSD,
+		Runs:     store,
+		Clock:    sysclock.Clock{},
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -82,6 +85,10 @@ func run() error {
 
 	res, err := p.RunChapter(ctx, proj, *chapter)
 	if err != nil {
+		if res.RunID != "" {
+			fmt.Fprintf(os.Stderr, "rm2v: run recorded in %s\n",
+				filepath.Join(*out, "projects", proj.ID, "runs", res.RunID+".json"))
+		}
 		if spent := res.Ledger.Total(); spent > 0 {
 			fmt.Fprintf(os.Stderr, "rm2v: spent $%.4f of the $%.4f limit before stopping\n", spent, *maxUSD)
 		}
@@ -96,6 +103,7 @@ func run() error {
 
 	summary := map[string]any{
 		"project":    res.Project.ID,
+		"run":        res.RunID,
 		"chapter":    *chapter,
 		"characters": len(res.Project.Bible.Characters),
 		"scenes":     len(res.Scenes),

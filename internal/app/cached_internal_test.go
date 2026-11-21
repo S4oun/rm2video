@@ -82,7 +82,7 @@ func TestCachedBooksEveryAttempt(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			p := &Pipeline{Store: memStore{}}
+			p := &Pipeline{Store: memStore{}, Runs: &memJournal{}}
 			run := newRun(t, 1)
 			_, _, err := p.cached(context.Background(), run, tc.target, "bible", "key", tc.gen)
 			if !errors.Is(err, tc.wantErr) {
@@ -112,7 +112,7 @@ func TestCachedBooksEveryAttempt(t *testing.T) {
 }
 
 func TestCachedChapterStepRefusedByBudget(t *testing.T) {
-	p := &Pipeline{Store: memStore{}}
+	p := &Pipeline{Store: memStore{}, Runs: &memJournal{}}
 	called := false
 	gen := generation{
 		estimate: func() (float64, error) { return 0.5, nil },
@@ -132,7 +132,7 @@ func TestCachedChapterStepRefusedByBudget(t *testing.T) {
 }
 
 func TestCachedChapterStepIsFreeOnRerun(t *testing.T) {
-	p := &Pipeline{Store: memStore{}}
+	p := &Pipeline{Store: memStore{}, Runs: &memJournal{}}
 	ctx := context.Background()
 	if _, _, err := p.cached(ctx, newRun(t, 1), forChapter("ch1"), "bible", "key", retried([]float64{0.02}, true, nil)); err != nil {
 		t.Fatal(err)

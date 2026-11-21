@@ -41,6 +41,13 @@ type Pipeline struct {
 	// be positive: there is no unlimited mode. Cache hits cost nothing and
 	// never count against it. See docs/adr/0006-run-budget.md.
 	MaxUSD float64
+
+	// Runs records every run before its first provider call: when, on
+	// which declared rights, with which limit, how it ended and what it
+	// paid for. Clock timestamps the records. Both are required.
+	// See docs/adr/0013-run-journal.md.
+	Runs  ports.RunJournal
+	Clock ports.Clock
 }
 
 // Result is what one chapter run produced.
@@ -48,12 +55,16 @@ type Result struct {
 	Project domain.Project
 	Scenes  []domain.Scene
 	Ledger  Ledger
+	RunID   string // the run's record in Pipeline.Runs; empty if none was made
 }
 
 // runState is what one RunChapter call accumulates while rendering.
 type runState struct {
 	ledger Ledger
 	budget *budget
+	record ports.RunRecord // as written when the run started
+	// paidBefore is what earlier runs of the chapter paid, by asset key.
+	paidBefore map[string]float64
 }
 
 // generation is one provider call: what it is expected to cost and how to
@@ -94,16 +105,21 @@ func single(out ports.Generated, err error) (outcome, error) { return outcome{Ge
 // A project that fails validation is rejected before any provider is
 // called. That includes a project with no declared source rights
 // (domain.ErrRightsRequired).
+//
+// A valid run is recorded in Pipeline.Runs before the first provider call,
+// and the record is updated with the ledger after every paid call and with
+// the outcome at the end, whether the run succeeded or not. See
+// docs/adr/0013-run-journal.md.
 func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index int) (Result, error) {
 	b, err := newBudget(p.MaxUSD)
 	if err != nil {
 		return Result{}, err
 	}
-	run := &runState{budget: b}
 
 	// Checked before the first provider call: a project that is invalid, in
 	// particular one without declared source rights, sends nothing to a
-	// provider and spends nothing. See docs/adr/0007-project-rights.md.
+	// provider, spends nothing and leaves no run record.
+	// See docs/adr/0007-project-rights.md.
 	if err := proj.Validate(); err != nil {
 		return Result{}, err
 	}
@@ -113,6 +129,19 @@ func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index in
 		return Result{}, err
 	}
 
+	run, err := p.startRun(ctx, b, proj, index)
+	if err != nil {
+		return Result{}, err
+	}
+	res, err := p.runChapter(ctx, run, proj, ch, index)
+	res.RunID = run.record.ID
+	return res, p.finishRun(ctx, run, err)
+}
+
+// runChapter is RunChapter after the run is recorded.
+func (p *Pipeline) runChapter(
+	ctx context.Context, run *runState, proj domain.Project, ch domain.Chapter, index int,
+) (Result, error) {
 	bible, err := p.Analyzer.ExtractBible(ctx, []domain.Chapter{ch}, proj.Bible)
 	if err != nil {
 		return Result{}, fmt.Errorf("extract story bible: %w", err)
@@ -139,6 +168,7 @@ func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index in
 			}
 		}
 	}
+	run.chargeShots(scenes)
 
 	if err := p.Repo.SaveProject(ctx, proj); err != nil {
 		return Result{Ledger: run.ledger}, fmt.Errorf("save project: %w", err)
@@ -243,8 +273,9 @@ func forChapter(id string) costTarget { return costTarget{chapterID: id} }
 // forProject books a project step, such as a character sheet.
 func forProject(id string) costTarget { return costTarget{projectID: id} }
 
-func (t costTarget) entry(step string) LedgerEntry {
-	return LedgerEntry{ShotID: t.shotID, ChapterID: t.chapterID, ProjectID: t.projectID, Step: step}
+// entry starts a ledger entry of step for the asset under key.
+func (t costTarget) entry(step, key string) LedgerEntry {
+	return LedgerEntry{ShotID: t.shotID, ChapterID: t.chapterID, ProjectID: t.projectID, Step: step, Key: key}
 }
 
 // cached returns the stored blob for keyMaterial or generates and stores it.
@@ -274,7 +305,7 @@ func (p *Pipeline) cached(
 		if err != nil {
 			return nil, "", fmt.Errorf("%s: cache read: %w", step, err)
 		}
-		hit := t.entry(step)
+		hit := t.entry(step, key)
 		hit.Cached = true
 		run.ledger.Add(hit)
 		return data, key, nil
@@ -319,18 +350,28 @@ func (p *Pipeline) cached(
 		*t.shotCost += total
 	}
 	for i, a := range attempts {
-		e := t.entry(step)
+		e := t.entry(step, key)
 		e.Provider, e.CostUSD, e.Attempt, e.Rejected = out.Provider, a.costUSD, i+1, a.rejected
 		run.ledger.Add(e)
 	}
+	// Every billed attempt reaches the journal before anything else: before
+	// the error of a failed call is returned, and before the asset reaches
+	// the store. Storing first would let a process killed in between leave
+	// a paid asset that every later run takes from the cache as free. The
+	// asset is stored even if the journal write failed: it is paid for.
+	// See docs/adr/0013-run-journal.md.
+	recErr := p.checkpoint(ctx, run)
 	if callErr != nil {
-		return nil, "", errors.Join(fmt.Errorf("%s: generate (billed $%.4f): %w", step, total, callErr), costErr)
+		return nil, "", errors.Join(fmt.Errorf("%s: generate (billed $%.4f): %w", step, total, callErr), costErr, recErr)
 	}
 	if costErr != nil {
-		return nil, "", costErr
+		return nil, "", errors.Join(costErr, recErr)
 	}
 	if err := p.Store.Put(ctx, key, out.Data, out.ContentType); err != nil {
-		return nil, "", fmt.Errorf("%s: store: %w", step, err)
+		return nil, "", errors.Join(fmt.Errorf("%s: store: %w", step, err), recErr)
+	}
+	if recErr != nil {
+		return nil, "", fmt.Errorf("%s: %w", step, recErr)
 	}
 	return out.Data, key, nil
 }
