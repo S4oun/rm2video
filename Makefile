@@ -25,12 +25,12 @@ test-py:
 
 ## demo: run the pipeline on the demo chapter with fake providers.
 demo:
-	go run ./cmd/rm2v -in testdata/demo.txt -out $(OUT)
+	go run ./cmd/rm2v -in testdata/demo.txt -rights own -out $(OUT)
 
 ## contracts: regenerate contracts/examples from a real run.
 contracts:
 	rm -rf .tmp-contracts
-	go run ./cmd/rm2v -in testdata/demo.txt -out .tmp-contracts > /dev/null
+	go run ./cmd/rm2v -in testdata/demo.txt -rights own -out .tmp-contracts > /dev/null
 	python3 scripts/export_examples.py .tmp-contracts/projects/demo contracts/examples
 	rm -rf .tmp-contracts
 

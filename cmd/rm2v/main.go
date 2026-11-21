@@ -1,7 +1,10 @@
 // Command rm2v runs the RM2Video pipeline on a ranobe text file.
 // It is the composition root: the only place that picks concrete adapters.
 //
-//	rm2v -in chapter.txt -out ./out -chapter 1 -mode dramatization -max-usd 1
+//	rm2v -in chapter.txt -rights own -out ./out -chapter 1 -mode dramatization -max-usd 1
+//
+// -rights is required and has no default: the owner of the text states on
+// what basis it may be adapted (docs/adr/0007-project-rights.md).
 package main
 
 import (
@@ -35,6 +38,7 @@ func run() error {
 	chapter := flag.Int("chapter", 1, "chapter index to render")
 	mode := flag.String("mode", string(domain.ModeDramatization), "recap | dramatization")
 	style := flag.String("style", "modern seinen anime, clean line art", "visual style prompt")
+	rights := flag.String("rights", "", "required: basis for adapting the source: own | licensed | public_domain")
 	maxUSD := flag.Float64("max-usd", 1, "spending limit for this run in USD; cache hits are free")
 	flag.Parse()
 
@@ -52,6 +56,7 @@ func run() error {
 		Title:    id,
 		Source:   domain.SourceRanobe,
 		Mode:     domain.AdaptationMode(*mode),
+		Rights:   domain.RightsBasis(*rights),
 		Chapters: ingest.SplitChapters(id, string(text)),
 	}
 
@@ -82,6 +87,9 @@ func run() error {
 		}
 		if errors.Is(err, app.ErrBudgetExceeded) {
 			fmt.Fprintln(os.Stderr, "rm2v: paid assets are cached; rerun with a higher -max-usd to pay only for the rest")
+		}
+		if errors.Is(err, domain.ErrRightsRequired) {
+			fmt.Fprintln(os.Stderr, "rm2v: pass -rights own | licensed | public_domain; nothing was sent to providers")
 		}
 		return fmt.Errorf("run chapter %d: %w", *chapter, err)
 	}

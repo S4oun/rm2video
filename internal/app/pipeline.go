@@ -72,12 +72,23 @@ type generation struct {
 // fails, Result.Ledger still lists what was already spent, and the assets
 // paid for stay in the store, so a rerun with a higher limit pays only for
 // the rest.
+//
+// A project that fails validation is rejected before any provider is
+// called. That includes a project with no declared source rights
+// (domain.ErrRightsRequired).
 func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index int) (Result, error) {
 	b, err := newBudget(p.MaxUSD)
 	if err != nil {
 		return Result{}, err
 	}
 	run := &runState{budget: b}
+
+	// Checked before the first provider call: a project that is invalid, in
+	// particular one without declared source rights, sends nothing to a
+	// provider and spends nothing. See docs/adr/0007-project-rights.md.
+	if err := proj.Validate(); err != nil {
+		return Result{}, err
+	}
 
 	ch, err := proj.Chapter(index)
 	if err != nil {

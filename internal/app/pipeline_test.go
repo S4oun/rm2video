@@ -40,7 +40,55 @@ func newPipeline(t *testing.T, root string) *app.Pipeline {
 func project() domain.Project {
 	return domain.Project{
 		ID: "demo", Title: "Demo", Source: domain.SourceRanobe, Mode: domain.ModeDramatization,
+		Rights:   domain.RightsOwn, // chapterText is our own demo text
 		Chapters: []domain.Chapter{{ID: "demo-ch001", Index: 1, Text: chapterText}},
+	}
+}
+
+// spyAnalyzer records whether the first provider of the pipeline was reached.
+type spyAnalyzer struct {
+	fake.Analyzer
+	called *bool
+}
+
+func (a spyAnalyzer) ExtractBible(ctx context.Context, chs []domain.Chapter, prev domain.StoryBible) (domain.StoryBible, error) {
+	*a.called = true
+	return a.Analyzer.ExtractBible(ctx, chs, prev)
+}
+
+// Without a declared rights basis nothing may reach a provider: not the
+// source text to the LLM, and no paid generation.
+func TestRunChapterRefusesProjectWithoutRights(t *testing.T) {
+	tests := []struct {
+		name         string
+		rights       domain.RightsBasis
+		wantRequired bool
+	}{
+		{"not declared", "", true},
+		{"unknown basis", "fair_use", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, m := meteredPipeline(t, t.TempDir(), 10)
+			analyzed := false
+			p.Analyzer = spyAnalyzer{called: &analyzed}
+			proj := project()
+			proj.Rights = tc.rights
+
+			res, err := p.RunChapter(context.Background(), proj, 1)
+			if !errors.Is(err, domain.ErrInvalid) {
+				t.Fatalf("want ErrInvalid, got %v", err)
+			}
+			if got := errors.Is(err, domain.ErrRightsRequired); got != tc.wantRequired {
+				t.Fatalf("ErrRightsRequired: want %v, got error %v", tc.wantRequired, err)
+			}
+			if analyzed {
+				t.Error("source text reached the story analyzer")
+			}
+			if m.calls != 0 || len(res.Ledger.Entries) != 0 {
+				t.Errorf("want no provider calls, got %d calls and %d ledger entries", m.calls, len(res.Ledger.Entries))
+			}
+		})
 	}
 }
 

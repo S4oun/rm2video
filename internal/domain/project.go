@@ -31,6 +31,26 @@ const (
 	SourceManga  SourceKind = "manga"
 )
 
+// RightsBasis is the ground on which the project owner may adapt the source
+// work. It is a declaration by the owner, not something the system verifies.
+// See docs/adr/0007-project-rights.md.
+type RightsBasis string
+
+const (
+	// RightsOwn means the owner wrote or drew the source work.
+	RightsOwn RightsBasis = "own"
+	// RightsLicensed means the rights holder gave permission to adapt it.
+	RightsLicensed RightsBasis = "licensed"
+	// RightsPublicDomain means the work is not protected by copyright.
+	RightsPublicDomain RightsBasis = "public_domain"
+)
+
+// Valid reports whether r is a known basis. The empty value is not valid:
+// rights are never assumed.
+func (r RightsBasis) Valid() bool {
+	return r == RightsOwn || r == RightsLicensed || r == RightsPublicDomain
+}
+
 // Chapter is one unit of source material.
 type Chapter struct {
 	ID    string `json:"id"`
@@ -45,12 +65,18 @@ type Project struct {
 	Title    string         `json:"title"`
 	Source   SourceKind     `json:"source"`
 	Mode     AdaptationMode `json:"mode"`
+	Rights   RightsBasis    `json:"rights"`
 	Chapters []Chapter      `json:"chapters"`
 	Bible    StoryBible     `json:"story_bible"`
 }
 
 // ErrInvalid is wrapped by every validation error in this package.
 var ErrInvalid = errors.New("invalid")
+
+// ErrRightsRequired means the project does not say on what basis its source
+// may be adapted. Such a project must not be run. Errors carrying it also
+// match ErrInvalid.
+var ErrRightsRequired = errors.New("source rights are not declared")
 
 func invalidf(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrInvalid}, args...)...)
@@ -60,6 +86,14 @@ func invalidf(format string, args ...any) error {
 func (p Project) Validate() error {
 	if p.ID == "" {
 		return invalidf("project id is empty")
+	}
+	if p.Rights == "" {
+		return fmt.Errorf("%w: project %s: %w (want %s, %s or %s)",
+			ErrInvalid, p.ID, ErrRightsRequired, RightsOwn, RightsLicensed, RightsPublicDomain)
+	}
+	if !p.Rights.Valid() {
+		return invalidf("project %s: unknown rights basis %q (want %s, %s or %s)",
+			p.ID, p.Rights, RightsOwn, RightsLicensed, RightsPublicDomain)
 	}
 	if !p.Mode.Valid() {
 		return invalidf("unknown adaptation mode %q", p.Mode)

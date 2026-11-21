@@ -13,6 +13,39 @@ func bible() StoryBible {
 	}
 }
 
+func TestProjectRequiresDeclaredRights(t *testing.T) {
+	base := Project{
+		ID: "p1", Source: SourceRanobe, Mode: ModeRecap,
+		Chapters: []Chapter{{ID: "p1-ch001", Index: 1, Text: "..."}},
+	}
+	tests := []struct {
+		name         string
+		rights       RightsBasis
+		wantInvalid  bool
+		wantRequired bool
+	}{
+		{"own", RightsOwn, false, false},
+		{"licensed", RightsLicensed, false, false},
+		{"public domain", RightsPublicDomain, false, false},
+		{"not declared", "", true, true},
+		{"unknown basis", "fair_use", true, false},
+		{"wrong case", "Own", true, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := base
+			p.Rights = tc.rights
+			err := p.Validate()
+			if got := errors.Is(err, ErrInvalid); got != tc.wantInvalid {
+				t.Fatalf("ErrInvalid: want %v, got error %v", tc.wantInvalid, err)
+			}
+			if got := errors.Is(err, ErrRightsRequired); got != tc.wantRequired {
+				t.Fatalf("ErrRightsRequired: want %v, got error %v", tc.wantRequired, err)
+			}
+		})
+	}
+}
+
 func TestStoryBibleRejectsDuplicateIDs(t *testing.T) {
 	b := bible()
 	b.Locations = append(b.Locations, Location{ID: "c1", Name: "dup"})

@@ -30,8 +30,8 @@ jobs:
         run: go test -race ./...
       - name: demo run is idempotent
         run: |
-          go run ./cmd/rm2v -in testdata/demo.txt -out out > first.json
-          go run ./cmd/rm2v -in testdata/demo.txt -out out > second.json
+          go run ./cmd/rm2v -in testdata/demo.txt -rights own -out out > first.json
+          go run ./cmd/rm2v -in testdata/demo.txt -rights own -out out > second.json
           python3 -c "import json; s=json.load(open('second.json')); assert s['spent_usd']==0 and s['cache_hits']==s['steps'], s"
 
   python:
