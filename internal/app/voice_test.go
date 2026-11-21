@@ -377,3 +377,55 @@ func TestChapterOverTargetStopsBeforeKeyframes(t *testing.T) {
 		})
 	}
 }
+
+// A run that stops while voicing still leaves the bible on disk, and one
+// over its target also the voiced script: the owner casts voices by the
+// bible's character ids and cuts the script by its line timings.
+func TestStoppedVoicingLeavesBibleAndScript(t *testing.T) {
+	errVoice := errors.New("no voice cast for the speaker")
+	tests := []struct {
+		name       string
+		target     float64
+		speech     ports.SpeechSynth
+		want       error
+		wantScenes bool
+	}{
+		{"over the target", 1, fake.Speech{}, domain.ErrOverTarget, true},
+		{"speaker without a voice", 0, failingSpeech{err: errVoice}, errVoice, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			p := newPipeline(t, root)
+			p.Speech = tc.speech
+			p.Writer = shotsWriter{[]domain.Shot{{ID: "sh", DurationSec: 4, Dialogue: []domain.Line{{CharacterID: "char-1", Text: lineFourSec}}}}}
+			proj := project()
+			proj.TargetSec = tc.target
+			if _, err := p.RunChapter(context.Background(), proj, 1); !errors.Is(err, tc.want) {
+				t.Fatalf("want %v, got %v", tc.want, err)
+			}
+			raw, err := os.ReadFile(filepath.Join(root, "projects", "demo", "project.json"))
+			if err != nil {
+				t.Fatalf("project.json not saved: %v", err)
+			}
+			var saved domain.Project
+			if err := json.Unmarshal(raw, &saved); err != nil || len(saved.Bible.Characters) == 0 {
+				t.Fatalf("saved project has no bible: %v", err)
+			}
+			_, err = os.Stat(filepath.Join(root, "projects", "demo", "chapter-001.scenes.json"))
+			if got := err == nil; got != tc.wantScenes {
+				t.Errorf("scenes saved = %v, want %v", got, tc.wantScenes)
+			}
+		})
+	}
+}
+
+// failingSpeech refuses every line, like ElevenLabs without a cast voice.
+type failingSpeech struct {
+	fake.Speech
+	err error
+}
+
+func (f failingSpeech) Speak(context.Context, ports.SpeechRequest) (ports.Generated, error) {
+	return ports.Generated{}, f.err
+}

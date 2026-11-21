@@ -103,6 +103,11 @@ func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index in
 	if err := proj.Validate(); err != nil {
 		return Result{}, err
 	}
+	// Saved before any voice is needed: the owner casts voices by the
+	// character ids in this bible, even if this run stops on a missing one.
+	if err := p.Repo.SaveProject(ctx, proj); err != nil {
+		return Result{}, fmt.Errorf("save project: %w", err)
+	}
 
 	scenes, err := p.Writer.WriteScenes(ctx, ch, proj.Bible, proj.Mode)
 	if err != nil {
@@ -126,6 +131,11 @@ func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index in
 	}
 	runtime := domain.ChapterRuntime(scenes, proj.TargetSec)
 	if err := runtime.Check(); err != nil {
+		// The voiced script is saved, with every line's timing, so the
+		// owner can see what to cut.
+		if serr := p.Repo.SaveScenes(ctx, proj.ID, index, scenes); serr != nil {
+			err = errors.Join(err, fmt.Errorf("save scenes: %w", serr))
+		}
 		return Result{Ledger: run.ledger, Runtime: runtime}, err
 	}
 	for i := range scenes {
