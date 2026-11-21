@@ -23,7 +23,7 @@ flowchart LR
 ## Как запустить агента
 
 - **Локально в Claude Code:** `/review` — ревью текущей ветки относительно `main`. Можно передать путь: `/review internal/app`.
-- **В PR:** workflow `.github/workflows/agent-review.yml` запускается при открытии PR и пишет отчёт комментарием. Нужен секрет `ANTHROPIC_API_KEY` в настройках репозитория.
+- **В PR:** workflow `.github/workflows/agent-review.yml` запускается при открытии PR и пишет отчёт комментарием. Для этого нужен секрет `ANTHROPIC_API_KEY` в настройках репозитория (Settings → Secrets and variables → Actions). Без секрета ревью пропускается с пометкой в логе, а проверка остаётся зелёной: значит, отчёта агента в PR не будет, и `/review` надо запустить локально.
 
 ## Если автор — агент
 
