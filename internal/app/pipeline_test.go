@@ -2,7 +2,10 @@ package app_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"rm2video/internal/adapters/fake"
@@ -137,6 +140,28 @@ func TestRunChapterIsIdempotent(t *testing.T) {
 	}
 	if res.Ledger.CacheHits() != len(res.Ledger.Entries) {
 		t.Fatalf("want every step cached, got %d of %d", res.Ledger.CacheHits(), len(res.Ledger.Entries))
+	}
+}
+
+// The declared basis is stored with the project: a finished run keeps a
+// record of what it was started on.
+func TestRunChapterPersistsDeclaredRights(t *testing.T) {
+	root := t.TempDir()
+	proj := project()
+	proj.Rights = domain.RightsLicensed
+	if _, err := newPipeline(t, root).RunChapter(context.Background(), proj, 1); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "projects", proj.ID, "project.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved domain.Project
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Rights != domain.RightsLicensed {
+		t.Fatalf("want rights %q in project.json, got %q", domain.RightsLicensed, saved.Rights)
 	}
 }
 

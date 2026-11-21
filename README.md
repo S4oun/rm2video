@@ -59,7 +59,7 @@ docs/
 Чеклист один для человека и агента: [docs/review/checklist.md](docs/review/checklist.md). Процесс: [docs/review/process.md](docs/review/process.md).
 
 - Локально в Claude Code: `/review`.
-- В PR: workflow `agent-review` пишет отчёт комментарием (нужен секрет `ANTHROPIC_API_KEY`).
+- В PR: workflow `agent-review` пишет отчёт комментарием, если задан секрет `ANTHROPIC_API_KEY`. Без секрета ревью пропускается.
 - Механические правила проверяет CI, включая правило зависимостей между слоями и синхронность контрактов.
 - Решение о мерже принимает человек.
 
