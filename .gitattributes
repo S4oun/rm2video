@@ -1,0 +1,9 @@
+# Keep LF everywhere, including Windows checkouts with core.autocrlf=true.
+# gofmt, the Makefile and shell steps in CI and in the Docker check image
+# expect LF; CRLF in the working copy makes `gofmt -l` flag every file.
+* text=auto eol=lf
+
+# Windows-only scripts keep CRLF.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
