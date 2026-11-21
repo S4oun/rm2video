@@ -1,0 +1,84 @@
+// Package domain holds the core model of RM2Video: projects, the Story Bible,
+// scenes and shots. It has no dependencies on other internal packages and no
+// I/O. Every rule that must hold regardless of providers lives here.
+package domain
+
+import (
+	"errors"
+	"fmt"
+)
+
+// AdaptationMode decides how a chapter is turned into video.
+type AdaptationMode string
+
+const (
+	// ModeRecap is a narrator voice over illustrative shots.
+	ModeRecap AdaptationMode = "recap"
+	// ModeDramatization voices dialogue per character.
+	ModeDramatization AdaptationMode = "dramatization"
+)
+
+// Valid reports whether m is a known mode.
+func (m AdaptationMode) Valid() bool {
+	return m == ModeRecap || m == ModeDramatization
+}
+
+// SourceKind is the type of the original work.
+type SourceKind string
+
+const (
+	SourceRanobe SourceKind = "ranobe"
+	SourceManga  SourceKind = "manga"
+)
+
+// Chapter is one unit of source material.
+type Chapter struct {
+	ID    string `json:"id"`
+	Index int    `json:"index"`
+	Title string `json:"title"`
+	Text  string `json:"text"`
+}
+
+// Project is the aggregate root: one source work being adapted.
+type Project struct {
+	ID       string         `json:"id"`
+	Title    string         `json:"title"`
+	Source   SourceKind     `json:"source"`
+	Mode     AdaptationMode `json:"mode"`
+	Chapters []Chapter      `json:"chapters"`
+	Bible    StoryBible     `json:"story_bible"`
+}
+
+// ErrInvalid is wrapped by every validation error in this package.
+var ErrInvalid = errors.New("invalid")
+
+func invalidf(format string, args ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{ErrInvalid}, args...)...)
+}
+
+// Validate checks project-level invariants.
+func (p Project) Validate() error {
+	if p.ID == "" {
+		return invalidf("project id is empty")
+	}
+	if !p.Mode.Valid() {
+		return invalidf("unknown adaptation mode %q", p.Mode)
+	}
+	if p.Source != SourceRanobe && p.Source != SourceManga {
+		return invalidf("unknown source kind %q", p.Source)
+	}
+	if len(p.Chapters) == 0 {
+		return invalidf("project %s has no chapters", p.ID)
+	}
+	return p.Bible.Validate()
+}
+
+// Chapter returns the chapter at the given index.
+func (p Project) Chapter(index int) (Chapter, error) {
+	for _, c := range p.Chapters {
+		if c.Index == index {
+			return c, nil
+		}
+	}
+	return Chapter{}, invalidf("chapter %d not found", index)
+}

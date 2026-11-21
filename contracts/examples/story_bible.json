@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "characters": [
+    {
+      "id": "char-1",
+      "name": "Аки",
+      "appearance": "TBD: describe Аки",
+      "voice_id": "voice-char-1"
+    },
+    {
+      "id": "char-2",
+      "name": "Рен",
+      "appearance": "TBD: describe Рен",
+      "voice_id": "voice-char-2"
+    }
+  ],
+  "locations": []
+}

@@ -1,0 +1,61 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - run: go vet ./...
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.5.0
+      - name: tests (includes archtest and contract examples)
+        run: go test -race ./...
+      - name: demo run is idempotent
+        run: |
+          go run ./cmd/rm2v -in testdata/demo.txt -out out > first.json
+          go run ./cmd/rm2v -in testdata/demo.txt -out out > second.json
+          python3 -c "import json; s=json.load(open('second.json')); assert s['spent_usd']==0 and s['cache_hits']==s['steps'], s"
+
+  python:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: workers/ml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: python -m pytest -q
+
+  contracts-in-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make contracts
+      - name: examples match the code
+        run: git diff --exit-code contracts/examples || (echo "Run 'make contracts' and commit the result" && exit 1)

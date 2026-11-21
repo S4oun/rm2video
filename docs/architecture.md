@@ -1,0 +1,90 @@
+# Архитектура RM2Video
+
+## Слои
+
+Гексагональная архитектура (ports & adapters), см. [ADR-0001](adr/0001-hexagonal-architecture.md).
+
+```mermaid
+flowchart LR
+  cmd["cmd/*<br/>composition root"] --> adapters
+  cmd --> app
+  adapters["internal/adapters/*<br/>fake, fsstore, (seedance, kling, s3, postgres…)"] --> ports
+  app["internal/app<br/>use cases, кэш, учёт стоимости, роутинг"] --> ports
+  ports["internal/ports<br/>интерфейсы"] --> domain
+  app --> domain
+  adapters --> domain
+  ingest["internal/ingest<br/>разбор исходников"] --> domain
+  domain["internal/domain<br/>модель и инварианты"]
+```
+
+| Слой | Что лежит | Может импортировать |
+|---|---|---|
+| `domain` | Project, StoryBible, Scene, Shot, статусы, уровни рендера, валидация | только stdlib |
+| `ports` | Интерфейсы: StoryAnalyzer, Screenwriter, ImageGenerator, VideoProvider, SpeechSynth, AssetStore, ProjectRepository | `domain` |
+| `app` | Pipeline, кэш генераций, Ledger, VideoRouter | `domain`, `ports` |
+| `ingest` | Нарезка ранобе на главы (позже — CBZ/PDF манги) | `domain` |
+| `adapters` | Реализации портов | `domain`, `ports` |
+| `cmd` | Сборка зависимостей, CLI/API | всё |
+
+Правило проверяет `internal/archtest`: нарушение ломает `make check`.
+
+## Пайплайн главы
+
+```mermaid
+flowchart TD
+  A[Глава] --> B[StoryAnalyzer → Story Bible]
+  B --> C{Bible валидна?}
+  C -- нет --> X[ошибка]
+  C -- да --> D[Screenwriter → сцены и кадры]
+  D --> E{Кадры ссылаются на Bible?}
+  E -- нет --> X
+  E -- да --> F[Для каждого кадра]
+  F --> G{Уровень}
+  G -- T0 --> H[Панель манги]
+  G -- T1–T3 --> I[Keyframe через ImageGenerator]
+  H --> J{T2/T3?}
+  I --> J
+  J -- да --> K[VideoRouter → VideoProvider]
+  J -- нет --> L[TTS по репликам]
+  K --> L
+  L --> M[Сохранить сцены и Ledger]
+```
+
+Каждая генерация проходит через `Pipeline.cached`:
+
+- ключ = `шаг/sha256(входы, влияющие на результат)`;
+- если ключ есть в AssetStore, провайдер не вызывается, а в Ledger пишется запись `cached: true`;
+- если нет — генерируем, атомарно сохраняем, записываем стоимость.
+
+Отсюда два свойства, на которые опирается продукт: повторный запуск ничего не стоит (тест `TestRunChapterIsIdempotent`), а у каждого цента есть привязка к кадру.
+
+## Статусы кадра
+
+```mermaid
+stateDiagram-v2
+  [*] --> planned
+  planned --> keyframed
+  planned --> voiced
+  keyframed --> animated
+  keyframed --> voiced
+  animated --> voiced
+  voiced --> approved
+  keyframed --> rejected
+  animated --> rejected
+  voiced --> rejected
+  approved --> rejected
+  rejected --> planned
+```
+
+`rejected → planned` — путь перегенерации из ревью. При этом переходе растёт счётчик дублей `Shot.Take` и сбрасываются сгенерированные ассеты. `Take` входит в ключ кэша, поэтому новый дубль действительно генерируется заново.
+
+## Где что будет жить дальше
+
+| Фаза | Что добавляется | Куда |
+|---|---|---|
+| 0 | Реальные LLM, image и TTS вместо фейков | `internal/adapters/<provider>` |
+| 0 | Сборка видео через ffmpeg | новый порт `Assembler` + `internal/adapters/ffmpeg` |
+| 1 | Манга: панели, OCR, T0 | `workers/ml` + порт `PanelExtractor` |
+| 2 | I2V-провайдеры, проверка консистентности | `internal/adapters/{seedance,kling,…}`, `workers/ml` |
+| 2 | Temporal вместо in-process пайплайна | см. [ADR-0002](adr/0002-in-process-pipeline-first.md) |
+| 3 | HTTP API, ревью-редактор, Postgres, S3 | `cmd/api`, `internal/adapters/{postgres,s3}` |

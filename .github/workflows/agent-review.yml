@@ -1,0 +1,46 @@
+name: agent-review
+
+# Агент-ревьюер проходит docs/review/checklist.md и пишет отчёт в PR.
+# Нужен секрет ANTHROPIC_API_KEY. Вердикт агента совещательный:
+# решение о мерже принимает человек (см. docs/review/process.md).
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: agent-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    # PR из форков не получают секреты, а драфты ревьюить рано.
+    if: ${{ !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            Сделай ревью этого pull request (#${{ github.event.pull_request.number }}).
+
+            1. Прочитай CLAUDE.md, docs/architecture.md и docs/review/checklist.md.
+            2. Посмотри дифф: git diff origin/${{ github.base_ref }}...HEAD
+            3. Пройди чеклист целиком. Изменённые файлы читай полностью, не только ханки.
+            4. Опубликуй ОДИН комментарий в PR через `gh pr comment` строго в формате
+               из раздела «Формат отчёта» чеклиста, на русском.
+
+            Файлы не меняй. Для blocker и major обязателен сценарий отказа.
+            Если находок нет, так и напиши.
+          claude_args: |
+            --max-turns 30
+            --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(gh pr comment:*),Bash(gh pr view:*)"

@@ -1,0 +1,13 @@
+# Замени OWNER на свой GitHub-логин (без этого файл не действует).
+# Изменения в ядре, контрактах и правилах ревью всегда смотрит человек.
+
+/internal/domain/    OWNER
+/internal/ports/     OWNER
+/internal/app/       OWNER
+/internal/archtest/  OWNER
+/contracts/          OWNER
+/docs/adr/           OWNER
+/docs/review/        OWNER
+/CLAUDE.md           OWNER
+/.claude/            OWNER
+/.github/            OWNER

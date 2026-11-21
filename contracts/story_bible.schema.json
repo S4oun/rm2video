@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rm2video.local/contracts/story_bible.schema.json",
+  "title": "StoryBible",
+  "description": "Canonical world description shared by every generation step. Mirrors internal/domain.StoryBible.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "characters", "locations"],
+  "properties": {
+    "version": { "type": "integer", "minimum": 0 },
+    "characters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "name", "appearance"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "name": { "type": "string", "minLength": 1 },
+          "aliases": { "type": "array", "items": { "type": "string" } },
+          "appearance": { "type": "string" },
+          "personality": { "type": "string" },
+          "voice_id": { "type": "string" },
+          "ref_images": { "type": "array", "items": { "$ref": "#/$defs/asset" } }
+        }
+      }
+    },
+    "locations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "name", "description"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "name": { "type": "string" },
+          "description": { "type": "string" }
+        }
+      }
+    },
+    "glossary": { "type": "object", "additionalProperties": { "type": "string" } }
+  },
+  "$defs": {
+    "asset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "key"],
+      "properties": {
+        "kind": { "enum": ["panel", "ref_image", "keyframe", "clip", "speech"] },
+        "key": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

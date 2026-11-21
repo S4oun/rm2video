@@ -1,0 +1,23 @@
+# pipeline output and caches
+/out/
+/.tmp-contracts/
+
+# secrets
+.env
+.env.*
+/secrets/
+
+# Go
+/bin/
+*.test
+coverage.out
+
+# Python
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/
+*.egg-info/
+
+# local Claude Code settings
+.claude/settings.local.json

@@ -1,0 +1,95 @@
+// Command rm2v runs the RM2Video pipeline on a ranobe text file.
+// It is the composition root: the only place that picks concrete adapters.
+//
+//	rm2v -in chapter.txt -out ./out -chapter 1 -mode dramatization
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+
+	"rm2video/internal/adapters/fake"
+	"rm2video/internal/adapters/fsstore"
+	"rm2video/internal/app"
+	"rm2video/internal/domain"
+	"rm2video/internal/ingest"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "rm2v:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	in := flag.String("in", "", "path to a ranobe .txt file")
+	out := flag.String("out", "out", "output directory for assets and project files")
+	chapter := flag.Int("chapter", 1, "chapter index to render")
+	mode := flag.String("mode", string(domain.ModeDramatization), "recap | dramatization")
+	style := flag.String("style", "modern seinen anime, clean line art", "visual style prompt")
+	flag.Parse()
+
+	if *in == "" {
+		return fmt.Errorf("-in is required")
+	}
+	text, err := os.ReadFile(*in)
+	if err != nil {
+		return fmt.Errorf("read input: %w", err)
+	}
+
+	id := strings.TrimSuffix(filepath.Base(*in), filepath.Ext(*in))
+	proj := domain.Project{
+		ID:       id,
+		Title:    id,
+		Source:   domain.SourceRanobe,
+		Mode:     domain.AdaptationMode(*mode),
+		Chapters: ingest.SplitChapters(id, string(text)),
+	}
+
+	store, err := fsstore.New(*out)
+	if err != nil {
+		return fmt.Errorf("open store: %w", err)
+	}
+	// Phase 0 wiring: fake providers. Real adapters replace these one by one.
+	p := &app.Pipeline{
+		Analyzer: fake.Analyzer{},
+		Writer:   fake.Screenwriter{},
+		Images:   fake.Images{},
+		Video:    app.NewVideoRouter(fake.Video{}),
+		Speech:   fake.Speech{},
+		Store:    store,
+		Repo:     store,
+		Style:    *style,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	res, err := p.RunChapter(ctx, proj, *chapter)
+	if err != nil {
+		return fmt.Errorf("run chapter %d: %w", *chapter, err)
+	}
+
+	summary := map[string]any{
+		"project":    res.Project.ID,
+		"chapter":    *chapter,
+		"characters": len(res.Project.Bible.Characters),
+		"scenes":     len(res.Scenes),
+		"spent_usd":  res.Ledger.Total(),
+		"cache_hits": res.Ledger.CacheHits(),
+		"steps":      len(res.Ledger.Entries),
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(summary); err != nil {
+		return fmt.Errorf("write summary: %w", err)
+	}
+	return nil
+}

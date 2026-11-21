@@ -1,0 +1,135 @@
+[
+  {
+    "id": "demo-ch001-sc1",
+    "chapter_id": "demo-ch001",
+    "summary": "Утро было тихим.",
+    "shots": [
+      {
+        "id": "demo-ch001-sc1-sh1",
+        "scene_id": "demo-ch001-sc1",
+        "order": 1,
+        "duration_sec": 4,
+        "tier": "T1",
+        "camera": "medium",
+        "characters": [],
+        "action": "Утро было тихим.",
+        "status": "voiced",
+        "take": 0,
+        "assets": [
+          {
+            "kind": "keyframe",
+            "key": "keyframe/b1231a5cdd384324b756bd8c1166c254a70541535ea4468efada2e6747225bf5"
+          }
+        ],
+        "cost_usd": 0.04
+      },
+      {
+        "id": "demo-ch001-sc1-sh2",
+        "scene_id": "demo-ch001-sc1",
+        "order": 2,
+        "duration_sec": 4,
+        "tier": "T1",
+        "camera": "medium",
+        "characters": [
+          "char-1",
+          "char-2"
+        ],
+        "action": "Когда Аки вышла из дома, её уже ждал Рен.",
+        "status": "voiced",
+        "take": 0,
+        "assets": [
+          {
+            "kind": "keyframe",
+            "key": "keyframe/c3f96011fc75a18932b7b515a110b4af22ed2051da7395b03be649f9ab00cabc"
+          }
+        ],
+        "cost_usd": 0.04
+      },
+      {
+        "id": "demo-ch001-sc1-sh3",
+        "scene_id": "demo-ch001-sc1",
+        "order": 3,
+        "duration_sec": 4,
+        "tier": "T1",
+        "camera": "medium",
+        "characters": [
+          "char-1",
+          "char-2"
+        ],
+        "action": "— Ты опять опоздала, Аки, — сказал Рен.",
+        "dialogue": [
+          {
+            "character_id": "char-1",
+            "text": "Ты опять опоздала, Аки, — сказал Рен."
+          }
+        ],
+        "status": "voiced",
+        "take": 0,
+        "assets": [
+          {
+            "kind": "keyframe",
+            "key": "keyframe/d99259e60d1ce7181948a489b6c147c68562bae3f77223aca43a9b32855ff7ca"
+          },
+          {
+            "kind": "speech",
+            "key": "speech/7e47c576b3839843cbd84e261834e9e87c52c7abf2f5ec762413b1c591f69ff4"
+          }
+        ],
+        "cost_usd": 0.04074
+      },
+      {
+        "id": "demo-ch001-sc1-sh4",
+        "scene_id": "demo-ch001-sc1",
+        "order": 4,
+        "duration_sec": 4,
+        "tier": "T2",
+        "camera": "medium",
+        "characters": [
+          "char-2"
+        ],
+        "action": "Они пошли к школе, и Рен молчал всю дорогу.",
+        "status": "voiced",
+        "take": 0,
+        "assets": [
+          {
+            "kind": "keyframe",
+            "key": "keyframe/5843ba0f7a3e1b08fa1c2984b86f659f3a8088a1aaf8cfc3c9b4551ef92580cf"
+          },
+          {
+            "kind": "clip",
+            "key": "animate/3253618a1cae8c1a8c4518c0f902b89dc4dcc01bb7f9ad818f1c55ab19644634"
+          }
+        ],
+        "cost_usd": 0.48
+      }
+    ]
+  },
+  {
+    "id": "demo-ch001-sc2",
+    "chapter_id": "demo-ch001",
+    "summary": "Аки думала о вчерашнем сне.",
+    "shots": [
+      {
+        "id": "demo-ch001-sc2-sh1",
+        "scene_id": "demo-ch001-sc2",
+        "order": 1,
+        "duration_sec": 4,
+        "tier": "T1",
+        "camera": "medium",
+        "characters": [
+          "char-1"
+        ],
+        "action": "Аки думала о вчерашнем сне.",
+        "status": "voiced",
+        "take": 0,
+        "assets": [
+          {
+            "kind": "keyframe",
+            "key": "keyframe/3ba75b3edc6ad9c086c53b5f57ada3526ecaa2565bd67e2098c6a4f017fbfd59"
+          }
+        ],
+        "cost_usd": 0.04
+      }
+    ]
+  }
+]
