@@ -18,9 +18,10 @@ import (
 // Prices mimic real providers so ledger math is exercised. They are
 // illustrative, not quotes.
 const (
-	KeyframeUSD     = 0.04
-	VideoUSDPerSec  = 0.11
-	SpeechUSDPerRun = 0.00002
+	KeyframeUSD       = 0.04
+	CharacterSheetUSD = 0.08
+	VideoUSDPerSec    = 0.11
+	SpeechUSDPerRun   = 0.00002
 )
 
 // Analyzer treats capitalised words seen at least twice mid-sentence as
@@ -143,8 +144,10 @@ func clip(s string, n int) string {
 	return string([]rune(s)[:n]) + "…"
 }
 
-// Images returns a placeholder keyframe.
+// Images returns placeholder keyframes and character sheets.
 type Images struct{}
+
+func (Images) Name() string { return "fake-image" }
 
 // EstimateKeyframe is exact: the fake bills a flat price per keyframe.
 func (Images) EstimateKeyframe(context.Context, ports.KeyframeRequest) (float64, error) {
@@ -155,6 +158,18 @@ func (Images) Keyframe(_ context.Context, req ports.KeyframeRequest) (ports.Gene
 	return ports.Generated{
 		Data: []byte("FAKE-KEYFRAME " + req.Shot.ID), ContentType: "image/png",
 		Provider: "fake-image", CostUSD: KeyframeUSD,
+	}, nil
+}
+
+// EstimateCharacterSheet is exact: the fake bills a flat price per sheet.
+func (Images) EstimateCharacterSheet(context.Context, ports.CharacterSheetRequest) (float64, error) {
+	return CharacterSheetUSD, nil
+}
+
+func (Images) CharacterSheet(_ context.Context, req ports.CharacterSheetRequest) (ports.Generated, error) {
+	return ports.Generated{
+		Data: []byte("FAKE-SHEET " + req.Appearance), ContentType: "image/png",
+		Provider: "fake-image", CostUSD: CharacterSheetUSD,
 	}, nil
 }
 

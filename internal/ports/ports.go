@@ -5,9 +5,16 @@ package ports
 
 import (
 	"context"
+	"errors"
 
 	"rm2video/internal/domain"
 )
+
+// ErrContentRefused means a provider declined the request under its content
+// policy. Unlike a transient failure it will not succeed on retry with the
+// same input, so adapters return it unretried and wrapped with the
+// provider's reason. Match it with errors.Is.
+var ErrContentRefused = errors.New("provider refused the request under its content policy")
 
 // Generated is the raw output of any generative provider.
 type Generated struct {
@@ -28,22 +35,47 @@ type Screenwriter interface {
 	WriteScenes(ctx context.Context, ch domain.Chapter, bible domain.StoryBible, mode domain.AdaptationMode) ([]domain.Scene, error)
 }
 
+// RefImage is the content of one reference picture. The pipeline loads it
+// from the asset store, so adapters never read the store themselves.
+type RefImage struct {
+	CharacterID string
+	Data        []byte
+}
+
 // KeyframeRequest asks for one still image of a shot.
 type KeyframeRequest struct {
 	Shot       domain.Shot
 	Characters []domain.Character // resolved from the bible, with ref images
 	Style      string
+	// References holds the bytes of every Characters[i].RefImages, in the
+	// order of Characters and then of RefImages.
+	References []RefImage
+}
+
+// CharacterSheetRequest asks for a reference sheet of one character: the
+// same person from several angles on a plain background, used later as a
+// reference for every keyframe the character appears in. Only fields that
+// change the picture belong here: they form the cache key.
+type CharacterSheetRequest struct {
+	Appearance string
+	Style      string
 }
 
 // ImageGenerator produces keyframes and character sheets.
+//
+// Name identifies the provider and model; it is part of every image cache
+// key, so switching models never serves another model's picture.
 //
 // Every generative port pairs a call with an Estimate* method. The pipeline
 // asks for the estimate before the call and refuses to spend past the run
 // budget (docs/adr/0006-run-budget.md). An estimate must not be lower than
 // what the call will be billed: an underestimate lets a run overspend.
 type ImageGenerator interface {
+	Name() string
 	EstimateKeyframe(ctx context.Context, req KeyframeRequest) (float64, error)
 	Keyframe(ctx context.Context, req KeyframeRequest) (Generated, error)
+	EstimateCharacterSheet(ctx context.Context, req CharacterSheetRequest) (float64, error)
+	CharacterSheet(ctx context.Context, req CharacterSheetRequest) (Generated, error)
 }
 
 // AnimateRequest asks an image-to-video model to animate a keyframe.

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"rm2video/internal/domain"
 	"rm2video/internal/ports"
@@ -50,11 +51,32 @@ type Result struct {
 	Ledger  Ledger
 }
 
+// Generation steps. Each one prefixes its cache keys.
+const (
+	stepCharacterSheet = "charsheet"
+	stepKeyframe       = "keyframe"
+	stepAnimate        = "animate"
+	stepSpeech         = "speech"
+)
+
 // runState is what one RunChapter call accumulates while rendering.
 type runState struct {
 	ledger Ledger
 	budget *budget
+	refs   map[string][]byte // reference images by asset key, loaded once per run
 }
+
+// target is what a generation is billed to: a shot or a character. The
+// ledger and budget errors name it.
+type target struct {
+	shotID      string
+	characterID string
+	cost        *float64 // accumulates spend on the target; nil if not tracked
+}
+
+func shotTarget(s *domain.Shot) target { return target{shotID: s.ID, cost: &s.CostUSD} }
+
+func characterTarget(id string) target { return target{characterID: id} }
 
 // generation is one provider call: what it is expected to cost and how to
 // make it.
@@ -81,7 +103,7 @@ func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index in
 	if err != nil {
 		return Result{}, err
 	}
-	run := &runState{budget: b}
+	run := &runState{budget: b, refs: map[string][]byte{}}
 
 	// Checked before the first provider call: a project that is invalid, in
 	// particular one without declared source rights, sends nothing to a
@@ -112,6 +134,10 @@ func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index in
 		if err := sc.Validate(proj.Bible); err != nil {
 			return Result{}, fmt.Errorf("screenwriter output: %w", err)
 		}
+	}
+
+	if err := p.characterSheets(ctx, run, &proj.Bible, scenes); err != nil {
+		return Result{Ledger: run.ledger}, err
 	}
 
 	for i := range scenes {
@@ -147,12 +173,31 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 		keyframe = data
 	} else {
 		chars := make([]domain.Character, 0, len(s.Characters))
+		var refs []ports.RefImage
+		var refSums []string
 		for _, id := range s.Characters {
 			c, _ := bible.Character(id) // existence checked by Shot.Validate
 			chars = append(chars, c)
+			for _, ref := range c.RefImages {
+				data, err := p.refImage(ctx, run, ref.Key)
+				if err != nil {
+					return fmt.Errorf("reference image %s of character %s: %w", ref.Key, c.ID, err)
+				}
+				refs = append(refs, ports.RefImage{CharacterID: c.ID, Data: data})
+				refSums = append(refSums, sum(data))
+			}
 		}
-		req := ports.KeyframeRequest{Shot: fp, Characters: chars, Style: p.Style}
-		data, key, err := p.cached(ctx, run, s, "keyframe", req, generation{
+		req := ports.KeyframeRequest{Shot: fp, Characters: chars, Style: p.Style, References: refs}
+		// The reference bytes are keyed by their hash: a sheet or a user
+		// reference that changes must change the keyframe.
+		keyMaterial := struct {
+			Provider   string
+			Shot       domain.Shot
+			Characters []domain.Character
+			Style      string
+			References []string
+		}{p.Images.Name(), fp, chars, p.Style, refSums}
+		data, key, err := p.cached(ctx, run, shotTarget(s), stepKeyframe, keyMaterial, generation{
 			estimate: func() (float64, error) { return p.Images.EstimateKeyframe(ctx, req) },
 			call:     func() (ports.Generated, error) { return p.Images.Keyframe(ctx, req) },
 		})
@@ -177,7 +222,7 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 			Shot     domain.Shot
 			Keyframe string
 		}{prov.Name(), fp, sum(keyframe)}
-		_, key, err := p.cached(ctx, run, s, "animate", keyMaterial, generation{
+		_, key, err := p.cached(ctx, run, shotTarget(s), stepAnimate, keyMaterial, generation{
 			estimate: func() (float64, error) { return prov.EstimateAnimate(ctx, req) },
 			call:     func() (ports.Generated, error) { return prov.Animate(ctx, req) },
 		})
@@ -196,7 +241,7 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 			voice = c.VoiceID
 		}
 		req := ports.SpeechRequest{VoiceID: voice, Text: line.Text, Mood: s.Mood}
-		_, key, err := p.cached(ctx, run, s, "speech", req, generation{
+		_, key, err := p.cached(ctx, run, shotTarget(s), stepSpeech, req, generation{
 			estimate: func() (float64, error) { return p.Speech.EstimateSpeak(ctx, req) },
 			call:     func() (ports.Generated, error) { return p.Speech.Speak(ctx, req) },
 		})
@@ -208,12 +253,88 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 	return s.Transition(domain.ShotVoiced)
 }
 
+// characterSheets gives every character that appears in a keyframe of this
+// chapter a generated reference sheet, so its looks hold from shot to shot.
+// The sheet is drawn from Appearance and the project style, stored as a
+// ref_image asset and listed in Character.RefImages; renderShot then passes
+// it to every keyframe of that character.
+//
+// A sheet the pipeline generated earlier is replaced by the one for the
+// current appearance and style (a cache hit if neither changed). A character
+// with reference images the user supplied gets no sheet: those references
+// win. A character without an appearance gets none either: there is nothing
+// to draw from.
+func (p *Pipeline) characterSheets(ctx context.Context, run *runState, bible *domain.StoryBible, scenes []domain.Scene) error {
+	needed := map[string]bool{}
+	for _, sc := range scenes {
+		for _, s := range sc.Shots {
+			if !s.Tier.NeedsKeyframe() {
+				continue
+			}
+			for _, id := range s.Characters {
+				needed[id] = true
+			}
+		}
+	}
+	for i := range bible.Characters {
+		c := &bible.Characters[i]
+		if !needed[c.ID] {
+			continue
+		}
+		var supplied []domain.AssetRef
+		for _, ref := range c.RefImages {
+			if !isGeneratedSheet(ref) {
+				supplied = append(supplied, ref)
+			}
+		}
+		if len(supplied) > 0 || strings.TrimSpace(c.Appearance) == "" {
+			c.RefImages = supplied
+			continue
+		}
+		req := ports.CharacterSheetRequest{Appearance: c.Appearance, Style: p.Style}
+		keyMaterial := struct {
+			Provider string
+			Request  ports.CharacterSheetRequest
+		}{p.Images.Name(), req}
+		data, key, err := p.cached(ctx, run, characterTarget(c.ID), stepCharacterSheet, keyMaterial, generation{
+			estimate: func() (float64, error) { return p.Images.EstimateCharacterSheet(ctx, req) },
+			call:     func() (ports.Generated, error) { return p.Images.CharacterSheet(ctx, req) },
+		})
+		if err != nil {
+			return fmt.Errorf("character sheet for %s: %w", c.ID, err)
+		}
+		run.refs[key] = data
+		c.RefImages = []domain.AssetRef{{Kind: domain.AssetRefImage, Key: key}}
+	}
+	return nil
+}
+
+// isGeneratedSheet reports whether ref is a sheet made by characterSheets
+// rather than a reference the user supplied.
+func isGeneratedSheet(ref domain.AssetRef) bool {
+	return ref.Kind == domain.AssetRefImage && strings.HasPrefix(ref.Key, stepCharacterSheet+"/")
+}
+
+// refImage returns the bytes of a reference image, reading the store at
+// most once per key and run.
+func (p *Pipeline) refImage(ctx context.Context, run *runState, key string) ([]byte, error) {
+	if data, ok := run.refs[key]; ok {
+		return data, nil
+	}
+	data, err := p.Store.Get(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("load: %w", err)
+	}
+	run.refs[key] = data
+	return data, nil
+}
+
 // cached returns the stored blob for keyMaterial or generates and stores it.
-// Every call, cached or not, is written to the ledger. A cache miss reserves
-// the estimated cost in the run budget before the provider is called; if the
-// budget would be exceeded the provider is not called at all.
+// Every call, cached or not, is written to the ledger against t. A cache
+// miss reserves the estimated cost in the run budget before the provider is
+// called; if the budget would be exceeded the provider is not called at all.
 func (p *Pipeline) cached(
-	ctx context.Context, run *runState, s *domain.Shot, step string, keyMaterial any, gen generation,
+	ctx context.Context, run *runState, t target, step string, keyMaterial any, gen generation,
 ) ([]byte, string, error) {
 	raw, err := json.Marshal(keyMaterial)
 	if err != nil {
@@ -230,7 +351,7 @@ func (p *Pipeline) cached(
 		if err != nil {
 			return nil, "", fmt.Errorf("%s: cache read: %w", step, err)
 		}
-		run.ledger.Add(LedgerEntry{ShotID: s.ID, Step: step, Cached: true})
+		run.ledger.Add(LedgerEntry{ShotID: t.shotID, CharacterID: t.characterID, Step: step, Cached: true})
 		return data, key, nil
 	}
 
@@ -238,7 +359,7 @@ func (p *Pipeline) cached(
 	if err != nil {
 		return nil, "", fmt.Errorf("%s: estimate cost: %w", step, err)
 	}
-	if err := run.budget.reserve(s.ID, step, estimate); err != nil {
+	if err := run.budget.reserve(t, step, estimate); err != nil {
 		return nil, "", err
 	}
 	out, err := gen.call()
@@ -256,8 +377,12 @@ func (p *Pipeline) cached(
 		cost = estimate
 	}
 	run.budget.settle(estimate, cost)
-	s.CostUSD += cost
-	run.ledger.Add(LedgerEntry{ShotID: s.ID, Step: step, Provider: out.Provider, CostUSD: cost})
+	if t.cost != nil {
+		*t.cost += cost
+	}
+	run.ledger.Add(LedgerEntry{
+		ShotID: t.shotID, CharacterID: t.characterID, Step: step, Provider: out.Provider, CostUSD: cost,
+	})
 	if costErr != nil {
 		return nil, "", costErr
 	}

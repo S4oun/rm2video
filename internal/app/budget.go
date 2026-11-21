@@ -30,7 +30,8 @@ const budgetSlack = 1e-9
 // BudgetError describes the call that was refused. Nothing was sent to the
 // provider for it.
 type BudgetError struct {
-	ShotID      string
+	ShotID      string // empty for a step that belongs to no shot
+	CharacterID string // set for a character sheet
 	Step        string
 	SpentUSD    float64 // committed spend plus in-flight reservations
 	EstimateUSD float64
@@ -38,8 +39,12 @@ type BudgetError struct {
 }
 
 func (e *BudgetError) Error() string {
-	return fmt.Sprintf("%s: shot %s step %s needs ~$%.4f, already $%.4f of $%.4f",
-		ErrBudgetExceeded, e.ShotID, e.Step, e.EstimateUSD, e.SpentUSD, e.LimitUSD)
+	subject := "shot " + e.ShotID
+	if e.ShotID == "" && e.CharacterID != "" {
+		subject = "character " + e.CharacterID
+	}
+	return fmt.Sprintf("%s: %s step %s needs ~$%.4f, already $%.4f of $%.4f",
+		ErrBudgetExceeded, subject, e.Step, e.EstimateUSD, e.SpentUSD, e.LimitUSD)
 }
 
 // Unwrap makes errors.Is(err, ErrBudgetExceeded) true.
@@ -66,7 +71,7 @@ func newBudget(limitUSD float64) (*budget, error) {
 }
 
 // reserve holds estimate for one call or refuses it.
-func (b *budget) reserve(shotID, step string, estimate float64) error {
+func (b *budget) reserve(t target, step string, estimate float64) error {
 	if !validUSD(estimate) {
 		return fmt.Errorf("%s: invalid cost estimate %v", step, estimate)
 	}
@@ -76,7 +81,7 @@ func (b *budget) reserve(shotID, step string, estimate float64) error {
 	// Written so that a NaN anywhere refuses instead of passing.
 	if !(committed+estimate <= b.limit+budgetSlack) {
 		return &BudgetError{
-			ShotID: shotID, Step: step,
+			ShotID: t.shotID, CharacterID: t.characterID, Step: step,
 			SpentUSD: committed, EstimateUSD: estimate, LimitUSD: b.limit,
 		}
 	}

@@ -11,15 +11,18 @@ import (
 	"rm2video/internal/ports"
 )
 
-// The fake chapter in pipeline_test.go makes 7 provider calls, in order:
+// The fake chapter in pipeline_test.go makes 9 provider calls, in order:
+// character sheets for char-1 (Аки) and char-2 (Рен) ($0.08 each),
 // keyframe sc1-sh1..sh3 ($0.04 each), speech for sc1-sh3 (~$0.00074),
 // keyframe sc1-sh4, animate sc1-sh4 (4s × $0.11 = $0.44), keyframe sc2-sh1.
-// About $0.641 in total.
+// About $0.801 in total.
 
 // meter counts real provider calls, so a test can prove that a refused call
 // never reached the provider.
 type meter struct{ calls int }
 
+// meteredImages applies its overrides to keyframes and character sheets
+// alike.
 type meteredImages struct {
 	fake.Images
 	m           *meter
@@ -30,23 +33,38 @@ type meteredImages struct {
 
 func usd(v float64) *float64 { return &v }
 
-func (i meteredImages) EstimateKeyframe(ctx context.Context, req ports.KeyframeRequest) (float64, error) {
+func (i meteredImages) quote(price float64) (float64, error) {
 	if i.estimateErr != nil {
 		return 0, i.estimateErr
 	}
 	if i.quoteUSD > 0 {
 		return i.quoteUSD, nil
 	}
-	return i.Images.EstimateKeyframe(ctx, req)
+	return price, nil
 }
 
-func (i meteredImages) Keyframe(ctx context.Context, req ports.KeyframeRequest) (ports.Generated, error) {
+func (i meteredImages) bill(out ports.Generated, err error) (ports.Generated, error) {
 	i.m.calls++
-	out, err := i.Images.Keyframe(ctx, req)
 	if i.billUSD != nil {
 		out.CostUSD = *i.billUSD
 	}
 	return out, err
+}
+
+func (i meteredImages) EstimateKeyframe(context.Context, ports.KeyframeRequest) (float64, error) {
+	return i.quote(fake.KeyframeUSD)
+}
+
+func (i meteredImages) Keyframe(ctx context.Context, req ports.KeyframeRequest) (ports.Generated, error) {
+	return i.bill(i.Images.Keyframe(ctx, req))
+}
+
+func (i meteredImages) EstimateCharacterSheet(context.Context, ports.CharacterSheetRequest) (float64, error) {
+	return i.quote(fake.CharacterSheetUSD)
+}
+
+func (i meteredImages) CharacterSheet(ctx context.Context, req ports.CharacterSheetRequest) (ports.Generated, error) {
+	return i.bill(i.Images.CharacterSheet(ctx, req))
 }
 
 type meteredVideo struct {
@@ -85,19 +103,22 @@ func TestRunChapterStopsBeforeExceedingBudget(t *testing.T) {
 		name      string
 		maxUSD    float64
 		wantCalls int
-		wantShot  string // refused shot; empty means the run succeeds
+		wantShot  string // refused shot
+		wantChar  string // refused character; both empty means the run succeeds
 		wantStep  string
 	}{
-		{name: "below the first call", maxUSD: 0.01, wantCalls: 0, wantShot: "demo-ch001-sc1-sh1", wantStep: "keyframe"},
-		{name: "enough for keyframes, not the clip", maxUSD: 0.5, wantCalls: 5, wantShot: "demo-ch001-sc1-sh4", wantStep: "animate"},
-		{name: "enough for the chapter", maxUSD: 1, wantCalls: 7},
+		{name: "below the first call", maxUSD: 0.01, wantCalls: 0, wantChar: "char-1", wantStep: "charsheet"},
+		{name: "one sheet, not the second", maxUSD: 0.1, wantCalls: 1, wantChar: "char-2", wantStep: "charsheet"},
+		{name: "sheets, not the first keyframe", maxUSD: 0.18, wantCalls: 2, wantShot: "demo-ch001-sc1-sh1", wantStep: "keyframe"},
+		{name: "enough for keyframes, not the clip", maxUSD: 0.5, wantCalls: 7, wantShot: "demo-ch001-sc1-sh4", wantStep: "animate"},
+		{name: "enough for the chapter", maxUSD: 1, wantCalls: 9},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			p, m := meteredPipeline(t, t.TempDir(), tc.maxUSD)
 			res, err := p.RunChapter(context.Background(), project(), 1)
 
-			if tc.wantShot == "" {
+			if tc.wantShot == "" && tc.wantChar == "" {
 				if err != nil {
 					t.Fatalf("want success, got %v", err)
 				}
@@ -106,8 +127,9 @@ func TestRunChapterStopsBeforeExceedingBudget(t *testing.T) {
 				if !errors.As(err, &be) || !errors.Is(err, app.ErrBudgetExceeded) {
 					t.Fatalf("want BudgetError matching ErrBudgetExceeded, got %v", err)
 				}
-				if be.ShotID != tc.wantShot || be.Step != tc.wantStep {
-					t.Errorf("refused %s/%s, want %s/%s", be.ShotID, be.Step, tc.wantShot, tc.wantStep)
+				if be.ShotID != tc.wantShot || be.CharacterID != tc.wantChar || be.Step != tc.wantStep {
+					t.Errorf("refused shot %q character %q step %s, want %q %q %s",
+						be.ShotID, be.CharacterID, be.Step, tc.wantShot, tc.wantChar, tc.wantStep)
 				}
 				if be.LimitUSD != tc.maxUSD || be.SpentUSD+be.EstimateUSD <= tc.maxUSD {
 					t.Errorf("error details do not explain the refusal: %+v", be)
@@ -234,8 +256,8 @@ func TestInvalidReportedCostStopsTheRun(t *testing.T) {
 		if m.calls != 1 {
 			t.Errorf("bill %v: provider calls = %d, want 1", bill, m.calls)
 		}
-		if got := res.Ledger.Total(); got != fake.KeyframeUSD {
-			t.Errorf("bill %v: ledger total %v, want the estimate %v", bill, got, fake.KeyframeUSD)
+		if got := res.Ledger.Total(); got != fake.CharacterSheetUSD {
+			t.Errorf("bill %v: ledger total %v, want the estimate %v", bill, got, fake.CharacterSheetUSD)
 		}
 	}
 }
@@ -261,7 +283,7 @@ func TestPaidCallIsRecordedWhenStoreFails(t *testing.T) {
 	if m.calls != 1 {
 		t.Errorf("provider calls = %d, want 1", m.calls)
 	}
-	if got := res.Ledger.Total(); got != fake.KeyframeUSD {
-		t.Errorf("ledger total $%.4f, want the paid $%.4f", got, fake.KeyframeUSD)
+	if got := res.Ledger.Total(); got != fake.CharacterSheetUSD {
+		t.Errorf("ledger total $%.4f, want the paid $%.4f", got, fake.CharacterSheetUSD)
 	}
 }

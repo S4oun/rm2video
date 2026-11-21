@@ -1,12 +1,14 @@
 package app
 
-// LedgerEntry records one generation step of one shot.
+// LedgerEntry records one generation step of one shot or, for steps that
+// belong to no shot such as a character sheet, of one character.
 type LedgerEntry struct {
-	ShotID   string  `json:"shot_id"`
-	Step     string  `json:"step"`
-	Provider string  `json:"provider,omitempty"`
-	CostUSD  float64 `json:"cost_usd"`
-	Cached   bool    `json:"cached"`
+	ShotID      string  `json:"shot_id"`
+	CharacterID string  `json:"character_id,omitempty"`
+	Step        string  `json:"step"`
+	Provider    string  `json:"provider,omitempty"`
+	CostUSD     float64 `json:"cost_usd"`
+	Cached      bool    `json:"cached"`
 }
 
 // Ledger is the per-run cost record. Unit economics are only knowable if
