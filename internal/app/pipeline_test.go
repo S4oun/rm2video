@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -123,6 +124,39 @@ func TestRunChapterRendersEveryShot(t *testing.T) {
 	}
 	if res.Ledger.Total() <= 0 {
 		t.Fatal("first run must record spend")
+	}
+	// Every cent booked against a shot is also on that shot.
+	var onShots, booked float64
+	for _, sc := range res.Scenes {
+		for _, s := range sc.Shots {
+			onShots += s.CostUSD
+		}
+	}
+	for _, e := range res.Ledger.Entries {
+		if e.ShotID != "" {
+			booked += e.CostUSD
+		}
+	}
+	if math.Abs(onShots-booked) > 1e-12 || booked == 0 {
+		t.Errorf("Shot.CostUSD adds up to $%v, ledger has $%v for shots", onShots, booked)
+	}
+}
+
+// A target length that is not a number of seconds is refused before any
+// provider is called: NaN would otherwise fail only after the bible is paid.
+func TestRunChapterRejectsInvalidTarget(t *testing.T) {
+	for _, target := range []float64{-1, math.NaN(), math.Inf(1)} {
+		p, m := meteredPipeline(t, t.TempDir(), 10)
+		analyzed := false
+		p.Analyzer = spyAnalyzer{called: &analyzed}
+		p.TargetSec = target
+		_, err := p.RunChapter(context.Background(), project(), 1)
+		if !errors.Is(err, app.ErrInvalidTarget) {
+			t.Errorf("TargetSec=%v: want ErrInvalidTarget, got %v", target, err)
+		}
+		if analyzed || m.calls != 0 {
+			t.Errorf("TargetSec=%v: a provider was called", target)
+		}
 	}
 }
 

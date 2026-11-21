@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 
 	"rm2video/internal/domain"
 	"rm2video/internal/ports"
@@ -21,6 +22,8 @@ var (
 	ErrNoProvider = errors.New("no video provider for tier")
 	// ErrPanelRequired means a T0 shot has no source panel to animate.
 	ErrPanelRequired = errors.New("T0 shot requires a source panel asset")
+	// ErrInvalidTarget means Pipeline.TargetSec is negative, NaN or infinite.
+	ErrInvalidTarget = errors.New("target duration must be a finite number of seconds, zero or more")
 )
 
 // NarratorVoice is used for lines without a speaker.
@@ -63,15 +66,26 @@ type runState struct {
 
 // generation is one provider call: what it is expected to cost and how to
 // make it.
+//
+// The budget reserves estimate once per call, so estimate must cover the
+// whole call: for a provider that retries internally, every attempt it may
+// make (docs/adr/0008-llm-adapters.md). A call that bills more than its
+// estimate is booked at what it billed, and the next reservation of the run
+// sees the overspend and is refused, as for any underestimate (ADR-0006).
 type generation struct {
 	estimate func() (float64, error)
 	call     func() (outcome, error)
 }
 
-// outcome is what a provider call returned. A provider that retries
-// internally reports every billed response in attempts, in order, also when
-// the call fails; then Generated.CostUSD is ignored. Without attempts the
-// call is one response costing Generated.CostUSD.
+// outcome is what a provider call returned.
+//
+// A provider that retries internally reports every response it was billed
+// for in attempts, in order, also when the call fails: otherwise money
+// already spent vanishes from the ledger and the budget. A response billed
+// at $0 is still an attempt. Generated.CostUSD is then ignored.
+//
+// Without attempts the call is one response costing Generated.CostUSD. If
+// such a call fails and reports no cost, it is taken as unbilled.
 type outcome struct {
 	ports.Generated
 	attempts []attempt
@@ -79,8 +93,12 @@ type outcome struct {
 
 // attempt is one billed provider response within a call.
 type attempt struct {
-	costUSD   float64
-	rejected  bool // paid for but not used
+	costUSD float64
+	// rejected marks a response that was paid for but not used. cached
+	// overrides it where it knows better: every attempt of a call that
+	// failed or reported an invalid cost is rejected, and the last attempt
+	// of a successful call is the one used.
+	rejected  bool
 	estimated bool // the real bill is unknown; costUSD is an upper bound
 }
 
@@ -107,6 +125,9 @@ func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index in
 		return Result{}, err
 	}
 	run := &runState{budget: b}
+	if !(p.TargetSec >= 0) || math.IsInf(p.TargetSec, 1) { // also rejects NaN
+		return Result{}, fmt.Errorf("%w (got %v)", ErrInvalidTarget, p.TargetSec)
+	}
 
 	// Checked before the first provider call: a project that is invalid, in
 	// particular one without declared source rights, sends nothing to a
@@ -398,27 +419,37 @@ func (p *Pipeline) cached(
 		return nil, "", err
 	}
 	out, callErr := gen.call()
-	attempts := out.attempts
+	attempts := append([]attempt(nil), out.attempts...)
 	if len(attempts) == 0 {
-		attempts = []attempt{{costUSD: out.CostUSD, rejected: callErr != nil}}
-	}
-	total, valid := 0.0, true
-	for _, a := range attempts {
-		valid = valid && validUSD(a.costUSD)
-		total += a.costUSD
-	}
-	if callErr != nil && valid && total == 0 {
-		run.budget.cancel(estimate)
-		return nil, "", fmt.Errorf("%s %s: generate: %w", step, t, callErr)
+		if callErr != nil && out.CostUSD == 0 {
+			run.budget.cancel(estimate) // a single failed response, unbilled
+			return nil, "", fmt.Errorf("%s %s: generate: %w", step, t, callErr)
+		}
+		attempts = []attempt{{costUSD: out.CostUSD}}
 	}
 	// The money is spent once the provider answered, so it is recorded
-	// before the store write that may still fail. A bogus reported cost is
-	// recorded at the estimate and stops the run.
+	// before the store write that may still fail. A bogus reported cost
+	// (NaN, negative, infinite) is booked at the call's estimate, marked
+	// estimated, and stops the run.
 	var costErr error
-	if !valid || !validUSD(total) {
-		costErr = fmt.Errorf("%s: %w: %v from %s", step, ErrInvalidCost, total, out.Provider)
-		total = estimate
-		attempts = []attempt{{costUSD: estimate, rejected: callErr != nil}}
+	total := 0.0
+	for i := range attempts {
+		a := &attempts[i]
+		if !validUSD(a.costUSD) {
+			if costErr == nil {
+				costErr = fmt.Errorf("%s %s: %w: attempt %d reported %v from %s",
+					step, t, ErrInvalidCost, i+1, a.costUSD, out.Provider)
+			}
+			a.costUSD, a.estimated = estimate, true
+		}
+		total += a.costUSD
+	}
+	if used := callErr == nil && costErr == nil; used {
+		attempts[len(attempts)-1].rejected = false
+	} else {
+		for i := range attempts {
+			attempts[i].rejected = true
+		}
 	}
 	run.budget.settle(estimate, total)
 	if t.shotCost != nil {

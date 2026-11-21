@@ -580,3 +580,17 @@ func TestNameFollowsThePrompt(t *testing.T) {
 		t.Fatalf("prompt ids %q and %q", a, b)
 	}
 }
+
+// A redirect is never followed: the x-api-key header would go with it.
+func TestRedirectIsNotFollowed(t *testing.T) {
+	moved := reply{status: http.StatusTemporaryRedirect, body: "", header: http.Header{"Location": []string{"https://elsewhere.example/v1/messages"}}}
+	api, rt, _ := newTestAPI(t, moved)
+	x := extract(t, api)
+	var se *StatusError
+	if !errors.As(x.err, &se) || se.Status != http.StatusTemporaryRedirect {
+		t.Fatalf("want a 307 StatusError, got %v", x.err)
+	}
+	if len(rt.requests) != 1 || x.call.cost != 0 {
+		t.Errorf("%d requests, cost $%v; want one unbilled request", len(rt.requests), x.call.cost)
+	}
+}

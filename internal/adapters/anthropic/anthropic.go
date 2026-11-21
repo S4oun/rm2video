@@ -117,8 +117,10 @@ type Config struct {
 	// answers are not billed. Network errors are not resent: whether the
 	// request was processed and billed is unknown.
 	MaxRetries int
-	BaseURL    string       // defaults to DefaultBaseURL
-	HTTPClient *http.Client // defaults to a client with a 10 minute timeout
+	BaseURL    string // defaults to DefaultBaseURL
+	// HTTPClient defaults to a client with a 10 minute timeout. The adapter
+	// uses a copy that never follows redirects.
+	HTTPClient *http.Client
 }
 
 // Client calls the Claude Messages API. Build it with New and hand it to
@@ -175,9 +177,15 @@ func New(cfg Config) (*Client, error) {
 	if a.maxAttempts < 1 {
 		return nil, fmt.Errorf("anthropic: MaxAttempts must be at least 1")
 	}
-	if a.http == nil {
-		a.http = &http.Client{Timeout: defaultHTTPTimeout}
+	hc := http.Client{Timeout: defaultHTTPTimeout}
+	if cfg.HTTPClient != nil {
+		hc = *cfg.HTTPClient // a copy: the caller's client is not changed
 	}
+	// Redirects are never followed. Go drops Authorization on a redirect to
+	// another host, but not x-api-key: following one could send the key
+	// elsewhere. A 3xx answer becomes a StatusError instead.
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	a.http = &hc
 	return a, nil
 }
 
