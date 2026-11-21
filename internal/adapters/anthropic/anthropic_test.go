@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"rm2video/contracts"
 	"rm2video/internal/domain"
 	"rm2video/internal/ports"
 )
@@ -592,5 +593,186 @@ func TestRedirectIsNotFollowed(t *testing.T) {
 	}
 	if len(rt.requests) != 1 || x.call.cost != 0 {
 		t.Errorf("%d requests, cost $%v; want one unbilled request", len(rt.requests), x.call.cost)
+	}
+}
+
+// The estimate is the worst case ADR-0008 documents, written out here with
+// its numbers so that no term of it can silently go: claude-opus-5-5, 3
+// attempts, input at the cache-write rate $5/MTok, output $20/MTok, 1024
+// tokens of framing per request, feedback capped at 4096 bytes, retry k
+// resending k answers of max_tokens each.
+func TestEstimateIsTheDocumentedWorstCase(t *testing.T) {
+	api, err := New(Config{APIKey: testKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := NewAnalyzer(api)
+	w, _ := NewScreenwriter(api)
+	bible, err := a.task([]domain.Chapter{demoChapter(t)}, domain.StoryBible{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scenes, err := w.task(ports.ScenesRequest{Chapter: demoChapter(t), Bible: demoBible(t), Mode: domain.ModeDramatization, TargetSec: 60}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		task      task
+		maxTokens int
+	}{{bible, 8000}, {scenes, 16000}} {
+		if tc.task.maxTokens != tc.maxTokens {
+			t.Errorf("%s: max_tokens %d, want %d", tc.task.step, tc.task.maxTokens, tc.maxTokens)
+		}
+		base := len(tc.task.system) + len(tc.task.prompt) + 1024
+		in := 3*base + (0+1+2)*(tc.maxTokens+4096+1024)
+		out := 3 * tc.maxTokens
+		want := float64(in)*5e-6 + float64(out)*20e-6
+		if got := api.estimate(tc.task); math.Abs(got-want) > 1e-9 {
+			t.Errorf("%s: estimate $%.6f, want $%.6f", tc.task.step, got, want)
+		}
+	}
+}
+
+// The estimate counts on retry feedback staying within 4096 bytes, however
+// many and however long the problems are.
+func TestFeedbackStaysWithinItsCap(t *testing.T) {
+	long := strings.Repeat("я", 150) // 300 bytes
+	tests := []struct {
+		problems []string
+		want     string
+	}{
+		{repeat(long, 100), "- and more problems"},
+		{repeat("short", 25), "- and 5 more problems"},
+	}
+	for _, tc := range tests {
+		fb := feedback(tc.problems)
+		if len(fb) > 4096 || !strings.Contains(fb, tc.want) || !strings.HasSuffix(fb, "no Markdown code fences.") {
+			t.Errorf("feedback of %d bytes for %d problems:\n%s", len(fb), len(tc.problems), fb)
+		}
+	}
+}
+
+func repeat(s string, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = s
+	}
+	return out
+}
+
+// A possibly billed attempt after a retry is booked at its own bound: the
+// prompt, the earlier answer at its real output_tokens, the feedback and
+// framing for both requests, and a full max_tokens answer.
+func TestEstimatedAttemptAfterARetry(t *testing.T) {
+	bad := fixture(t, "bible_bad.json")
+	api, _, _ := newTestAPI(t, answer(t, bad, "end_turn", 1000, 300), reply{status: http.StatusOK, body: `{"content": [`})
+	a, _ := NewAnalyzer(api)
+	chs := []domain.Chapter{demoChapter(t)}
+	tk, err := a.task(chs, domain.StoryBible{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, call, err := a.ExtractBible(context.Background(), chs, domain.StoryBible{})
+	if !errors.Is(err, errMaybeBilled) || len(call.Attempts) != 2 {
+		t.Fatalf("want two attempts and errMaybeBilled, got %+v, %v", call, err)
+	}
+	fb := feedback(tk.check(bad))
+	in := len(tk.system) + len(tk.prompt) + 1024 + (300 + len(fb) + 1024)
+	want := float64(in)*5e-6 + 8000*20e-6
+	got := call.Attempts[1]
+	if !got.Estimated || !got.Rejected || math.Abs(got.CostUSD-want) > 1e-12 {
+		t.Errorf("second attempt %+v, want estimated at $%.6f", got, want)
+	}
+	if call.Attempts[0].Estimated || !near(call.Attempts[0].CostUSD, usd(1000, 300)) {
+		t.Errorf("first attempt %+v, want the real bill", call.Attempts[0])
+	}
+}
+
+// T3 is not the model's choice either: like T0 it is sent back.
+func TestWriteScenesRejectsHeroTier(t *testing.T) {
+	t3 := strings.Replace(fixture(t, "scenes_ok.json"), `"tier": "T2"`, `"tier": "T3"`, 1)
+	api, rt, _ := newTestAPI(t, answer(t, t3, "end_turn", 2000, 1000), answer(t, fixture(t, "scenes_ok.json"), "end_turn", 2500, 1000))
+	w, _ := NewScreenwriter(api)
+	req := ports.ScenesRequest{Chapter: demoChapter(t), Bible: demoBible(t), Mode: domain.ModeDramatization}
+	if _, call, err := w.WriteScenes(context.Background(), req); err != nil || len(call.Attempts) != 2 {
+		t.Fatalf("want success on the second attempt, got %v, %+v", err, call)
+	}
+	var fb string
+	_ = json.Unmarshal(rt.requests[1].req.Messages[2].Content, &fb)
+	if !strings.Contains(fb, `tier "T3" is not allowed`) {
+		t.Errorf("feedback does not name the tier:\n%s", fb)
+	}
+}
+
+// Fields the pipeline owns are reset, whatever the model wrote into them.
+func TestWriteScenesResetsPipelineFields(t *testing.T) {
+	doc := fixture(t, "scenes_ok.json")
+	doc = strings.Replace(doc, `"chapter_id": "demo-ch001"`, `"chapter_id": "other-ch"`, 1)
+	doc = strings.Replace(doc, `"status": "planned",
+        "take": 0,
+        "cost_usd": 0`, `"status": "voiced",
+        "take": 3,
+        "cost_usd": 5,
+        "assets": [{ "kind": "keyframe", "key": "keyframe/forged" }]`, 1)
+	if !strings.Contains(doc, `"take": 3`) || !strings.Contains(doc, "other-ch") {
+		t.Fatal("fixture edit did not apply")
+	}
+	api, _, _ := newTestAPI(t, answer(t, doc, "end_turn", 2000, 1000))
+	w, _ := NewScreenwriter(api)
+	req := ports.ScenesRequest{Chapter: demoChapter(t), Bible: demoBible(t), Mode: domain.ModeDramatization}
+	scenes, call, err := w.WriteScenes(context.Background(), req)
+	if err != nil || len(call.Attempts) != 1 {
+		t.Fatalf("want acceptance on the first try, got %v, %+v", err, call)
+	}
+	for _, sc := range scenes {
+		if sc.ChapterID != "demo-ch001" {
+			t.Errorf("scene %s chapter %q, want demo-ch001", sc.ID, sc.ChapterID)
+		}
+		for _, s := range sc.Shots {
+			if s.Status != domain.ShotPlanned || s.Take != 0 || s.CostUSD != 0 || len(s.Assets) != 0 {
+				t.Errorf("shot %s keeps model-set pipeline fields: %+v", s.ID, s)
+			}
+		}
+	}
+}
+
+// Reference images belong to the pipeline: a new character gets none, a
+// known one keeps what the previous bible had. Voices are not in the bible
+// at all (docs/adr/0010-local-tts.md).
+func TestExtractBibleKeepsPipelineFields(t *testing.T) {
+	prev := domain.StoryBible{Version: 1, Characters: []domain.Character{{
+		ID: "char-1", Name: "Аки", Appearance: "unknown",
+		RefImages: []domain.AssetRef{{Kind: domain.AssetRefImage, Key: "ref/aki"}},
+	}}}
+	doc := `{"version": 2, "characters": [
+		{"id": "char-1", "name": "Аки", "appearance": "unknown", "ref_images": [{"kind": "ref_image", "key": "ref/forged"}]},
+		{"id": "char-2", "name": "Рен", "appearance": "unknown", "ref_images": [{"kind": "ref_image", "key": "ref/forged-2"}]}
+	], "locations": []}`
+	api, _, _ := newTestAPI(t, answer(t, doc, "end_turn", 1000, 400))
+	a, _ := NewAnalyzer(api)
+	bible, _, err := a.ExtractBible(context.Background(), []domain.Chapter{demoChapter(t)}, prev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aki, _ := bible.Character("char-1")
+	ren, _ := bible.Character("char-2")
+	if len(aki.RefImages) != 1 || aki.RefImages[0].Key != "ref/aki" {
+		t.Errorf("known character lost its pipeline fields: %+v", aki)
+	}
+	if len(ren.RefImages) != 0 {
+		t.Errorf("new character keeps model-set pipeline fields: %+v", ren)
+	}
+}
+
+// The screenwriter's name covers the system prompt of both modes.
+func TestScreenwriterNameCoversBothModes(t *testing.T) {
+	api, _ := New(Config{APIKey: testKey})
+	w, _ := NewScreenwriter(api)
+	raw := string(contracts.ScenesSchema())
+	want := promptID("scenes",
+		scenesSystem("{chapter}", domain.ModeDramatization, 0, raw),
+		scenesSystem("{chapter}", domain.ModeRecap, 60, raw))
+	if w.prompt != want || promptID("scenes", scenesSystem("{chapter}", domain.ModeDramatization, 0, raw)) == want {
+		t.Errorf("prompt id %q, want %q covering the recap template too", w.prompt, want)
 	}
 }

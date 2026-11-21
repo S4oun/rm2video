@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -62,7 +63,7 @@ type Adapter struct {
 func New(url string) *Adapter {
 	return &Adapter{
 		URL: strings.TrimSuffix(url, "/"), Model: DefaultModel, Voices: DefaultVoices,
-		Retry: ttskit.DefaultRetry, Client: &http.Client{Timeout: 5 * time.Minute},
+		Retry: ttskit.DefaultRetry, Client: ttskit.NewClient(5 * time.Minute),
 	}
 }
 
@@ -75,7 +76,17 @@ func (a *Adapter) Name() string {
 // EstimateSpeak is exact: the worker is billed per character at the
 // configured rate.
 func (a *Adapter) EstimateSpeak(_ context.Context, req ports.SpeechRequest) (float64, error) {
+	if err := ttskit.CheckPrice(a.USDPer1KChars); err != nil {
+		return 0, fmt.Errorf("qwen3-tts: %w", err)
+	}
 	return a.USDPer1KChars * float64(utf8.RuneCountInString(req.Text)) / 1000, nil
+}
+
+// maybeBilled returns a failure after which our GPU may have done the
+// work, booked at the estimate, so the ledger shows it.
+func (a *Adapter) maybeBilled(ctx context.Context, req ports.SpeechRequest, err error) (ports.Generated, error) {
+	cost, _ := a.EstimateSpeak(ctx, req)
+	return ports.Generated{Provider: a.Name(), CostUSD: cost, Estimated: true}, err
 }
 
 func (a *Adapter) Speak(ctx context.Context, req ports.SpeechRequest) (ports.Generated, error) {
@@ -102,13 +113,16 @@ func (a *Adapter) Speak(ctx context.Context, req ports.SpeechRequest) (ports.Gen
 		r.Header.Set("Accept", "audio/wav")
 		return r, nil
 	})
+	if errors.Is(err, ttskit.ErrMaybeBilled) {
+		return a.maybeBilled(ctx, req, err)
+	}
 	if err != nil {
 		return ports.Generated{}, err
 	}
 	// Checked before the audio reaches the cache: a blob that cannot be
 	// measured would fail every later run.
 	if _, err := ttskit.WAVDuration(resp.Body); err != nil {
-		return ports.Generated{}, fmt.Errorf("qwen3-tts: worker answer: %w", err)
+		return a.maybeBilled(ctx, req, fmt.Errorf("qwen3-tts: worker answer: %w: %w", ttskit.ErrMaybeBilled, err))
 	}
 	cost, _ := a.EstimateSpeak(ctx, req)
 	return ports.Generated{Data: resp.Body, ContentType: "audio/wav", Provider: a.Name(), CostUSD: cost}, nil

@@ -294,16 +294,30 @@ func (motionComicWriter) WriteScenes(_ context.Context, req ports.ScenesRequest)
 // Sheets come after the length check: a chapter that voices past its
 // target stops before it pays for any sheet (ADR-0009, ADR-0014).
 func TestNoSheetsForChapterOverTarget(t *testing.T) {
-	p, m := meteredPipeline(t, t.TempDir(), 10)
-	p.TargetSec = 1 // the fake chapter voices about 20s
-	res, err := p.RunChapter(context.Background(), project(), 1)
-	if !errors.Is(err, domain.ErrOverTarget) {
-		t.Fatalf("want ErrOverTarget, got %v", err)
+	tests := []struct {
+		name       string
+		target     float64
+		wantOver   bool
+		wantSheets int
+	}{
+		{"fits the target", 60, false, 1},
+		{"over the target", 8, true, 0}, // 4.5s + 7.1s = 11.6s > 8.8s
 	}
-	if got := entries(res.Ledger, "charsheet"); len(got) != 0 {
-		t.Errorf("an over-target chapter paid for sheets: %+v", got)
-	}
-	if m.calls != 1 {
-		t.Errorf("provider calls = %d, want only the speech", m.calls)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := meteredPipeline(t, t.TempDir(), 10)
+			p.Writer = shotsWriter{shots: []domain.Shot{
+				{ID: "a", DurationSec: 4, Tier: domain.TierStillMotion, Characters: []string{"char-1"}, Dialogue: narrated(lineFourSec)},
+				{ID: "b", DurationSec: 4, Tier: domain.TierStillMotion, Characters: []string{"char-1"}, Dialogue: narrated(lineShort, lineFourSec)},
+			}}
+			p.TargetSec = tc.target
+			res, err := p.RunChapter(context.Background(), project(), 1)
+			if got := errors.Is(err, domain.ErrOverTarget); got != tc.wantOver || (!tc.wantOver && err != nil) {
+				t.Fatalf("ErrOverTarget: want %v, got %v", tc.wantOver, err)
+			}
+			if got := entries(res.Ledger, "charsheet"); len(got) != tc.wantSheets {
+				t.Errorf("sheets in ledger: %d, want %d", len(got), tc.wantSheets)
+			}
+		})
 	}
 }

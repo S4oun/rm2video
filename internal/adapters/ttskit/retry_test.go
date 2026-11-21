@@ -3,6 +3,7 @@ package ttskit_test
 import (
 	"context"
 	"errors"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -61,6 +62,12 @@ func TestRetryOnlyUnbilledFailures(t *testing.T) {
 			if err == nil {
 				t.Fatal("want an error")
 			}
+			// Only a failure after the provider may have worked is
+			// marked: not a refusal, not an exhausted retry of unbilled
+			// failures.
+			if maybe := errors.Is(err, ttskit.ErrMaybeBilled); maybe != (tc.wantCode == 0) {
+				t.Errorf("ErrMaybeBilled = %v for %v", maybe, err)
+			}
 			var se *ttskit.StatusError
 			if tc.wantCode != 0 && (!errors.As(err, &se) || se.Status != tc.wantCode || se.Provider != "prov") {
 				t.Errorf("want StatusError %d from prov, got %v", tc.wantCode, err)
@@ -96,6 +103,9 @@ func TestRetryDoesNotRepeatTimeout(t *testing.T) {
 	if strings.Contains(err.Error(), "gave up") {
 		t.Fatalf("a timeout was retried: %v", err)
 	}
+	if !errors.Is(err, ttskit.ErrMaybeBilled) {
+		t.Errorf("a timeout may have been billed: %v", err)
+	}
 }
 
 // delayed is a transport that never answers until released.
@@ -122,5 +132,18 @@ func TestRetryStopsOnCancel(t *testing.T) {
 	}
 	if rep.Calls() != 1 {
 		t.Errorf("calls = %d, want 1", rep.Calls())
+	}
+}
+
+func TestCheckPrice(t *testing.T) {
+	for _, ok := range []float64{0, 0.1, 30} {
+		if err := ttskit.CheckPrice(ok); err != nil {
+			t.Errorf("%v: %v", ok, err)
+		}
+	}
+	for _, bad := range []float64{-0.01, math.NaN(), math.Inf(1)} {
+		if ttskit.CheckPrice(bad) == nil {
+			t.Errorf("%v must be refused", bad)
+		}
 	}
 }

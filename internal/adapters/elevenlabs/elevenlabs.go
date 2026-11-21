@@ -33,9 +33,9 @@ const (
 const MaxTextRunes = 10000
 
 // listUSDPer1KChars are pay-as-you-go API prices per 1000 characters
-// (elevenlabs.io/pricing/api, checked 2026-11). Overage on a subscription
-// plan can cost more: raise the price with New's usdPer1KChars, which may
-// not go below these.
+// (elevenlabs.io/pricing/api, seen 2026-11-22). They are the floor of what a
+// call costs: overage on a subscription plan can cost more, so the owner
+// states the price of their plan and New refuses anything below these.
 var listUSDPer1KChars = map[string]float64{
 	"eleven_multilingual_v2": 0.10,
 	"eleven_v3":              0.10,
@@ -58,9 +58,15 @@ type Adapter struct {
 	Client        *http.Client
 }
 
+// ErrNoPrice means the price per 1000 characters was not given. There is
+// no default: the list price is only a floor, and an underestimate lets
+// a run spend past its limit (docs/adr/0006-run-budget.md).
+var ErrNoPrice = errors.New("ElevenLabs price per 1000 characters is not set")
+
 // New checks the key, model and price up front, so a misconfigured run
-// fails before it spends anything. usdPer1KChars 0 means the list price; a
-// lower price than the list is refused, since it would underestimate.
+// fails before it spends anything. usdPer1KChars is what the owner's plan
+// bills per 1000 characters; it is required and may not be below the list
+// price.
 func New(apiKey, model string, usdPer1KChars float64) (*Adapter, error) {
 	if strings.TrimSpace(apiKey) == "" {
 		return nil, ErrNoAPIKey
@@ -72,13 +78,18 @@ func New(apiKey, model string, usdPer1KChars float64) (*Adapter, error) {
 	if !ok {
 		return nil, fmt.Errorf("elevenlabs: no price for model %q; known: multilingual_v2, v3, flash_v2_5, turbo_v2_5", model)
 	}
-	price := max(usdPer1KChars, list)
-	if usdPer1KChars != 0 && usdPer1KChars < list {
+	if err := ttskit.CheckPrice(usdPer1KChars); err != nil {
+		return nil, fmt.Errorf("elevenlabs: %w", err)
+	}
+	if usdPer1KChars == 0 {
+		return nil, fmt.Errorf("%w: give what your plan bills (list price of %s: $%v)", ErrNoPrice, model, list)
+	}
+	if usdPer1KChars < list {
 		return nil, fmt.Errorf("elevenlabs: $%v per 1000 characters is below the list price $%v of %s", usdPer1KChars, list, model)
 	}
 	return &Adapter{
-		APIKey: apiKey, BaseURL: "https://api.elevenlabs.io", Model: model, USDPer1KChars: price,
-		Retry: ttskit.DefaultRetry, Client: &http.Client{Timeout: 2 * time.Minute},
+		APIKey: apiKey, BaseURL: "https://api.elevenlabs.io", Model: model, USDPer1KChars: usdPer1KChars,
+		Retry: ttskit.DefaultRetry, Client: ttskit.NewClient(2 * time.Minute),
 	}, nil
 }
 
@@ -120,22 +131,33 @@ func (a *Adapter) Speak(ctx context.Context, req ports.SpeechRequest) (ports.Gen
 		r.Header.Set("xi-api-key", a.APIKey)
 		return r, nil
 	})
+	if errors.Is(err, ttskit.ErrMaybeBilled) {
+		return a.maybeBilled(ctx, req, err)
+	}
 	if err != nil {
 		return ports.Generated{}, err
 	}
-	// A proxy page or an error served with 200 must not be cached as audio.
+	// A proxy page or an error served with 200 must not be cached as audio,
+	// but it may have been billed.
 	ct := resp.Header.Get("Content-Type")
 	if !strings.HasPrefix(ct, "audio/") && ct != "application/octet-stream" {
-		return ports.Generated{}, fmt.Errorf("elevenlabs: answer is %q, not audio", ct)
+		return a.maybeBilled(ctx, req, fmt.Errorf("elevenlabs: %w: answer is %q, not audio", ttskit.ErrMaybeBilled, ct))
 	}
 	if len(resp.Body) == 0 || len(resp.Body)%2 != 0 {
-		return ports.Generated{}, fmt.Errorf("elevenlabs: %d bytes is not 16-bit PCM", len(resp.Body))
+		return a.maybeBilled(ctx, req, fmt.Errorf("elevenlabs: %w: %d bytes is not 16-bit PCM", ttskit.ErrMaybeBilled, len(resp.Body)))
 	}
 	cost, _ := a.EstimateSpeak(ctx, req)
 	return ports.Generated{
 		Data: ttskit.EncodeWAV(resp.Body, sampleRate, 1, 16), ContentType: "audio/wav",
 		Provider: a.Name(), CostUSD: cost,
 	}, nil
+}
+
+// maybeBilled returns a failure after which the provider may have billed
+// the line, booked at the estimate, so the ledger and the budget see it.
+func (a *Adapter) maybeBilled(ctx context.Context, req ports.SpeechRequest, err error) (ports.Generated, error) {
+	cost, _ := a.EstimateSpeak(ctx, req)
+	return ports.Generated{Provider: a.Name(), CostUSD: cost, Estimated: true}, err
 }
 
 // Duration reads the length from the WAV header Speak wrote.

@@ -42,9 +42,15 @@ type Pipeline struct {
 	// TargetSec is the intended video length of one chapter in seconds,
 	// passed to the screenwriter (60 in phase 0). Zero means no target.
 	// Once every shot is voiced, a chapter that runs past it by more than
-	// domain.RuntimeTolerance is not drawn or animated
-	// (docs/adr/0009-voice-first.md).
+	// domain.RuntimeTolerance is not drawn or animated, unless
+	// AcceptLength is set (docs/adr/0009-voice-first.md).
 	TargetSec float64
+
+	// AcceptLength renders a chapter that voices longer than TargetSec
+	// allows. It is the way out of ErrOverTarget: it is part of no cache
+	// key, so the rerun takes the script and the speech from the cache and
+	// pays only for the pictures.
+	AcceptLength bool
 
 	// MaxUSD caps what one RunChapter call may spend on providers. It must
 	// be positive: there is no unlimited mode. Cache hits cost nothing and
@@ -93,6 +99,11 @@ type runState struct {
 type generation struct {
 	estimate func() (float64, error)
 	call     func() (outcome, error)
+	// check, if set, validates a successful result before it is stored. A
+	// result it rejects is booked like any paid call, all its attempts
+	// rejected, and never cached: a rerun asks the provider again instead
+	// of failing on the same blob forever.
+	check func(data []byte) error
 }
 
 // outcome is what a provider call returned.
@@ -120,8 +131,15 @@ type attempt struct {
 	estimated bool // the real bill is unknown; costUSD is an upper bound
 }
 
-// single wraps a provider that answers with one response per call.
-func single(out ports.Generated, err error) (outcome, error) { return outcome{Generated: out}, err }
+// single wraps a provider that answers with one response per call. A
+// failed call that may have been billed (Generated.Estimated) is booked as
+// one rejected attempt at its estimate.
+func single(out ports.Generated, err error) (outcome, error) {
+	if out.Estimated {
+		return outcome{Generated: out, attempts: []attempt{{costUSD: out.CostUSD, estimated: true}}}, err
+	}
+	return outcome{Generated: out}, err
+}
 
 // RunChapter extracts the bible, writes scenes and renders every shot.
 // Running it twice with the same inputs and store generates nothing new:
@@ -159,6 +177,9 @@ func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index in
 	ch, err := proj.Chapter(index)
 	if err != nil {
 		return Result{}, err
+	}
+	if err := ch.Validate(); err != nil {
+		return Result{}, err // an empty chapter would be billed for nothing
 	}
 	if !(p.TargetSec >= 0) || math.IsInf(p.TargetSec, 1) { // also rejects NaN
 		return Result{}, fmt.Errorf("%w (got %v)", ErrInvalidTarget, p.TargetSec)
@@ -211,9 +232,10 @@ func (p *Pipeline) runChapter(
 		}
 	}
 	runtime := domain.ChapterRuntime(scenes, p.TargetSec)
-	if err := runtime.Check(); err != nil {
+	if err := runtime.Check(); err != nil && !p.AcceptLength {
 		// Like any stopped run, nothing is saved (docs/adr/0013-run-journal.md);
-		// the speech stays in the cache for the rerun.
+		// the script and the speech stay in the cache for a rerun with
+		// AcceptLength.
 		return Result{Ledger: run.ledger, Runtime: runtime}, err
 	}
 	// Sheets are a project step: after the chapter passed the length check,
@@ -261,6 +283,13 @@ func (p *Pipeline) extractBible(ctx context.Context, run *runState, ch domain.Ch
 			bible, call, err := p.Analyzer.ExtractBible(ctx, chapters, prev)
 			return llmOutcome(bible, call, err)
 		},
+		check: func(data []byte) error {
+			var b domain.StoryBible
+			if err := decodeStrict(data, &b); err != nil {
+				return err
+			}
+			return b.ValidateExtends(prev)
+		},
 	})
 	if err != nil {
 		return domain.StoryBible{}, err
@@ -285,6 +314,13 @@ func (p *Pipeline) writeScenes(ctx context.Context, run *runState, req ports.Sce
 		call: func() (outcome, error) {
 			scenes, call, err := p.Writer.WriteScenes(ctx, req)
 			return llmOutcome(scenes, call, err)
+		},
+		check: func(data []byte) error {
+			var scenes []domain.Scene
+			if err := decodeStrict(data, &scenes); err != nil {
+				return err
+			}
+			return domain.ValidatePlan(scenes, req.Bible)
 		},
 	})
 	if err != nil {
@@ -631,7 +667,13 @@ func (p *Pipeline) cached(
 		}
 		total += a.costUSD
 	}
-	if used := callErr == nil && costErr == nil; used {
+	var checkErr error
+	if callErr == nil && costErr == nil && gen.check != nil {
+		if err := gen.check(out.Data); err != nil {
+			checkErr = fmt.Errorf("%s %s: result rejected, not cached: %w", step, t, err)
+		}
+	}
+	if used := callErr == nil && costErr == nil && checkErr == nil; used {
 		attempts[len(attempts)-1].rejected = false
 	} else {
 		for i := range attempts {
@@ -659,6 +701,9 @@ func (p *Pipeline) cached(
 	}
 	if costErr != nil {
 		return nil, "", errors.Join(costErr, recErr)
+	}
+	if checkErr != nil {
+		return nil, "", errors.Join(checkErr, recErr)
 	}
 	if err := p.Store.Put(ctx, key, out.Data, out.ContentType); err != nil {
 		return nil, "", errors.Join(fmt.Errorf("%s: store: %w", step, err), recErr)

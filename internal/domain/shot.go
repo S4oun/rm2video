@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"unicode/utf8"
 )
 
 // RenderTier is how expensively a shot is rendered.
@@ -60,6 +61,12 @@ const (
 	SpeechPadSec = 0.5
 	// LineGapSec is the pause between consecutive lines of one shot.
 	LineGapSec = 0.3
+	// MaxShotSpeechRunes is how many characters of dialogue a planned shot
+	// may hold: about MaxShotSec of calm Russian narration at 13 characters
+	// a second. A plan over it is rejected before anything is voiced, so a
+	// screenwriter is asked to split the shot instead of paying for speech
+	// that ends in ErrSpeechTooLong.
+	MaxShotSpeechRunes = 250
 )
 
 // ErrSpeechTooLong means a shot's lines do not fit in MaxShotSec once
@@ -244,6 +251,14 @@ func (s Shot) Validate(b StoryBible) error {
 	}
 	if s.DurationSec <= 0 || s.DurationSec > MaxShotSec {
 		return invalidf("shot %s: duration %.1fs out of range (0, %.0f]", s.ID, s.DurationSec, MaxShotSec)
+	}
+	speech := 0
+	for _, l := range s.Dialogue {
+		speech += utf8.RuneCountInString(l.Text)
+	}
+	if speech > MaxShotSpeechRunes {
+		return fmt.Errorf("%w: shot %s: %w: %d characters of dialogue, a shot holds at most %d (about %.0fs of speech); split the shot",
+			ErrInvalid, s.ID, ErrSpeechTooLong, speech, MaxShotSpeechRunes, MaxShotSec)
 	}
 	for _, id := range s.Characters {
 		if _, ok := b.Character(id); !ok {

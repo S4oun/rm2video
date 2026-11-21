@@ -7,7 +7,7 @@ dependencies = ["jsonschema>=4.20"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
-# Local TTS worker (docs/adr/0009-local-tts.md). Needs an NVIDIA GPU with CUDA.
+# Local TTS worker (docs/adr/0010-local-tts.md). Needs an NVIDIA GPU with CUDA.
 tts = ["qwen-tts", "torch"]
 
 [project.scripts]

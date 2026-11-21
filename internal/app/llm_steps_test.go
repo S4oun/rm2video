@@ -183,3 +183,72 @@ func TestBibleMustExtendThePreviousOne(t *testing.T) {
 		t.Errorf("%d render calls after an invalid bible", render.calls)
 	}
 }
+
+// dupWriter is a screenwriter without its own checks that returns two
+// shots with the same id.
+type dupWriter struct {
+	fake.Screenwriter
+	m *meter
+}
+
+func (dupWriter) Name() string { return "dup-writer" }
+
+func (w dupWriter) WriteScenes(_ context.Context, req ports.ScenesRequest) ([]domain.Scene, ports.LLMCall, error) {
+	w.m.calls++
+	shot := domain.Shot{ID: "sh", SceneID: "sc", DurationSec: 3, Tier: domain.TierStillMotion, Status: domain.ShotPlanned}
+	return []domain.Scene{{ID: "sc", ChapterID: req.Chapter.ID, Shots: []domain.Shot{shot, shot}}},
+		ports.LLMCall{Provider: "dup-writer", Attempts: []ports.LLMAttempt{{CostUSD: 0.03}}}, nil
+}
+
+// An invalid shot list is paid for but not cached: a rerun asks the
+// screenwriter again instead of failing on the cached blob forever.
+func TestInvalidSceneListIsNotCached(t *testing.T) {
+	root := t.TempDir()
+	for run := 1; run <= 2; run++ {
+		p, render := meteredPipeline(t, root, 1)
+		m := &meter{}
+		p.Writer = dupWriter{m: m}
+		res, err := p.RunChapter(context.Background(), project(), 1)
+		if !errors.Is(err, domain.ErrInvalid) {
+			t.Fatalf("run %d: want ErrInvalid, got %v", run, err)
+		}
+		if m.calls != 1 || render.calls != 0 {
+			t.Errorf("run %d: writer calls %d, render calls %d; want 1 and 0", run, m.calls, render.calls)
+		}
+		if got := res.Ledger.Total(); math.Abs(got-0.03) > 1e-12 {
+			t.Errorf("run %d: booked $%v, want the paid $0.03", run, got)
+		}
+		for _, e := range res.Ledger.Entries {
+			if e.Step == app.StepScenes && !e.Rejected {
+				t.Errorf("run %d: unused shot list not marked rejected: %+v", run, e)
+			}
+		}
+	}
+}
+
+// estimatingAnalyzer reports an attempt whose bill is unknown, like a paid
+// answer that could not be read.
+type estimatingAnalyzer struct{ fake.Analyzer }
+
+func (estimatingAnalyzer) EstimateBible(context.Context, []domain.Chapter, domain.StoryBible) (float64, error) {
+	return 0.5, nil
+}
+
+func (estimatingAnalyzer) ExtractBible(context.Context, []domain.Chapter, domain.StoryBible) (domain.StoryBible, ports.LLMCall, error) {
+	return domain.StoryBible{}, ports.LLMCall{Provider: "llm", Attempts: []ports.LLMAttempt{
+		{CostUSD: 0.01, Rejected: true}, {CostUSD: 0.2, Rejected: true, Estimated: true},
+	}}, errors.New("response could not be read")
+}
+
+func TestEstimatedAttemptReachesTheLedger(t *testing.T) {
+	p, _ := meteredPipeline(t, t.TempDir(), 1)
+	p.Analyzer = estimatingAnalyzer{}
+	res, err := p.RunChapter(context.Background(), project(), 1)
+	if err == nil {
+		t.Fatal("want the analyzer error")
+	}
+	e := res.Ledger.Entries
+	if len(e) != 2 || e[0].Estimated || !e[1].Estimated || e[1].Attempt != 2 || math.Abs(res.Ledger.Total()-0.21) > 1e-12 {
+		t.Fatalf("want attempt 2 booked at its $0.20 bound and marked estimated, got %+v", e)
+	}
+}

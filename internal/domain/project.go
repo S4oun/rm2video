@@ -78,6 +78,19 @@ type Chapter struct {
 	Text  string `json:"text"`
 }
 
+// ErrEmptyChapter means a chapter has no text to adapt: it is empty or only
+// whitespace. Such a chapter must not reach a provider, which would bill
+// for it. Errors carrying it also match ErrInvalid.
+var ErrEmptyChapter = errors.New("chapter has no text")
+
+// Validate checks that the chapter has text to adapt.
+func (c Chapter) Validate() error {
+	if strings.TrimSpace(c.Text) == "" {
+		return fmt.Errorf("%w: chapter %d (%s): %w", ErrInvalid, c.Index, c.ID, ErrEmptyChapter)
+	}
+	return nil
+}
+
 // Project is the aggregate root: one source work being adapted.
 type Project struct {
 	ID       string         `json:"id"`

@@ -555,3 +555,25 @@ func TestLLMAttemptsReachTheSavedRunRecord(t *testing.T) {
 		t.Errorf("second record counts %d LLM calls, want 0", calls)
 	}
 }
+
+// An empty chapter, e.g. a heading with no text after it, is refused before
+// the run starts: no provider is called, nothing is billed, no record.
+func TestEmptyChapterReachesNoProvider(t *testing.T) {
+	for _, text := range []string{"", "  \n\n "} {
+		p, m := meteredPipeline(t, t.TempDir(), 10)
+		analyzed := false
+		p.Analyzer = spyAnalyzer{called: &analyzed}
+		proj := project()
+		proj.Chapters[0].Text = text
+		res, err := p.RunChapter(context.Background(), proj, 1)
+		if !errors.Is(err, domain.ErrEmptyChapter) {
+			t.Errorf("text %q: want ErrEmptyChapter, got %v", text, err)
+		}
+		if analyzed || m.calls != 0 || len(res.Ledger.Entries) != 0 {
+			t.Errorf("text %q: a provider was reached", text)
+		}
+		if recs := records(t, p); len(recs) != 0 || res.RunID != "" {
+			t.Errorf("text %q: an empty chapter must leave no run record, got %+v", text, recs)
+		}
+	}
+}

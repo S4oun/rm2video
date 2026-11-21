@@ -247,15 +247,24 @@ func (badLengthSpeech) Duration([]byte) (float64, error) { return 0, errUnreadab
 // Nothing is drawn or animated for a shot whose duration is unknown or too
 // long: the expensive steps wait for the cheap one.
 func TestBadSpeechStopsBeforeKeyframe(t *testing.T) {
-	long := strings.Repeat(lineFourSec+" ", 5) // 285 characters: 20.4 s of speech
+	tooMuchText := strings.Repeat(lineFourSec+" ", 5) // 285 characters, over MaxShotSpeechRunes
+	slowLine := strings.Repeat(lineFourSec+" ", 3)    // 171 characters: 12.2s, 24.4s at half speed
 	tests := []struct {
-		name   string
-		line   string
-		speech func(m *meter) ports.SpeechSynth
-		want   error
+		name      string
+		line      string
+		speech    func(m *meter) ports.SpeechSynth
+		want      error
+		wantCalls int // 0: refused in the plan, before anything is voiced
 	}{
-		{"speech longer than a shot", long, func(m *meter) ports.SpeechSynth { return meteredSpeech{SpeechSynth: fake.Speech{}, m: m} }, domain.ErrSpeechTooLong},
-		{"audio length unreadable", lineShort, func(m *meter) ports.SpeechSynth { return meteredSpeech{SpeechSynth: badLengthSpeech{}, m: m} }, errUnreadableAudio},
+		{"plan with more text than a shot holds", tooMuchText, func(m *meter) ports.SpeechSynth {
+			return meteredSpeech{SpeechSynth: fake.Speech{}, m: m}
+		}, domain.ErrSpeechTooLong, 0},
+		{"audio longer than a shot", slowLine, func(m *meter) ports.SpeechSynth {
+			return meteredSpeech{SpeechSynth: renamedSpeech{name: "slow-tts", pace: 2}, m: m}
+		}, domain.ErrSpeechTooLong, 1},
+		{"audio length unreadable", lineShort, func(m *meter) ports.SpeechSynth {
+			return meteredSpeech{SpeechSynth: badLengthSpeech{}, m: m}
+		}, errUnreadableAudio, 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -266,11 +275,13 @@ func TestBadSpeechStopsBeforeKeyframe(t *testing.T) {
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("want %v, got %v", tc.want, err)
 			}
-			if m.calls != 1 {
-				t.Errorf("provider calls = %d, want only the speech", m.calls)
+			if m.calls != tc.wantCalls {
+				t.Errorf("provider calls = %d, want %d", m.calls, tc.wantCalls)
 			}
-			if shots := shotEntries(res.Ledger); len(shots) != 1 || shots[0].Step != "speech" {
-				t.Errorf("shot ledger = %+v, want the paid speech only", shots)
+			for _, e := range shotEntries(res.Ledger) {
+				if e.Step != "speech" {
+					t.Errorf("shot ledger has %s; nothing may be drawn", e.Step)
+				}
 			}
 		})
 	}
@@ -440,4 +451,106 @@ func shotEntries(l app.Ledger) []app.LedgerEntry {
 		}
 	}
 	return out
+}
+
+// A chapter stopped by its target has a way out that pays no LLM call
+// again: the same flags plus AcceptLength take the script and the speech
+// from the cache and render it as it is.
+func TestAcceptLengthRendersStoppedChapterFromCache(t *testing.T) {
+	root := t.TempDir()
+	writer := &pricedWriter{shotsWriter: shotsWriter{shots: []domain.Shot{
+		{ID: "a", DurationSec: 4, Tier: domain.TierStillMotion, Dialogue: narrated(lineFourSec)},
+		{ID: "b", DurationSec: 4, Tier: domain.TierStillMotion, Dialogue: narrated(lineShort, lineFourSec)},
+	}}}
+	run := func(accept bool) (app.Result, error) {
+		t.Helper()
+		p := newPipeline(t, root)
+		p.Writer = writer
+		p.TargetSec = 8 // the chapter voices 11.6s
+		p.AcceptLength = accept
+		return p.RunChapter(context.Background(), project(), 1)
+	}
+
+	first, err := run(false)
+	if !errors.Is(err, domain.ErrOverTarget) {
+		t.Fatalf("want ErrOverTarget, got %v", err)
+	}
+	if writer.calls != 1 || stepSpend(first.Ledger, app.StepScenes) != writerUSD {
+		t.Fatalf("first run: %d screenwriter calls, scenes booked at $%v", writer.calls, stepSpend(first.Ledger, app.StepScenes))
+	}
+	again, err := run(false)
+	if !errors.Is(err, domain.ErrOverTarget) || again.Ledger.Total() != 0 {
+		t.Fatalf("a plain rerun stops again for free: got %v, $%v", err, again.Ledger.Total())
+	}
+
+	res, err := run(true)
+	if err != nil {
+		t.Fatalf("rerun with AcceptLength: %v", err)
+	}
+	if writer.calls != 1 {
+		t.Errorf("the screenwriter was paid again: %d calls", writer.calls)
+	}
+	for _, e := range res.Ledger.Entries {
+		if !e.Cached && e.Step != "keyframe" {
+			t.Errorf("rerun paid for %s; only the keyframes are new", e.Step)
+		}
+	}
+	if math.Abs(res.Runtime.TotalSec-11.6) > 1e-9 || len(res.Scenes) != 1 {
+		t.Errorf("rendered %+v, runtime %+v", res.Scenes, res.Runtime)
+	}
+}
+
+// writerUSD is what pricedWriter bills per call, like a real LLM.
+const writerUSD = 0.5
+
+// pricedWriter is a paid screenwriter that counts its calls.
+type pricedWriter struct {
+	shotsWriter
+	calls int
+}
+
+func (w *pricedWriter) EstimateScenes(context.Context, ports.ScenesRequest) (float64, error) {
+	return writerUSD, nil
+}
+
+func (w *pricedWriter) WriteScenes(ctx context.Context, req ports.ScenesRequest) ([]domain.Scene, ports.LLMCall, error) {
+	w.calls++
+	scenes, call, err := w.shotsWriter.WriteScenes(ctx, req)
+	call.Attempts = []ports.LLMAttempt{{CostUSD: writerUSD}}
+	return scenes, call, err
+}
+
+// A speech call that failed after the provider may have billed it is booked
+// at its estimate as a rejected, estimated attempt: the ledger and the
+// budget see the money, and the run stops.
+func TestMaybeBilledSpeechIsBooked(t *testing.T) {
+	errCut := errors.New("connection dropped mid-answer")
+	p := newPipeline(t, t.TempDir())
+	p.Speech = maybeBilledSpeech{err: errCut, usd: 0.15}
+	p.Writer = shotsWriter{shots: []domain.Shot{{ID: "sh", DurationSec: 4, Dialogue: narrated(lineShort)}}}
+	res, err := p.RunChapter(context.Background(), project(), 1)
+	if !errors.Is(err, errCut) {
+		t.Fatalf("want the speech error, got %v", err)
+	}
+	shots := shotEntries(res.Ledger)
+	if len(shots) != 1 {
+		t.Fatalf("shot ledger %+v, want the one failed speech", shots)
+	}
+	if e := shots[0]; e.Step != "speech" || e.CostUSD != 0.15 || !e.Rejected || !e.Estimated {
+		t.Errorf("booked %+v, want a rejected estimated $0.15", e)
+	}
+	if got := res.Ledger.Total(); got != 0.15 {
+		t.Errorf("ledger total $%v, want $0.15", got)
+	}
+}
+
+// maybeBilledSpeech fails like a dropped connection after synthesis.
+type maybeBilledSpeech struct {
+	fake.Speech
+	err error
+	usd float64
+}
+
+func (s maybeBilledSpeech) Speak(context.Context, ports.SpeechRequest) (ports.Generated, error) {
+	return ports.Generated{Provider: "cut-tts", CostUSD: s.usd, Estimated: true}, s.err
 }
