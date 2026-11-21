@@ -5,6 +5,10 @@
 //
 // -rights is required and has no default: the owner of the text states on
 // what basis it may be adapted (docs/adr/0007-project-rights.md).
+//
+// Providers are fakes unless chosen explicitly, so the command runs offline
+// by default. -image comfyui draws keyframes and character sheets on a local
+// ComfyUI server (docs/comfyui.md).
 package main
 
 import (
@@ -17,12 +21,15 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"rm2video/internal/adapters/comfyui"
 	"rm2video/internal/adapters/fake"
 	"rm2video/internal/adapters/fsstore"
 	"rm2video/internal/app"
 	"rm2video/internal/domain"
 	"rm2video/internal/ingest"
+	"rm2video/internal/ports"
 )
 
 func main() {
@@ -40,7 +47,18 @@ func run() error {
 	style := flag.String("style", "modern seinen anime, clean line art", "visual style prompt")
 	rights := flag.String("rights", "", "required: basis for adapting the source: own | licensed | public_domain")
 	maxUSD := flag.Float64("max-usd", 1, "spending limit for this run in USD; cache hits are free")
+	imageProvider := flag.String("image", "fake", "image generator: fake | comfyui")
+	var comfy comfyui.Config
+	flag.StringVar(&comfy.URL, "comfyui-url", "http://127.0.0.1:8188", "ComfyUI server for -image comfyui")
+	flag.StringVar(&comfy.Checkpoint, "comfyui-checkpoint", "", "checkpoint file in ComfyUI models/checkpoints; required for -image comfyui")
+	flag.StringVar(&comfy.WorkflowDir, "comfyui-workflows", "", "directory with charsheet.json, keyframe.json, keyframe_ref.json replacing the built-in workflows")
+	flag.DurationVar(&comfy.Timeout, "comfyui-timeout", 10*time.Minute, "longest wait for one picture, queue included")
 	flag.Parse()
+
+	images, err := newImages(*imageProvider, comfy)
+	if err != nil {
+		return err
+	}
 
 	if *in == "" {
 		return fmt.Errorf("-in is required")
@@ -64,11 +82,11 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
-	// Phase 0 wiring: fake providers. Real adapters replace these one by one.
+	// Phase 0 wiring: fake providers unless a real one was chosen by flag.
 	p := &app.Pipeline{
 		Analyzer: fake.Analyzer{},
 		Writer:   fake.Screenwriter{},
-		Images:   fake.Images{},
+		Images:   images,
 		Video:    app.NewVideoRouter(fake.Video{}),
 		Speech:   fake.Speech{},
 		Store:    store,
@@ -110,4 +128,21 @@ func run() error {
 		return fmt.Errorf("write summary: %w", err)
 	}
 	return nil
+}
+
+// newImages picks the image generator. The fake is the default so that
+// make demo and CI need no GPU and no server.
+func newImages(name string, comfy comfyui.Config) (ports.ImageGenerator, error) {
+	switch name {
+	case "fake":
+		return fake.Images{}, nil
+	case "comfyui":
+		c, err := comfyui.New(comfy)
+		if err != nil {
+			return nil, fmt.Errorf("-image comfyui: %w", err)
+		}
+		return c, nil
+	default:
+		return nil, fmt.Errorf("-image: unknown generator %q (want fake or comfyui)", name)
+	}
 }

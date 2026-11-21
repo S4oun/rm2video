@@ -8,7 +8,7 @@
 flowchart LR
   cmd["cmd/*<br/>composition root"] --> adapters
   cmd --> app
-  adapters["internal/adapters/*<br/>fake, fsstore, (seedance, kling, s3, postgres…)"] --> ports
+  adapters["internal/adapters/*<br/>fake, fsstore, comfyui, (seedance, kling, s3, postgres…)"] --> ports
   app["internal/app<br/>use cases, кэш, учёт стоимости, роутинг"] --> ports
   ports["internal/ports<br/>интерфейсы"] --> domain
   app --> domain
@@ -40,10 +40,11 @@ flowchart TD
   C -- да --> D[Screenwriter → сцены и кадры]
   D --> E{Кадры ссылаются на Bible?}
   E -- нет --> X
-  E -- да --> F[Для каждого кадра]
+  E -- да --> S[Лист для каждого персонажа<br/>из кадров T1–T3]
+  S --> F[Для каждого кадра]
   F --> G{Уровень}
   G -- T0 --> H[Панель манги]
-  G -- T1–T3 --> I[Keyframe через ImageGenerator]
+  G -- T1–T3 --> I[Keyframe через ImageGenerator<br/>с листами персонажей]
   H --> J{T2/T3?}
   I --> J
   J -- да --> K[VideoRouter → VideoProvider]
@@ -61,9 +62,17 @@ flowchart TD
 - если нет — спрашиваем у провайдера оценку (`Estimate*`) и резервируем её в бюджете запуска. Если резерв не помещается в `Pipeline.MaxUSD`, провайдер не вызывается и запуск останавливается с `ErrBudgetExceeded` ([ADR-0006](adr/0006-run-budget.md));
 - если помещается — генерируем, записываем фактическую стоимость, атомарно сохраняем.
 
+Генерация, которая не относится к кадру, учитывается на свою цель. Пример — лист персонажа: в Ledger у такой записи заполнен `character_id`, а не `shot_id`.
+
 Лимит действует на один запуск, режима «без лимита» нет. Попадания в кэш бесплатны. Поэтому запуск, остановленный по лимиту, можно повторить с большим лимитом: заплатим только за то, что ещё не сгенерировано.
 
 Отсюда два свойства, на которые опирается продукт: повторный запуск ничего не стоит (тест `TestRunChapterIsIdempotent`), а у каждого цента есть привязка к кадру.
+
+## Листы персонажей
+
+Перед кадрами пайплайн рисует лист для каждого персонажа, который встречается хотя бы в одном кадре T1–T3. Лист рисуется по `Appearance` и стилю проекта, сохраняется как ассет `ref_image` и записывается в `Character.RefImages`. Каждый keyframe получает байты листов своих персонажей в `KeyframeRequest.References`, и их хэши входят в ключ keyframe. Поэтому новая внешность перерисовывает ровно кадры этого персонажа. Референсы, загруженные пользователем, приоритетнее, и лист для такого персонажа не рисуется ([ADR-0008](adr/0008-character-sheets-local-images.md)).
+
+Имя image-провайдера (`ImageGenerator.Name()`) входит в ключи листа и keyframe, как имя видеопровайдера в ключ анимации. По умолчанию работает фейк. `-image comfyui` рисует на локальном ComfyUI бесплатно ([настройка](comfyui.md)).
 
 ## Статусы кадра
 
@@ -89,7 +98,7 @@ stateDiagram-v2
 
 | Фаза | Что добавляется | Куда |
 |---|---|---|
-| 0 | Реальные LLM, image и TTS вместо фейков | `internal/adapters/<provider>` |
+| 0 | Реальные LLM и TTS вместо фейков; image — локальный ComfyUI (облачный позже) | `internal/adapters/<provider>`, `internal/adapters/comfyui` |
 | 0 | Сборка видео через ffmpeg | новый порт `Assembler` + `internal/adapters/ffmpeg` |
 | 1 | Манга: панели, OCR, T0 | `workers/ml` + порт `PanelExtractor` |
 | 2 | I2V-провайдеры, проверка консистентности | `internal/adapters/{seedance,kling,…}`, `workers/ml` |

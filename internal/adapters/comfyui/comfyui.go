@@ -1,0 +1,542 @@
+// Package comfyui implements ports.ImageGenerator on a ComfyUI server,
+// usually one running on the user's own GPU. Local generation is not
+// billed, so estimates and costs are zero; the run budget still applies to
+// every other provider. See docs/adr/0008-character-sheets-local-images.md
+// and docs/comfyui.md for setup.
+//
+// The adapter talks to the ComfyUI HTTP API: upload a reference with
+// /upload/image, queue a workflow with /prompt, poll /history/{id} until it
+// finishes, then fetch the picture with /view. Workflows are JSON templates
+// in ComfyUI's API format with $placeholders; the built-in ones can be
+// replaced without touching code.
+package comfyui
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"embed"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"rm2video/internal/ports"
+)
+
+var (
+	// ErrWorkflow means ComfyUI refused to queue the workflow: a missing
+	// model file or custom node, or a broken template. Retrying cannot
+	// help; the message names the failing node.
+	ErrWorkflow = errors.New("comfyui rejected the workflow")
+	// ErrGeneration means the workflow was queued but failed while running,
+	// for example out of GPU memory.
+	ErrGeneration = errors.New("comfyui failed to run the workflow")
+	// ErrTimeout means the workflow did not finish within Config.Timeout.
+	ErrTimeout = errors.New("comfyui did not finish in time")
+)
+
+// Workflow names. Each is a file <name>.json in the workflow directory.
+const (
+	wfSheet       = "charsheet"
+	wfKeyframe    = "keyframe"
+	wfKeyframeRef = "keyframe_ref"
+)
+
+//go:embed workflows/*.json
+var builtin embed.FS
+
+// Config configures a Client. Zero values take the defaults below.
+type Config struct {
+	URL        string // e.g. http://127.0.0.1:8188
+	Checkpoint string // file name in ComfyUI's models/checkpoints; required
+	// WorkflowDir, if set, holds charsheet.json, keyframe.json and
+	// keyframe_ref.json that replace the built-in workflows.
+	WorkflowDir string
+
+	SheetWidth, SheetHeight       int // default 1536×1024: several views side by side
+	KeyframeWidth, KeyframeHeight int // default 768×1344: 9:16 for Shorts
+
+	Attempts     int           // tries per HTTP call, default 3
+	Backoff      time.Duration // pause before the 2nd try, doubled after; default 500ms
+	PollInterval time.Duration // between /history polls, default 1s
+	Timeout      time.Duration // per picture, queue wait included; default 10m
+	HTTP         *http.Client  // default: 60s per request
+}
+
+// Client is a ComfyUI-backed ImageGenerator.
+type Client struct {
+	base      *url.URL
+	cfg       Config
+	http      *http.Client
+	templates map[string][]byte
+	name      string
+}
+
+var _ ports.ImageGenerator = (*Client)(nil)
+
+// New checks the configuration and the workflows. It makes no network
+// calls: a ComfyUI that is down shows up on the first generation.
+func New(cfg Config) (*Client, error) {
+	if cfg.Checkpoint == "" {
+		return nil, errors.New("comfyui: checkpoint is required")
+	}
+	base, err := url.Parse(cfg.URL)
+	if err != nil || base.Scheme == "" || base.Host == "" {
+		return nil, fmt.Errorf("comfyui: invalid server URL %q", cfg.URL)
+	}
+	setDefault(&cfg.SheetWidth, 1536)
+	setDefault(&cfg.SheetHeight, 1024)
+	setDefault(&cfg.KeyframeWidth, 768)
+	setDefault(&cfg.KeyframeHeight, 1344)
+	setDefault(&cfg.Attempts, 3)
+	setDefault(&cfg.Backoff, 500*time.Millisecond)
+	setDefault(&cfg.PollInterval, time.Second)
+	setDefault(&cfg.Timeout, 10*time.Minute)
+	httpc := cfg.HTTP
+	if httpc == nil {
+		httpc = &http.Client{Timeout: 60 * time.Second}
+	}
+
+	c := &Client{base: base, cfg: cfg, http: httpc, templates: map[string][]byte{}}
+	h := sha256.New()
+	// sha256 writes never fail.
+	_, _ = fmt.Fprintf(h, "%s|%dx%d|%dx%d", cfg.Checkpoint, cfg.SheetWidth, cfg.SheetHeight, cfg.KeyframeWidth, cfg.KeyframeHeight)
+	for _, name := range []string{wfSheet, wfKeyframe, wfKeyframeRef} {
+		raw, err := c.loadTemplate(name)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkTemplate(name, raw); err != nil {
+			return nil, err
+		}
+		c.templates[name] = raw
+		h.Write(raw)
+	}
+	// The name is part of every cache key: another checkpoint, size or
+	// workflow must not be served a picture made with the old one.
+	c.name = "comfyui/" + cfg.Checkpoint + "/" + hex.EncodeToString(h.Sum(nil))[:12]
+	return c, nil
+}
+
+func setDefault[T int | time.Duration](v *T, def T) {
+	if *v <= 0 {
+		*v = def
+	}
+}
+
+func (c *Client) loadTemplate(name string) ([]byte, error) {
+	if c.cfg.WorkflowDir == "" {
+		raw, err := builtin.ReadFile("workflows/" + name + ".json")
+		if err != nil {
+			return nil, fmt.Errorf("comfyui: built-in workflow %s: %w", name, err)
+		}
+		return raw, nil
+	}
+	raw, err := os.ReadFile(filepath.Join(c.cfg.WorkflowDir, name+".json"))
+	if err != nil {
+		return nil, fmt.Errorf("comfyui: workflow %s: %w", name, err)
+	}
+	return raw, nil
+}
+
+// Name identifies the checkpoint and workflows, see New.
+func (c *Client) Name() string { return c.name }
+
+// EstimateKeyframe is zero: a local GPU sends no bill.
+func (c *Client) EstimateKeyframe(context.Context, ports.KeyframeRequest) (float64, error) {
+	return 0, nil
+}
+
+// EstimateCharacterSheet is zero: a local GPU sends no bill.
+func (c *Client) EstimateCharacterSheet(context.Context, ports.CharacterSheetRequest) (float64, error) {
+	return 0, nil
+}
+
+// CharacterSheet draws one character from several angles.
+func (c *Client) CharacterSheet(ctx context.Context, req ports.CharacterSheetRequest) (ports.Generated, error) {
+	prompt := sheetPrompt(req)
+	vars := c.vars(prompt, seedOf([]byte(prompt)), c.cfg.SheetWidth, c.cfg.SheetHeight)
+	return c.run(ctx, wfSheet, vars)
+}
+
+// Keyframe draws one shot. With references it uses the keyframe_ref
+// workflow; several references are joined into one picture first.
+func (c *Client) Keyframe(ctx context.Context, req ports.KeyframeRequest) (ports.Generated, error) {
+	prompt := keyframePrompt(req)
+	shot, err := json.Marshal(req.Shot)
+	if err != nil {
+		return ports.Generated{}, fmt.Errorf("comfyui: shot %s: %w", req.Shot.ID, err)
+	}
+	// The shot includes its take, so a rejected shot gets a new seed.
+	seedParts := [][]byte{shot, []byte(prompt)}
+	for _, r := range req.References {
+		seedParts = append(seedParts, r.Data)
+	}
+	vars := c.vars(prompt, seedOf(seedParts...), c.cfg.KeyframeWidth, c.cfg.KeyframeHeight)
+
+	workflow := wfKeyframe
+	if len(req.References) > 0 {
+		ref, err := composeRefs(req.References)
+		if err != nil {
+			return ports.Generated{}, fmt.Errorf("comfyui: shot %s: %w", req.Shot.ID, err)
+		}
+		name, err := c.upload(ctx, ref)
+		if err != nil {
+			return ports.Generated{}, fmt.Errorf("comfyui: shot %s: %w", req.Shot.ID, err)
+		}
+		vars["$ref_image"] = name
+		workflow = wfKeyframeRef
+	}
+	out, err := c.run(ctx, workflow, vars)
+	if err != nil {
+		return ports.Generated{}, fmt.Errorf("shot %s: %w", req.Shot.ID, err)
+	}
+	return out, nil
+}
+
+func (c *Client) vars(prompt string, seed int64, w, h int) map[string]any {
+	return map[string]any{
+		"$prompt": prompt, "$negative": negativePrompt, "$checkpoint": c.cfg.Checkpoint,
+		"$seed": seed, "$width": w, "$height": h,
+	}
+}
+
+// run queues a workflow, waits for it and downloads its picture.
+func (c *Client) run(parent context.Context, workflow string, vars map[string]any) (ports.Generated, error) {
+	graph, err := fill(c.templates[workflow], vars)
+	if err != nil {
+		return ports.Generated{}, fmt.Errorf("comfyui: workflow %s: %w", workflow, err)
+	}
+	ctx, cancel := context.WithTimeout(parent, c.cfg.Timeout)
+	defer cancel()
+
+	data, ct, err := c.generate(ctx, graph)
+	if err != nil {
+		if parent.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("%w after %s: %w", ErrTimeout, c.cfg.Timeout, err)
+		}
+		return ports.Generated{}, fmt.Errorf("comfyui: workflow %s: %w", workflow, err)
+	}
+	return ports.Generated{Data: data, ContentType: ct, Provider: c.name, CostUSD: 0}, nil
+}
+
+func (c *Client) generate(ctx context.Context, graph map[string]any) ([]byte, string, error) {
+	id, err := c.submit(ctx, graph)
+	if err != nil {
+		return nil, "", err
+	}
+	img, err := c.wait(ctx, id)
+	if err != nil {
+		return nil, "", err
+	}
+	return c.view(ctx, img)
+}
+
+// submit queues the graph and returns its prompt id. A retried submit
+// after a lost response may queue the graph twice; locally that costs GPU
+// time, not money, and the first finished copy is used.
+func (c *Client) submit(ctx context.Context, graph map[string]any) (string, error) {
+	body, err := json.Marshal(map[string]any{"prompt": graph, "client_id": "rm2v"})
+	if err != nil {
+		return "", fmt.Errorf("encode workflow: %w", err)
+	}
+	resp, _, err := c.do(ctx, "queue prompt", func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint("prompt", nil), bytes.NewReader(body))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		return req, err
+	})
+	var se *statusError
+	if errors.As(err, &se) && se.code == http.StatusBadRequest {
+		return "", fmt.Errorf("%w: %s", ErrWorkflow, describeNodeErrors(se.body))
+	}
+	if err != nil {
+		return "", err
+	}
+	var queued struct {
+		PromptID string `json:"prompt_id"`
+	}
+	if err := json.Unmarshal(resp, &queued); err != nil || queued.PromptID == "" {
+		return "", fmt.Errorf("queue prompt: unexpected response %q", snippet(resp))
+	}
+	return queued.PromptID, nil
+}
+
+type imageRef struct {
+	Filename  string `json:"filename"`
+	Subfolder string `json:"subfolder"`
+	Type      string `json:"type"`
+}
+
+type historyEntry struct {
+	Outputs map[string]struct {
+		Images []imageRef `json:"images"`
+	} `json:"outputs"`
+	Status struct {
+		StatusStr string              `json:"status_str"`
+		Completed bool                `json:"completed"`
+		Messages  [][]json.RawMessage `json:"messages"`
+	} `json:"status"`
+}
+
+// wait polls the history until the prompt finished and returns its first
+// output image. Output nodes are visited in id order for determinism.
+func (c *Client) wait(ctx context.Context, id string) (imageRef, error) {
+	for {
+		resp, _, err := c.do(ctx, "poll history", func() (*http.Request, error) {
+			return http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("history/"+url.PathEscape(id), nil), nil)
+		})
+		if err != nil {
+			return imageRef{}, err
+		}
+		var history map[string]historyEntry
+		if err := json.Unmarshal(resp, &history); err != nil {
+			return imageRef{}, fmt.Errorf("poll history: unexpected response %q", snippet(resp))
+		}
+		if e, ok := history[id]; ok {
+			if e.Status.StatusStr == "error" {
+				return imageRef{}, fmt.Errorf("%w: prompt %s: %s", ErrGeneration, id, describeExecutionError(e.Status.Messages))
+			}
+			if e.Status.Completed {
+				nodes := make([]string, 0, len(e.Outputs))
+				for n := range e.Outputs {
+					nodes = append(nodes, n)
+				}
+				sort.Strings(nodes)
+				for _, n := range nodes {
+					if imgs := e.Outputs[n].Images; len(imgs) > 0 {
+						return imgs[0], nil
+					}
+				}
+				return imageRef{}, fmt.Errorf("%w: prompt %s finished without an image", ErrGeneration, id)
+			}
+		}
+		if err := sleep(ctx, c.cfg.PollInterval); err != nil {
+			return imageRef{}, fmt.Errorf("wait for prompt %s: %w", id, err)
+		}
+	}
+}
+
+func (c *Client) view(ctx context.Context, img imageRef) ([]byte, string, error) {
+	q := url.Values{"filename": {img.Filename}, "subfolder": {img.Subfolder}, "type": {img.Type}}
+	data, hdr, err := c.do(ctx, "download image", func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("view", q), nil)
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	if len(data) == 0 {
+		return nil, "", fmt.Errorf("%w: empty image %s", ErrGeneration, img.Filename)
+	}
+	ct := hdr.Get("Content-Type")
+	if ct == "" || ct == "application/octet-stream" {
+		ct = http.DetectContentType(data)
+	}
+	return data, ct, nil
+}
+
+// upload stores a reference in ComfyUI's input folder under a
+// content-addressed name, so repeated uploads overwrite the same file.
+func (c *Client) upload(ctx context.Context, data []byte) (string, error) {
+	sum := sha256.Sum256(data)
+	filename := "rm2v-ref-" + hex.EncodeToString(sum[:8]) + ".png"
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, err := mw.CreateFormFile("image", filename)
+	if err == nil {
+		_, err = fw.Write(data)
+	}
+	if err == nil {
+		err = mw.WriteField("overwrite", "true")
+	}
+	if err == nil {
+		err = mw.Close()
+	}
+	if err != nil {
+		return "", fmt.Errorf("upload reference: encode: %w", err)
+	}
+	body := buf.Bytes()
+	resp, _, err := c.do(ctx, "upload reference", func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint("upload/image", nil), bytes.NewReader(body))
+		if err == nil {
+			req.Header.Set("Content-Type", mw.FormDataContentType())
+		}
+		return req, err
+	})
+	if err != nil {
+		return "", err
+	}
+	var up struct {
+		Name      string `json:"name"`
+		Subfolder string `json:"subfolder"`
+	}
+	if err := json.Unmarshal(resp, &up); err != nil || up.Name == "" {
+		return "", fmt.Errorf("upload reference: unexpected response %q", snippet(resp))
+	}
+	if up.Subfolder != "" {
+		return path.Join(up.Subfolder, up.Name), nil
+	}
+	return up.Name, nil
+}
+
+func (c *Client) endpoint(p string, q url.Values) string {
+	u := *c.base
+	u.Path = strings.TrimSuffix(u.Path, "/") + "/" + p
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// statusError is a non-2xx answer from ComfyUI.
+type statusError struct {
+	op   string
+	code int
+	body []byte
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("%s: HTTP %d: %s", e.op, e.code, snippet(e.body))
+}
+
+// maxBody bounds what is read from one response; a picture is well below.
+const maxBody = 64 << 20
+
+// do sends a request, retrying network errors, 429 and 5xx up to
+// Config.Attempts times with doubling pauses. Other 4xx answers are final.
+// newReq builds a fresh request per attempt because a body can be read once.
+func (c *Client) do(ctx context.Context, op string, newReq func() (*http.Request, error)) ([]byte, http.Header, error) {
+	var last error
+	for attempt := 1; attempt <= c.cfg.Attempts; attempt++ {
+		if attempt > 1 {
+			if err := sleep(ctx, c.cfg.Backoff<<(attempt-2)); err != nil {
+				return nil, nil, fmt.Errorf("%s: %w (last error: %w)", op, err, last)
+			}
+		}
+		req, err := newReq()
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s: build request: %w", op, err)
+		}
+		resp, err := c.http.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, nil, fmt.Errorf("%s: %w", op, ctx.Err())
+			}
+			last = fmt.Errorf("%s: %w", op, err)
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+		closeErr := resp.Body.Close()
+		if err := errors.Join(readErr, closeErr); err != nil {
+			last = fmt.Errorf("%s: read response: %w", op, err)
+			continue
+		}
+		switch code := resp.StatusCode; {
+		case code >= 200 && code < 300:
+			return body, resp.Header, nil
+		case code == http.StatusTooManyRequests || code >= 500:
+			last = &statusError{op: op, code: code, body: body}
+		default:
+			return nil, nil, &statusError{op: op, code: code, body: body}
+		}
+	}
+	return nil, nil, fmt.Errorf("gave up after %d attempts: %w", c.cfg.Attempts, last)
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// seedOf derives a stable seed from the inputs, so the same request draws
+// the same picture and the cache stays honest.
+func seedOf(parts ...[]byte) int64 {
+	h := sha256.New()
+	for _, p := range parts {
+		h.Write(p)
+		h.Write([]byte{0})
+	}
+	return int64(binary.BigEndian.Uint32(h.Sum(nil)[:4]))
+}
+
+func snippet(b []byte) string {
+	const n = 300
+	s := strings.TrimSpace(string(b))
+	if len(s) > n {
+		return s[:n] + "…"
+	}
+	return s
+}
+
+// describeNodeErrors turns a /prompt validation answer into one line that
+// names the failing node, e.g. a checkpoint file that is not installed.
+func describeNodeErrors(body []byte) string {
+	var v struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		NodeErrors map[string]struct {
+			ClassType string `json:"class_type"`
+			Errors    []struct {
+				Message string `json:"message"`
+				Details string `json:"details"`
+			} `json:"errors"`
+		} `json:"node_errors"`
+	}
+	if err := json.Unmarshal(body, &v); err != nil {
+		return snippet(body)
+	}
+	ids := make([]string, 0, len(v.NodeErrors))
+	for id := range v.NodeErrors {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	parts := []string{v.Error.Message}
+	for _, id := range ids {
+		ne := v.NodeErrors[id]
+		for _, e := range ne.Errors {
+			parts = append(parts, fmt.Sprintf("node %s (%s): %s: %s", id, ne.ClassType, e.Message, e.Details))
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+// describeExecutionError finds the execution_error event in a history entry.
+func describeExecutionError(messages [][]json.RawMessage) string {
+	for _, m := range messages {
+		if len(m) != 2 {
+			continue
+		}
+		var event string
+		if json.Unmarshal(m[0], &event) != nil || event != "execution_error" {
+			continue
+		}
+		var e struct {
+			NodeID    string `json:"node_id"`
+			NodeType  string `json:"node_type"`
+			Type      string `json:"exception_type"`
+			Exception string `json:"exception_message"`
+		}
+		if json.Unmarshal(m[1], &e) == nil {
+			return fmt.Sprintf("node %s (%s): %s: %s", e.NodeID, e.NodeType, e.Type, strings.TrimSpace(e.Exception))
+		}
+	}
+	return "no error details in history"
+}

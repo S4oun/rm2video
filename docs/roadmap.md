@@ -20,7 +20,7 @@
 | 0.4 | LLM-адаптеры для StoryAnalyzer и Screenwriter с валидацией по схеме и ретраем с текстом ошибки. Вызовы LLM идут через `Pipeline.cached` с оценкой и лимитом (сейчас они вне бюджета, см. ADR-0006) | `adapters/llm`, `app` |
 | 0.5 | Адаптер TTS. Длительность кадра берётся из длины озвучки | `adapters/tts`, `app` |
 | 0.6 | Порядок шагов: озвучка → длительность → keyframe → анимация | `app` |
-| 0.7 | Адаптер image-модели, character sheet по Story Bible | `adapters/image` |
+| 0.7 | ✅ Листы персонажей по Story Bible как референсы keyframe; локальный image-провайдер ComfyUI, включается флагом `-image comfyui` ([ADR-0008](adr/0008-character-sheets-local-images.md), [настройка](comfyui.md)) | сделано |
 | 0.8 | Порт `Assembler` + ffmpeg: T1-движение, субтитры, ducking, 9:16 | `adapters/ffmpeg` |
 | 0.9 | Лист ревью: HTML со всеми кадрами, отметка «отклонить» → новый дубль | `cmd/rm2v review` |
 | 0.10 | `slog`: шаг, кадр, провайдер, длительность вызова | везде |

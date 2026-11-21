@@ -1,0 +1,478 @@
+package comfyui
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"rm2video/internal/domain"
+	"rm2video/internal/ports"
+)
+
+// reply is one scripted answer: a status and a recorded body from testdata.
+type reply struct {
+	status int
+	file   string
+}
+
+// comfy is a scripted ComfyUI. Each route answers with its replies in
+// order and repeats the last one; it records what the adapter sent.
+type comfy struct {
+	t      *testing.T
+	mu     sync.Mutex
+	script map[string][]reply
+	calls  map[string]int
+	graphs []map[string]any
+	upload [][]byte
+	image  []byte
+}
+
+func newComfy(t *testing.T, script map[string][]reply) (*comfy, *httptest.Server) {
+	t.Helper()
+	c := &comfy{t: t, script: script, calls: map[string]int{}, image: pngBytes(t, 4, 4)}
+	srv := httptest.NewServer(http.HandlerFunc(c.serve))
+	t.Cleanup(srv.Close)
+	return c, srv
+}
+
+func (c *comfy) serve(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	route := r.URL.Path
+	if strings.HasPrefix(route, "/history/") {
+		route = "/history"
+	}
+	n := c.calls[route]
+	c.calls[route]++
+
+	switch route {
+	case "/prompt":
+		var body struct {
+			Prompt map[string]any `json:"prompt"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			c.t.Errorf("prompt body: %v", err)
+		}
+		c.graphs = append(c.graphs, body.Prompt)
+	case "/upload/image":
+		f, _, err := r.FormFile("image")
+		if err != nil {
+			c.t.Errorf("upload: %v", err)
+			break
+		}
+		data, _ := io.ReadAll(f)
+		c.upload = append(c.upload, data)
+		if r.FormValue("overwrite") != "true" {
+			c.t.Error("upload must overwrite: names are content-addressed")
+		}
+	case "/view":
+		if r.URL.Query().Get("filename") != "rm2v_keyframe_00001_.png" || r.URL.Query().Get("type") != "output" {
+			c.t.Errorf("view of unexpected image %s", r.URL.RawQuery)
+		}
+	}
+
+	replies := c.script[route]
+	if len(replies) == 0 {
+		c.t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	rep := replies[min(n, len(replies)-1)]
+	if rep.status == 0 {
+		rep.status = http.StatusOK
+	}
+	if route == "/view" && rep.status == http.StatusOK {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(c.image)
+		return
+	}
+	var body []byte
+	if rep.file != "" {
+		var err error
+		if body, err = os.ReadFile(filepath.Join("testdata", rep.file)); err != nil {
+			c.t.Errorf("recorded response: %v", err) // not Fatal: this is the server goroutine
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(rep.status)
+	_, _ = w.Write(body)
+}
+
+func (c *comfy) count(route string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls[route]
+}
+
+// happy is the script of a generation that is queued, runs for one poll
+// and succeeds.
+func happy() map[string][]reply {
+	return map[string][]reply{
+		"/prompt":       {{file: "prompt_queued.json"}},
+		"/history":      {{file: "history_pending.json"}, {file: "history_success.json"}},
+		"/view":         {{}},
+		"/upload/image": {{file: "upload_ok.json"}},
+	}
+}
+
+func newClient(t *testing.T, url string, mod ...func(*Config)) *Client {
+	t.Helper()
+	cfg := Config{
+		URL: url, Checkpoint: "animagine-xl-4.0.safetensors",
+		Backoff: time.Millisecond, PollInterval: time.Millisecond, Timeout: 5 * time.Second,
+	}
+	for _, m := range mod {
+		m(&cfg)
+	}
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func pngBytes(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for i := range img.Pix {
+		img.Pix[i] = 0x80
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func shot(take int) domain.Shot {
+	return domain.Shot{ID: "sh1", Camera: "close-up", Action: "girl waits at the gate", Mood: "calm", Tier: domain.TierStillMotion, Take: take}
+}
+
+// node returns the inputs of the first node of the given class.
+func node(t *testing.T, graph map[string]any, class string) map[string]any {
+	t.Helper()
+	for _, v := range graph {
+		n, _ := v.(map[string]any)
+		if n["class_type"] == class {
+			in, _ := n["inputs"].(map[string]any)
+			return in
+		}
+	}
+	return nil
+}
+
+func TestCharacterSheet(t *testing.T) {
+	fc, srv := newComfy(t, happy())
+	c := newClient(t, srv.URL)
+	out, err := c.CharacterSheet(context.Background(), ports.CharacterSheetRequest{
+		Appearance: "short silver hair, red scarf", Style: "modern seinen anime",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out.Data, fc.image) || out.ContentType != "image/png" {
+		t.Errorf("got %d bytes of %s, want the served png", len(out.Data), out.ContentType)
+	}
+	if out.CostUSD != 0 || out.Provider != c.Name() || !strings.HasPrefix(out.Provider, "comfyui/animagine-xl-4.0.safetensors/") {
+		t.Errorf("provider %q cost %v", out.Provider, out.CostUSD)
+	}
+	if fc.count("/history") != 2 {
+		t.Errorf("want one pending poll and one done, got %d polls", fc.count("/history"))
+	}
+	g := fc.graphs[0]
+	if ck := node(t, g, "CheckpointLoaderSimple"); ck["ckpt_name"] != "animagine-xl-4.0.safetensors" {
+		t.Errorf("checkpoint = %v", ck["ckpt_name"])
+	}
+	if lat := node(t, g, "EmptyLatentImage"); lat["width"] != float64(1536) || lat["height"] != float64(1024) {
+		t.Errorf("sheet size %v×%v", lat["width"], lat["height"])
+	}
+	var prompts []string
+	for _, v := range g {
+		if n := v.(map[string]any); n["class_type"] == "CLIPTextEncode" {
+			prompts = append(prompts, n["inputs"].(map[string]any)["text"].(string))
+		}
+	}
+	joined := strings.Join(prompts, "|")
+	for _, want := range []string{"character reference sheet", "red scarf", "modern seinen anime", "watermark"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("prompts %q miss %q", joined, want)
+		}
+	}
+	if _, ok := node(t, g, "KSampler")["seed"].(float64); !ok {
+		t.Errorf("seed must be a number, got %#v", node(t, g, "KSampler")["seed"])
+	}
+	if node(t, g, "LoadImage") != nil {
+		t.Error("a sheet has no reference to load")
+	}
+}
+
+func TestKeyframeReferences(t *testing.T) {
+	a, b := pngBytes(t, 3, 5), pngBytes(t, 2, 4)
+	tests := []struct {
+		name      string
+		refs      []ports.RefImage
+		wantWidth int // of the uploaded picture; 0 means no upload
+	}{
+		{name: "no references", refs: nil},
+		{name: "one reference is uploaded as is", refs: []ports.RefImage{{CharacterID: "char-1", Data: a}}, wantWidth: 3},
+		{name: "two are joined side by side", refs: []ports.RefImage{{CharacterID: "char-1", Data: a}, {CharacterID: "char-2", Data: b}}, wantWidth: 5},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fc, srv := newComfy(t, happy())
+			c := newClient(t, srv.URL)
+			_, err := c.Keyframe(context.Background(), ports.KeyframeRequest{
+				Shot: shot(0), Style: "anime", References: tc.refs,
+				Characters: []domain.Character{{ID: "char-1", Name: "Аки", Appearance: "red scarf"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			load := node(t, fc.graphs[0], "LoadImage")
+			if tc.wantWidth == 0 {
+				if len(fc.upload) != 0 || load != nil {
+					t.Fatalf("no references: want the plain workflow, got %d uploads, LoadImage %v", len(fc.upload), load)
+				}
+				return
+			}
+			if len(fc.upload) != 1 || load["image"] != "rm2v-ref-0123456789abcdef.png" {
+				t.Fatalf("want one upload used by LoadImage, got %d uploads, LoadImage %v", len(fc.upload), load)
+			}
+			if node(t, fc.graphs[0], "IPAdapter") == nil {
+				t.Error("references must go through IP-Adapter")
+			}
+			img, err := png.Decode(bytes.NewReader(fc.upload[0]))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w := img.Bounds().Dx(); w != tc.wantWidth {
+				t.Errorf("uploaded reference is %d px wide, want %d", w, tc.wantWidth)
+			}
+			if len(tc.refs) == 2 && img.At(4, 4) != (color.RGBA{255, 255, 255, 255}) {
+				t.Errorf("padding below the shorter reference must be white, got %v", img.At(4, 4))
+			}
+			if len(tc.refs) == 1 && !bytes.Equal(fc.upload[0], a) {
+				t.Error("a single reference must be uploaded unchanged")
+			}
+		})
+	}
+}
+
+func TestErrors(t *testing.T) {
+	unavailable := reply{status: http.StatusServiceUnavailable}
+	tests := []struct {
+		name        string
+		script      func(s map[string][]reply)
+		timeout     time.Duration
+		want        error // nil means success
+		wantInError string
+		wantPrompts int // /prompt calls made
+	}{
+		{
+			name: "missing checkpoint is final",
+			script: func(s map[string][]reply) {
+				s["/prompt"] = []reply{{status: 400, file: "prompt_missing_checkpoint.json"}}
+			},
+			want:        ErrWorkflow,
+			wantInError: "node 4 (CheckpointLoaderSimple): Value not in list: ckpt_name: 'missing.safetensors'",
+			wantPrompts: 1,
+		},
+		{
+			name:        "out of memory while running",
+			script:      func(s map[string][]reply) { s["/history"] = []reply{{file: "history_oom.json"}} },
+			want:        ErrGeneration,
+			wantInError: "node 3 (KSampler): torch.OutOfMemoryError",
+			wantPrompts: 1,
+		},
+		{
+			name: "busy server recovers within the attempts",
+			script: func(s map[string][]reply) {
+				s["/prompt"] = []reply{unavailable, unavailable, {file: "prompt_queued.json"}}
+			},
+			wantPrompts: 3,
+		},
+		{
+			name:        "busy server gives up after the attempts",
+			script:      func(s map[string][]reply) { s["/prompt"] = []reply{unavailable} },
+			wantInError: "gave up after 3 attempts: queue prompt: HTTP 503",
+			wantPrompts: 3,
+		},
+		{
+			name:        "rate limit is retried",
+			script:      func(s map[string][]reply) { s["/prompt"] = []reply{{status: 429}, {file: "prompt_queued.json"}} },
+			wantPrompts: 2,
+		},
+		{
+			name:        "never finishes",
+			script:      func(s map[string][]reply) { s["/history"] = []reply{{file: "history_pending.json"}} },
+			timeout:     30 * time.Millisecond,
+			want:        ErrTimeout,
+			wantPrompts: 1,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := happy()
+			tc.script(s)
+			fc, srv := newComfy(t, s)
+			c := newClient(t, srv.URL, func(cfg *Config) {
+				if tc.timeout > 0 {
+					cfg.Timeout = tc.timeout
+				}
+			})
+			_, err := c.Keyframe(context.Background(), ports.KeyframeRequest{Shot: shot(0), Style: "anime"})
+			switch {
+			case tc.want == nil && tc.wantInError == "" && err != nil:
+				t.Fatalf("want success, got %v", err)
+			case tc.want != nil && !errors.Is(err, tc.want):
+				t.Fatalf("want %v, got %v", tc.want, err)
+			case tc.wantInError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantInError)):
+				t.Fatalf("error %v does not contain %q", err, tc.wantInError)
+			}
+			if err != nil && !strings.Contains(err.Error(), "shot sh1") {
+				t.Errorf("error must name the shot: %v", err)
+			}
+			if got := fc.count("/prompt"); got != tc.wantPrompts {
+				t.Errorf("/prompt called %d times, want %d", got, tc.wantPrompts)
+			}
+		})
+	}
+}
+
+func TestServerDownIsRetriedThenReported(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	url := srv.URL
+	srv.Close() // nothing listens there now
+	c := newClient(t, url)
+	_, err := c.CharacterSheet(context.Background(), ports.CharacterSheetRequest{Appearance: "a"})
+	if err == nil || !strings.Contains(err.Error(), "gave up after 3 attempts") {
+		t.Fatalf("want a give-up after 3 attempts, got %v", err)
+	}
+}
+
+func TestCancelledContextStopsWaiting(t *testing.T) {
+	s := happy()
+	s["/history"] = []reply{{file: "history_pending.json"}}
+	_, srv := newComfy(t, s)
+	c := newClient(t, srv.URL)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err := c.CharacterSheet(ctx, ports.CharacterSheetRequest{Appearance: "a"})
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrTimeout) {
+		t.Fatalf("the caller's deadline is not the adapter's timeout: got %v", err)
+	}
+}
+
+// The same request draws the same picture; a new take draws a new one.
+func TestSeedFollowsTheRequest(t *testing.T) {
+	seedFor := func(take int) any {
+		fc, srv := newComfy(t, happy())
+		c := newClient(t, srv.URL)
+		if _, err := c.Keyframe(context.Background(), ports.KeyframeRequest{Shot: shot(take), Style: "anime"}); err != nil {
+			t.Fatal(err)
+		}
+		return node(t, fc.graphs[0], "KSampler")["seed"]
+	}
+	if a, b := seedFor(0), seedFor(0); a != b {
+		t.Errorf("same request, seeds %v and %v", a, b)
+	}
+	if a, b := seedFor(0), seedFor(1); a == b {
+		t.Errorf("a retake must change the seed, both are %v", a)
+	}
+}
+
+func TestEstimatesAreZero(t *testing.T) {
+	c := newClient(t, "http://127.0.0.1:8188")
+	ctx := context.Background()
+	k, err1 := c.EstimateKeyframe(ctx, ports.KeyframeRequest{})
+	s, err2 := c.EstimateCharacterSheet(ctx, ports.CharacterSheetRequest{})
+	if k != 0 || s != 0 || err1 != nil || err2 != nil {
+		t.Errorf("local generation is free: got %v %v %v %v", k, s, err1, err2)
+	}
+}
+
+func TestNewValidates(t *testing.T) {
+	writeDir := func(t *testing.T, keyframeRef string) string {
+		dir := t.TempDir()
+		for _, name := range []string{"charsheet", "keyframe"} {
+			raw, err := builtin.ReadFile("workflows/" + name + ".json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, name+".json"), raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, "keyframe_ref.json"), []byte(keyframeRef), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	tests := []struct {
+		name    string
+		cfg     func(t *testing.T) Config
+		wantErr string
+	}{
+		{"no checkpoint", func(*testing.T) Config { return Config{URL: "http://127.0.0.1:8188"} }, "checkpoint is required"},
+		{"no scheme", func(*testing.T) Config { return Config{URL: "127.0.0.1:8188", Checkpoint: "c"} }, "invalid server URL"},
+		{"missing workflow dir", func(t *testing.T) Config {
+			return Config{URL: "http://h", Checkpoint: "c", WorkflowDir: filepath.Join(t.TempDir(), "nope")}
+		}, "workflow charsheet"},
+		{"reference ignored", func(t *testing.T) Config {
+			return Config{URL: "http://h", Checkpoint: "c", WorkflowDir: writeDir(t, `{"1":{"class_type":"X","inputs":{"text":"$prompt"}}}`)}
+		}, "does not use $ref_image"},
+		{"typo in placeholder", func(t *testing.T) Config {
+			return Config{URL: "http://h", Checkpoint: "c", WorkflowDir: writeDir(t, `{"1":{"inputs":{"text":"$promt","image":"$ref_image"}}}`)}
+		}, "unknown placeholder $promt"},
+		{"own workflows load", func(t *testing.T) Config {
+			return Config{URL: "http://h", Checkpoint: "c", WorkflowDir: writeDir(t, `{"1":{"inputs":{"text":"$prompt","image":"$ref_image"}}}`)}
+		}, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := New(tc.cfg(t))
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("want error with %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+// The provider name is in every cache key, so it must change with anything
+// that changes the picture.
+func TestNameChangesWithModelAndSize(t *testing.T) {
+	base := newClient(t, "http://h").Name()
+	other := map[string]string{
+		"checkpoint": newClient(t, "http://h", func(c *Config) { c.Checkpoint = "other.safetensors" }).Name(),
+		"size":       newClient(t, "http://h", func(c *Config) { c.KeyframeWidth = 512 }).Name(),
+	}
+	for what, name := range other {
+		if name == base {
+			t.Errorf("changing the %s kept the name %s", what, name)
+		}
+	}
+	if again := newClient(t, "http://other-host:8188").Name(); again != base {
+		t.Errorf("the server address does not change the picture, yet the name changed: %s vs %s", again, base)
+	}
+}
