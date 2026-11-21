@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -37,8 +38,9 @@ type comfy struct {
 	calls   map[string]int
 	graphs  []map[string]any
 	upload  [][]byte
-	deleted []string // prompt ids removed from the queue
-	image   []byte
+	deleted []string                 // prompt ids removed from the queue
+	image   []byte                   // served by /view; nil means a PNG of the requested size / 64
+	served  []byte                   // what /view last served
 	delay   map[string]time.Duration // per route, before answering
 	// onHistory runs on every /history poll, after /prompt has answered,
 	// so a test can cancel at a known point instead of racing a deadline.
@@ -47,7 +49,7 @@ type comfy struct {
 
 func newComfy(t *testing.T, script map[string][]reply) (*comfy, *httptest.Server) {
 	t.Helper()
-	c := &comfy{t: t, script: script, calls: map[string]int{}, image: pngBytes(t, 4, 4)}
+	c := &comfy{t: t, script: script, calls: map[string]int{}}
 	srv := httptest.NewServer(http.HandlerFunc(c.serve))
 	t.Cleanup(srv.Close)
 	return c, srv
@@ -114,8 +116,12 @@ func (c *comfy) serve(w http.ResponseWriter, r *http.Request) {
 		rep.status = http.StatusOK
 	}
 	if route == "/view" && rep.status == http.StatusOK {
+		c.served = c.image
+		if c.served == nil {
+			c.served = c.latentPNG()
+		}
 		w.Header().Set("Content-Type", "image/png")
-		_, _ = w.Write(c.image)
+		_, _ = w.Write(c.served)
 		return
 	}
 	var body []byte
@@ -130,6 +136,23 @@ func (c *comfy) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(rep.status)
 	_, _ = w.Write(body)
+}
+
+// latentPNG draws a small PNG in the proportions the last workflow asked
+// for, as ComfyUI would at full size.
+func (c *comfy) latentPNG() []byte {
+	w, h := 64.0, 64.0
+	if n := len(c.graphs); n > 0 {
+		for _, v := range c.graphs[n-1] {
+			node, _ := v.(map[string]any)
+			if node["class_type"] == "EmptyLatentImage" {
+				in, _ := node["inputs"].(map[string]any)
+				w, _ = in["width"].(float64)
+				h, _ = in["height"].(float64)
+			}
+		}
+	}
+	return pngBytes(c.t, int(w)/64, int(h)/64)
 }
 
 func (c *comfy) count(route string) int {
@@ -205,7 +228,7 @@ func TestCharacterSheet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(out.Data, fc.image) || out.ContentType != "image/png" {
+	if !bytes.Equal(out.Data, fc.served) || out.ContentType != "image/png" {
 		t.Errorf("got %d bytes of %s, want the served png", len(out.Data), out.ContentType)
 	}
 	if out.CostUSD != 0 || out.Provider != c.Name() || !strings.HasPrefix(out.Provider, "comfyui/animagine-xl-4.0.safetensors/") {
@@ -578,5 +601,112 @@ func TestNameChangesWithModelAndSize(t *testing.T) {
 	}
 	if again := newClient(t, "http://other-host:8188").Name(); again != base {
 		t.Errorf("the server address does not change the picture, yet the name changed: %s vs %s", again, base)
+	}
+}
+
+// elsewhere is another host that must never be reached.
+func elsewhere(t *testing.T) (*httptest.Server, *int) {
+	t.Helper()
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		_, _ = w.Write([]byte("INTERNAL-SECRET not a picture"))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+// redirecting answers one route with a redirect to another host, the rest
+// like ComfyUI.
+func redirecting(t *testing.T, fc *comfy, route string, code int, to string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == route {
+			http.Redirect(w, r, to+route, code)
+			return
+		}
+		fc.serve(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// A redirect is never followed: it could carry a reference to another
+// host, or bring back another host's body to be cached as the picture.
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	tests := []struct {
+		name, route string
+		code        int
+		refs        []ports.RefImage
+	}{
+		{"download", "/view", http.StatusFound, nil},
+		{"reference upload", "/upload/image", http.StatusTemporaryRedirect, []ports.RefImage{{CharacterID: "char-1", Data: pngBytes(t, 3, 5)}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			other, hits := elsewhere(t)
+			fc, _ := newComfy(t, happy())
+			srv := redirecting(t, fc, tc.route, tc.code, other.URL)
+			// The caller's own client follows redirects; the adapter must
+			// not, and must not change the caller's client either.
+			own := &http.Client{}
+			c := newClient(t, srv.URL, func(cfg *Config) { cfg.HTTP = own })
+			out, err := c.Keyframe(context.Background(), ports.KeyframeRequest{
+				Shot: shot(0), Aspect: domain.AspectVertical, References: tc.refs,
+			})
+			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("HTTP %d", tc.code)) {
+				t.Fatalf("want the redirect as an error, got %v (%q)", err, out.Data)
+			}
+			if *hits != 0 {
+				t.Errorf("the other host was reached %d times", *hits)
+			}
+			if own.CheckRedirect != nil {
+				t.Error("the caller's HTTP client was modified")
+			}
+		})
+	}
+}
+
+// Only a picture in the requested proportions may be cached under a key
+// that promises them.
+func TestDownloadMustBeAPictureOfTheFrame(t *testing.T) {
+	tests := []struct {
+		name  string
+		image func(t *testing.T) []byte
+		want  string
+	}{
+		{"not a picture", func(*testing.T) []byte { return []byte("<html>proxy error</html>") }, "not a PNG or JPEG picture"},
+		{"square for a 9:16 frame", func(t *testing.T) []byte { return pngBytes(t, 16, 16) }, "not in the requested 768×1344 proportions"},
+		{"upscaled 9:16 is fine", func(t *testing.T) []byte { return pngBytes(t, 24, 42) }, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fc, srv := newComfy(t, happy())
+			fc.image = tc.image(t)
+			_, err := newClient(t, srv.URL).Keyframe(context.Background(), ports.KeyframeRequest{Shot: shot(0), Aspect: domain.AspectVertical})
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrGeneration) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want ErrGeneration with %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+// Server-supplied error text is cut before it reaches errors and the run
+// journal.
+func TestServerErrorTextIsBounded(t *testing.T) {
+	long := strings.Repeat("x", 5000)
+	nodeErr := fmt.Sprintf(`{"error":{"message":"bad"},"node_errors":{"4":{"class_type":"C","errors":[{"message":"m","details":"%s"}]}}}`, long)
+	if got := describeNodeErrors([]byte(nodeErr)); len(got) > 400 {
+		t.Errorf("node errors: %d bytes", len(got))
+	}
+	exec := [][]json.RawMessage{{json.RawMessage(`"execution_error"`), json.RawMessage(fmt.Sprintf(`{"exception_message":"%s"}`, long))}}
+	if got := describeExecutionError(exec); len(got) > 400 {
+		t.Errorf("execution error: %d bytes", len(got))
 	}
 }

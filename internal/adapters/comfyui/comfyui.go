@@ -21,7 +21,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -108,10 +110,15 @@ func New(cfg Config) (*Client, error) {
 	setDefault(&cfg.PollInterval, time.Second)
 	setDefault(&cfg.Timeout, 10*time.Minute)
 	setDefault(&cfg.MaxBytes, 64<<20)
-	httpc := cfg.HTTP
-	if httpc == nil {
-		httpc = &http.Client{Timeout: 60 * time.Second}
+	// A copy, so the caller's client keeps its own redirect policy. No
+	// redirects: a 3xx could send a reference to another host or bring
+	// back another host's body as the picture.
+	httpc := &http.Client{Timeout: 60 * time.Second}
+	if cfg.HTTP != nil {
+		cp := *cfg.HTTP
+		httpc = &cp
 	}
+	httpc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 	c := &Client{base: base, cfg: cfg, http: httpc, templates: map[string][]byte{}}
 	h := sha256.New()
@@ -250,7 +257,7 @@ func (c *Client) run(parent context.Context, workflow string, vars map[string]an
 	ctx, cancel := context.WithTimeout(parent, c.cfg.Timeout)
 	defer cancel()
 
-	data, ct, err := c.generate(ctx, graph)
+	data, err := c.generate(ctx, graph)
 	if err != nil {
 		// Only the run's own deadline is a timeout of the workflow; a single
 		// HTTP request timing out also matches DeadlineExceeded.
@@ -259,20 +266,52 @@ func (c *Client) run(parent context.Context, workflow string, vars map[string]an
 		}
 		return ports.Generated{}, fmt.Errorf("comfyui: workflow %s: %w", workflow, err)
 	}
+	w, _ := vars["$width"].(int)
+	h, _ := vars["$height"].(int)
+	ct, err := checkPicture(data, w, h)
+	if err != nil {
+		return ports.Generated{}, fmt.Errorf("comfyui: workflow %s: %w", workflow, err)
+	}
 	return ports.Generated{Data: data, ContentType: ct, Provider: c.name, CostUSD: 0}, nil
 }
 
-func (c *Client) generate(ctx context.Context, graph map[string]any) ([]byte, string, error) {
+// aspectTolerance is how far the picture's proportions may stray from the
+// requested ones; SDXL sizes are multiples of 64, so exact ratios are rare.
+const aspectTolerance = 0.03
+
+// checkPicture makes sure the download is a picture in the requested
+// proportions before it is cached under a key that promises them. A custom
+// workflow may upscale, so the size itself is free, the shape is not.
+func checkPicture(data []byte, w, h int) (string, error) {
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return "", fmt.Errorf("%w: the downloaded file is not a PNG or JPEG picture: %w", ErrGeneration, err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return "", fmt.Errorf("%w: empty picture", ErrGeneration)
+	}
+	if w > 0 && h > 0 {
+		want := float64(w) / float64(h)
+		got := float64(cfg.Width) / float64(cfg.Height)
+		if math.Abs(got/want-1) > aspectTolerance {
+			return "", fmt.Errorf("%w: picture is %d×%d, not in the requested %d×%d proportions; check the workflow's size",
+				ErrGeneration, cfg.Width, cfg.Height, w, h)
+		}
+	}
+	return "image/" + format, nil
+}
+
+func (c *Client) generate(ctx context.Context, graph map[string]any) ([]byte, error) {
 	id, err := c.submit(ctx, graph)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	img, err := c.wait(ctx, id)
 	if err != nil {
 		if ctx.Err() != nil {
 			c.abandon(ctx, id)
 		}
-		return nil, "", err
+		return nil, err
 	}
 	return c.view(ctx, img)
 }
@@ -307,7 +346,7 @@ func (c *Client) submit(ctx context.Context, graph map[string]any) (string, erro
 	if err != nil {
 		return "", fmt.Errorf("encode workflow: %w", err)
 	}
-	resp, _, err := c.do(ctx, "queue prompt", func() (*http.Request, error) {
+	resp, err := c.do(ctx, "queue prompt", func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint("prompt", nil), bytes.NewReader(body))
 		if err == nil {
 			req.Header.Set("Content-Type", "application/json")
@@ -351,7 +390,7 @@ type historyEntry struct {
 // output image. Output nodes are visited in id order for determinism.
 func (c *Client) wait(ctx context.Context, id string) (imageRef, error) {
 	for {
-		resp, _, err := c.do(ctx, "poll history", func() (*http.Request, error) {
+		resp, err := c.do(ctx, "poll history", func() (*http.Request, error) {
 			return http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("history/"+url.PathEscape(id), nil), nil)
 		})
 		if err != nil {
@@ -387,22 +426,19 @@ func (c *Client) wait(ctx context.Context, id string) (imageRef, error) {
 	}
 }
 
-func (c *Client) view(ctx context.Context, img imageRef) ([]byte, string, error) {
+// view downloads a finished picture; run checks that it is one.
+func (c *Client) view(ctx context.Context, img imageRef) ([]byte, error) {
 	q := url.Values{"filename": {img.Filename}, "subfolder": {img.Subfolder}, "type": {img.Type}}
-	data, hdr, err := c.do(ctx, "download image", func() (*http.Request, error) {
+	data, err := c.do(ctx, "download image", func() (*http.Request, error) {
 		return http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("view", q), nil)
 	})
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	if len(data) == 0 {
-		return nil, "", fmt.Errorf("%w: empty image %s", ErrGeneration, img.Filename)
+		return nil, fmt.Errorf("%w: empty image %s", ErrGeneration, img.Filename)
 	}
-	ct := hdr.Get("Content-Type")
-	if ct == "" || ct == "application/octet-stream" {
-		ct = http.DetectContentType(data)
-	}
-	return data, ct, nil
+	return data, nil
 }
 
 // upload stores a reference in ComfyUI's input folder under a
@@ -426,7 +462,7 @@ func (c *Client) upload(ctx context.Context, data []byte) (string, error) {
 		return "", fmt.Errorf("upload reference: encode: %w", err)
 	}
 	body := buf.Bytes()
-	resp, _, err := c.do(ctx, "upload reference", func() (*http.Request, error) {
+	resp, err := c.do(ctx, "upload reference", func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint("upload/image", nil), bytes.NewReader(body))
 		if err == nil {
 			req.Header.Set("Content-Type", mw.FormDataContentType())
@@ -470,22 +506,22 @@ func (e *statusError) Error() string {
 // do sends a request, retrying network errors, 429 and 5xx up to
 // Config.Attempts times with doubling pauses. Other 4xx answers are final.
 // newReq builds a fresh request per attempt because a body can be read once.
-func (c *Client) do(ctx context.Context, op string, newReq func() (*http.Request, error)) ([]byte, http.Header, error) {
+func (c *Client) do(ctx context.Context, op string, newReq func() (*http.Request, error)) ([]byte, error) {
 	var last error
 	for attempt := 1; attempt <= c.cfg.Attempts; attempt++ {
 		if attempt > 1 {
 			if err := sleep(ctx, c.cfg.Backoff<<(attempt-2)); err != nil {
-				return nil, nil, fmt.Errorf("%s: %w (last error: %w)", op, err, last)
+				return nil, fmt.Errorf("%s: %w (last error: %w)", op, err, last)
 			}
 		}
 		req, err := newReq()
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: build request: %w", op, err)
+			return nil, fmt.Errorf("%s: build request: %w", op, err)
 		}
 		resp, err := c.http.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, nil, fmt.Errorf("%s: %w", op, ctx.Err())
+				return nil, fmt.Errorf("%s: %w", op, ctx.Err())
 			}
 			last = fmt.Errorf("%s: %w", op, err)
 			continue
@@ -497,18 +533,18 @@ func (c *Client) do(ctx context.Context, op string, newReq func() (*http.Request
 			continue
 		}
 		if len(body) > c.cfg.MaxBytes {
-			return nil, nil, fmt.Errorf("%s: response is larger than %d bytes", op, c.cfg.MaxBytes)
+			return nil, fmt.Errorf("%s: response is larger than %d bytes", op, c.cfg.MaxBytes)
 		}
 		switch code := resp.StatusCode; {
 		case code >= 200 && code < 300:
-			return body, resp.Header, nil
+			return body, nil
 		case code == http.StatusTooManyRequests || code >= 500:
 			last = &statusError{op: op, code: code, body: body}
 		default:
-			return nil, nil, &statusError{op: op, code: code, body: body}
+			return nil, &statusError{op: op, code: code, body: body}
 		}
 	}
-	return nil, nil, fmt.Errorf("gave up after %d attempts: %w", c.cfg.Attempts, last)
+	return nil, fmt.Errorf("gave up after %d attempts: %w", c.cfg.Attempts, last)
 }
 
 func sleep(ctx context.Context, d time.Duration) error {
@@ -572,7 +608,7 @@ func describeNodeErrors(body []byte) string {
 			parts = append(parts, fmt.Sprintf("node %s (%s): %s: %s", id, ne.ClassType, e.Message, e.Details))
 		}
 	}
-	return strings.Join(parts, "; ")
+	return snippet([]byte(strings.Join(parts, "; ")))
 }
 
 // describeExecutionError finds the execution_error event in a history entry.
@@ -592,7 +628,7 @@ func describeExecutionError(messages [][]json.RawMessage) string {
 			Exception string `json:"exception_message"`
 		}
 		if json.Unmarshal(m[1], &e) == nil {
-			return fmt.Sprintf("node %s (%s): %s: %s", e.NodeID, e.NodeType, e.Type, strings.TrimSpace(e.Exception))
+			return snippet([]byte(fmt.Sprintf("node %s (%s): %s: %s", e.NodeID, e.NodeType, e.Type, strings.TrimSpace(e.Exception))))
 		}
 	}
 	return "no error details in history"

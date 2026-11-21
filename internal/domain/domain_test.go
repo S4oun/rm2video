@@ -426,3 +426,16 @@ func TestKeepRefImages(t *testing.T) {
 		t.Error("KeepRefImages must not modify its receiver")
 	}
 }
+
+func TestWithoutRefImages(t *testing.T) {
+	b := StoryBible{Version: 1, Characters: []Character{
+		{ID: "c1", Name: "Аки", Appearance: "red scarf", RefImages: []AssetRef{{Kind: AssetRefImage, Key: "charsheet/a"}}},
+	}}
+	got := b.WithoutRefImages()
+	if len(got.Characters) != 1 || got.Characters[0].RefImages != nil || got.Characters[0].Appearance != "red scarf" {
+		t.Fatalf("want the bible without references only, got %+v", got)
+	}
+	if len(b.Characters[0].RefImages) != 1 {
+		t.Error("WithoutRefImages must not modify its receiver")
+	}
+}

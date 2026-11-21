@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -317,6 +319,231 @@ func TestNoSheetsForChapterOverTarget(t *testing.T) {
 			}
 			if got := entries(res.Ledger, "charsheet"); len(got) != tc.wantSheets {
 				t.Errorf("sheets in ledger: %d, want %d", len(got), tc.wantSheets)
+			}
+		})
+	}
+}
+
+// probeImages is the fake image generator under another name, recording
+// every request.
+type probeImages struct {
+	fake.Images
+	name      string
+	keyframes *[]ports.KeyframeRequest
+	sheets    *[]ports.CharacterSheetRequest
+}
+
+func (p probeImages) Name() string {
+	if p.name != "" {
+		return p.name
+	}
+	return p.Images.Name()
+}
+
+func (p probeImages) Keyframe(ctx context.Context, req ports.KeyframeRequest) (ports.Generated, error) {
+	*p.keyframes = append(*p.keyframes, req)
+	return p.Images.Keyframe(ctx, req)
+}
+
+func (p probeImages) CharacterSheet(ctx context.Context, req ports.CharacterSheetRequest) (ports.Generated, error) {
+	*p.sheets = append(*p.sheets, req)
+	return p.Images.CharacterSheet(ctx, req)
+}
+
+// Everything that changes a picture is in its cache key: a second run on
+// the same store with another frame format, image provider or style draws
+// anew instead of serving the old picture. Shot sc1-sh1 has no characters,
+// so its keyframe changes only through the key ingredient under test, not
+// through a redrawn sheet.
+func TestImageCacheKeys(t *testing.T) {
+	tests := []struct {
+		name        string
+		change      func(p *app.Pipeline, proj *domain.Project, img *probeImages)
+		sheetsDrawn bool
+		check       func(t *testing.T, keyframes []ports.KeyframeRequest, sheets []ports.CharacterSheetRequest)
+	}{
+		{
+			name:   "frame format",
+			change: func(_ *app.Pipeline, proj *domain.Project, _ *probeImages) { proj.Aspect = domain.AspectHorizontal },
+			check: func(t *testing.T, keyframes []ports.KeyframeRequest, _ []ports.CharacterSheetRequest) {
+				for _, req := range keyframes {
+					if req.Aspect != domain.AspectHorizontal {
+						t.Errorf("shot %s requested %q, want the project's 16:9", req.Shot.ID, req.Aspect)
+					}
+				}
+			},
+		},
+		{
+			name:        "image provider",
+			change:      func(_ *app.Pipeline, _ *domain.Project, img *probeImages) { img.name = "other-image/v2" },
+			sheetsDrawn: true,
+		},
+		{
+			name:        "style",
+			change:      func(p *app.Pipeline, _ *domain.Project, _ *probeImages) { p.Style = "watercolor shoujo" },
+			sheetsDrawn: true,
+			check: func(t *testing.T, _ []ports.KeyframeRequest, sheets []ports.CharacterSheetRequest) {
+				for _, req := range sheets {
+					if req.Style != "watercolor shoujo" {
+						t.Errorf("sheet requested in style %q, want the new one", req.Style)
+					}
+				}
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			ctx := context.Background()
+			var keyframes []ports.KeyframeRequest
+			var sheets []ports.CharacterSheetRequest
+			img := probeImages{keyframes: &keyframes, sheets: &sheets}
+			first := newPipeline(t, root)
+			first.Images = img
+			if _, err := first.RunChapter(ctx, project(), 1); err != nil {
+				t.Fatal(err)
+			}
+
+			keyframes, sheets = nil, nil
+			second := newPipeline(t, root)
+			proj := project()
+			tc.change(second, &proj, &img)
+			second.Images = img
+			res, err := second.RunChapter(ctx, proj, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries(res.Ledger, "keyframe") {
+				if e.Cached {
+					t.Errorf("keyframe %s served from cache after the %s changed", e.ShotID, tc.name)
+				}
+			}
+			for _, e := range entries(res.Ledger, "charsheet") {
+				if e.Cached == tc.sheetsDrawn {
+					t.Errorf("sheet %s: cached=%v after the %s changed, want %v", e.Key, e.Cached, tc.name, !tc.sheetsDrawn)
+				}
+			}
+			if len(keyframes) != 5 {
+				t.Fatalf("want all 5 keyframes drawn again, got %d", len(keyframes))
+			}
+			if tc.check != nil {
+				tc.check(t, keyframes, sheets)
+			}
+		})
+	}
+}
+
+// twoChapters is the demo project with a second chapter of our own text.
+func twoChapters(bible domain.StoryBible) domain.Project {
+	proj := project()
+	proj.Chapters = append(proj.Chapters, domain.Chapter{
+		ID: "demo-ch002", Index: 2,
+		Text: "Вечером Рен ждал у ворот.\nАки пришла вовремя, и Рен улыбнулся.",
+	})
+	proj.Bible = bible
+	return proj
+}
+
+// Reference images are pictures, not story. A restyle that redraws every
+// sheet must leave the LLM steps of the next chapter in the cache: with a
+// real LLM a miss is a paid call and a new shot list, and after it new
+// speech, keyframes and clips.
+func TestRedrawnSheetsKeepNextChapterLLMCached(t *testing.T) {
+	root := t.TempDir()
+	ctx := context.Background()
+	run := func(style string, index int, bible domain.StoryBible) app.Result {
+		t.Helper()
+		p := newPipeline(t, root)
+		p.Style = style
+		res, err := p.RunChapter(ctx, twoChapters(bible), index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	first := run("modern seinen anime", 1, domain.StoryBible{})
+	run("modern seinen anime", 2, first.Project.Bible)
+
+	restyled := run("watercolor shoujo", 1, domain.StoryBible{})
+	if reflect.DeepEqual(restyled.Project.Bible, first.Project.Bible) {
+		t.Fatal("a new style must redraw the sheets")
+	}
+	if !reflect.DeepEqual(restyled.Project.Bible.WithoutRefImages(), first.Project.Bible.WithoutRefImages()) {
+		t.Fatal("the restyled bible must differ in reference images only")
+	}
+
+	res := run("watercolor shoujo", 2, restyled.Project.Bible)
+	for _, step := range []string{app.StepBible, app.StepScenes} {
+		got := entries(res.Ledger, step)
+		if len(got) == 0 {
+			t.Fatalf("no %s step in the ledger", step)
+		}
+		for _, e := range got {
+			if !e.Cached {
+				t.Errorf("%s of chapter 2 was not served from the cache after a restyle", step)
+			}
+		}
+	}
+	for i, c := range res.Project.Bible.Characters {
+		if want := restyled.Project.Bible.Characters[i].RefImages; !reflect.DeepEqual(c.RefImages, want) {
+			t.Errorf("%s: refs %+v, want the restyled sheets %+v", c.ID, c.RefImages, want)
+		}
+	}
+}
+
+// refusingImages declines one kind of picture under its content policy, as
+// a cloud image provider would, and counts the keyframes it was asked for.
+type refusingImages struct {
+	fake.Images
+	sheet, keyframe bool
+	keyframes       *int
+}
+
+func (r refusingImages) CharacterSheet(ctx context.Context, req ports.CharacterSheetRequest) (ports.Generated, error) {
+	if r.sheet {
+		return ports.Generated{}, fmt.Errorf("fake-image: sheet: %w", ports.ErrContentPolicy)
+	}
+	return r.Images.CharacterSheet(ctx, req)
+}
+
+func (r refusingImages) Keyframe(ctx context.Context, req ports.KeyframeRequest) (ports.Generated, error) {
+	*r.keyframes++
+	if r.keyframe {
+		return ports.Generated{}, fmt.Errorf("fake-image: keyframe: %w", ports.ErrContentPolicy)
+	}
+	return r.Images.Keyframe(ctx, req)
+}
+
+// A content refusal from an image step reaches the caller as
+// ports.ErrContentPolicy, unbilled and without later steps: retrying the
+// same input will not help (ADR-0008, ADR-0014).
+func TestImageContentPolicyRefusal(t *testing.T) {
+	tests := []struct {
+		name          string
+		sheet, frame  bool
+		wantKeyframes int
+		wantMessage   string
+	}{
+		{"character sheet", true, false, 0, "character sheet for char-1"},
+		{"keyframe", false, true, 1, "render shot demo-ch001-sc1-sh1"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			keyframes := 0
+			p := newPipeline(t, t.TempDir())
+			p.Images = refusingImages{sheet: tc.sheet, keyframe: tc.frame, keyframes: &keyframes}
+			res, err := p.RunChapter(context.Background(), project(), 1)
+			if !errors.Is(err, ports.ErrContentPolicy) || !strings.Contains(err.Error(), tc.wantMessage) {
+				t.Fatalf("want ErrContentPolicy naming %q, got %v", tc.wantMessage, err)
+			}
+			if keyframes != tc.wantKeyframes {
+				t.Errorf("keyframe calls = %d, want %d", keyframes, tc.wantKeyframes)
+			}
+			if paid := stepSpend(res.Ledger, "charsheet"); tc.sheet && paid != 0 {
+				t.Errorf("a refused sheet was billed $%.4f", paid)
+			}
+			if got := keyframeSpend(res.Ledger); got != 0 {
+				t.Errorf("a refused keyframe was billed $%.4f", got)
 			}
 		})
 	}

@@ -116,6 +116,23 @@ func (b StoryBible) MarshalJSON() ([]byte, error) {
 // still there under the same id, characters under the same name. Ids are
 // referenced by saved scenes and voices, so they must never be dropped or
 // reused for someone else. Aliases and descriptions may change.
+// WithoutRefImages returns b with no reference images, as the LLM steps
+// see it. References are pictures, not story: a redrawn sheet must not
+// change what the analyzer and the screenwriter are asked, nor their cache
+// keys. KeepRefImages puts them back after the analyzer.
+func (b StoryBible) WithoutRefImages() StoryBible {
+	out := b
+	out.Characters = make([]Character, len(b.Characters))
+	for i, c := range b.Characters {
+		c.RefImages = nil
+		out.Characters[i] = c
+	}
+	if b.Characters == nil {
+		out.Characters = nil
+	}
+	return out
+}
+
 // KeepRefImages returns b with the reference images of prev: the user and
 // the pipeline own them, the story analyzer does not. A character keeps
 // the references it had in prev, a new one starts without any, whatever the

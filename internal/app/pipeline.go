@@ -199,7 +199,9 @@ func (p *Pipeline) runChapter(
 	ctx context.Context, run *runState, proj domain.Project, ch domain.Chapter, index int,
 ) (Result, error) {
 	run.refs, run.aspect = map[string][]byte{}, proj.Aspect
-	bible, err := p.extractBible(ctx, run, ch, proj.Bible)
+	// The LLM steps never see reference images: a redrawn sheet must not
+	// invalidate the bible and scenes of the next chapter (ADR-0014).
+	bible, err := p.extractBible(ctx, run, ch, proj.Bible.WithoutRefImages())
 	if err != nil {
 		return Result{Ledger: run.ledger}, fmt.Errorf("extract story bible: %w", err)
 	}
@@ -212,7 +214,7 @@ func (p *Pipeline) runChapter(
 	}
 
 	scenes, err := p.writeScenes(ctx, run, ports.ScenesRequest{
-		Chapter: ch, Bible: proj.Bible, Mode: proj.Mode, TargetSec: p.TargetSec,
+		Chapter: ch, Bible: proj.Bible.WithoutRefImages(), Mode: proj.Mode, TargetSec: p.TargetSec,
 	})
 	if err != nil {
 		return Result{Ledger: run.ledger}, fmt.Errorf("write scenes: %w", err)
