@@ -59,3 +59,21 @@ func TestValidatePlan(t *testing.T) {
 		}
 	}
 }
+
+func TestChapterMustHaveText(t *testing.T) {
+	tests := []struct {
+		text string
+		ok   bool
+	}{
+		{"", false},
+		{" \n\t\u00a0", false}, // only whitespace, a no-break space included
+		{"Утро.", true},
+		{"\nMorning.\n", true},
+	}
+	for _, tc := range tests {
+		err := Chapter{ID: "ch", Index: 1, Text: tc.text}.Validate()
+		if tc.ok != (err == nil) || (err != nil && (!errors.Is(err, ErrEmptyChapter) || !errors.Is(err, ErrInvalid))) {
+			t.Errorf("text %q: ok=%v, got %v", tc.text, tc.ok, err)
+		}
+	}
+}

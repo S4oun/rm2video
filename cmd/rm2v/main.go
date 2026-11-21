@@ -28,6 +28,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -140,6 +141,13 @@ func run() error {
 		}
 		if errors.Is(err, app.ErrBudgetExceeded) {
 			fmt.Fprintln(os.Stderr, "rm2v: paid assets are cached; rerun with a higher -max-usd to pay only for the rest")
+			var be *app.BudgetError
+			if errors.As(err, &be) {
+				// Estimates are worst cases: for an LLM step every retry at
+				// full max_tokens, about $1-2 per step on claude-opus-5-5.
+				fmt.Fprintf(os.Stderr, "rm2v: step %s alone may cost up to $%.2f (worst case, the bill is usually far lower); -max-usd %.2f or more lets it run\n",
+					be.Step, be.EstimateUSD, math.Ceil((be.SpentUSD+be.EstimateUSD)*100)/100)
+			}
 		}
 		if errors.Is(err, domain.ErrOverTarget) {
 			fmt.Fprintf(os.Stderr, "rm2v: the voiced chapter runs %.1fs, target %.0fs; speech is cached, nothing was drawn\n",
