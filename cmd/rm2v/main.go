@@ -1,12 +1,13 @@
 // Command rm2v runs the RM2Video pipeline on a ranobe text file.
 // It is the composition root: the only place that picks concrete adapters.
 //
-//	rm2v -in chapter.txt -out ./out -chapter 1 -mode dramatization
+//	rm2v -in chapter.txt -out ./out -chapter 1 -mode dramatization -max-usd 1
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -34,6 +35,7 @@ func run() error {
 	chapter := flag.Int("chapter", 1, "chapter index to render")
 	mode := flag.String("mode", string(domain.ModeDramatization), "recap | dramatization")
 	style := flag.String("style", "modern seinen anime, clean line art", "visual style prompt")
+	maxUSD := flag.Float64("max-usd", 1, "spending limit for this run in USD; cache hits are free")
 	flag.Parse()
 
 	if *in == "" {
@@ -67,6 +69,7 @@ func run() error {
 		Store:    store,
 		Repo:     store,
 		Style:    *style,
+		MaxUSD:   *maxUSD,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -74,6 +77,12 @@ func run() error {
 
 	res, err := p.RunChapter(ctx, proj, *chapter)
 	if err != nil {
+		if spent := res.Ledger.Total(); spent > 0 {
+			fmt.Fprintf(os.Stderr, "rm2v: spent $%.4f of the $%.4f limit before stopping\n", spent, *maxUSD)
+		}
+		if errors.Is(err, app.ErrBudgetExceeded) {
+			fmt.Fprintln(os.Stderr, "rm2v: paid assets are cached; rerun with a higher -max-usd to pay only for the rest")
+		}
 		return fmt.Errorf("run chapter %d: %w", *chapter, err)
 	}
 
@@ -83,6 +92,7 @@ func run() error {
 		"characters": len(res.Project.Bible.Characters),
 		"scenes":     len(res.Scenes),
 		"spent_usd":  res.Ledger.Total(),
+		"limit_usd":  *maxUSD,
 		"cache_hits": res.Ledger.CacheHits(),
 		"steps":      len(res.Ledger.Entries),
 	}

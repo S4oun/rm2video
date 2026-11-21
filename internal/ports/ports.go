@@ -36,7 +36,13 @@ type KeyframeRequest struct {
 }
 
 // ImageGenerator produces keyframes and character sheets.
+//
+// Every generative port pairs a call with an Estimate* method. The pipeline
+// asks for the estimate before the call and refuses to spend past the run
+// budget (docs/adr/0006-run-budget.md). An estimate must not be lower than
+// what the call will be billed: an underestimate lets a run overspend.
 type ImageGenerator interface {
+	EstimateKeyframe(ctx context.Context, req KeyframeRequest) (float64, error)
 	Keyframe(ctx context.Context, req KeyframeRequest) (Generated, error)
 }
 
@@ -52,6 +58,7 @@ type AnimateRequest struct {
 type VideoProvider interface {
 	Name() string
 	Supports(tier domain.RenderTier) bool
+	EstimateAnimate(ctx context.Context, req AnimateRequest) (float64, error)
 	Animate(ctx context.Context, req AnimateRequest) (Generated, error)
 }
 
@@ -64,6 +71,7 @@ type SpeechRequest struct {
 
 // SpeechSynth is a TTS backend.
 type SpeechSynth interface {
+	EstimateSpeak(ctx context.Context, req SpeechRequest) (float64, error)
 	Speak(ctx context.Context, req SpeechRequest) (Generated, error)
 }
 
