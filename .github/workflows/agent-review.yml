@@ -1,8 +1,10 @@
 name: agent-review
 
 # Агент-ревьюер проходит docs/review/checklist.md и пишет отчёт в PR.
-# Нужен секрет ANTHROPIC_API_KEY. Вердикт агента совещательный:
-# решение о мерже принимает человек (см. docs/review/process.md).
+# Работает, только если задан секрет ANTHROPIC_API_KEY. Без него ревью
+# пропускается с пометкой в логе, проверка остаётся зелёной; локально то же
+# ревью даёт /review. Вердикт агента совещательный: решение о мерже
+# принимает человек (см. docs/review/process.md).
 
 on:
   pull_request:
@@ -23,11 +25,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      # Секреты нельзя проверить в `if` уровня job, поэтому проверяем шагом.
+      - name: Check ANTHROPIC_API_KEY
+        id: key
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -n "$ANTHROPIC_API_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=agent-review skipped::ANTHROPIC_API_KEY is not set. Add it in Settings → Secrets and variables → Actions to enable the agent review, or run /review locally."
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.key.outputs.present == 'true'
         with:
           fetch-depth: 0
 
       - uses: anthropics/claude-code-action@v1
+        if: steps.key.outputs.present == 'true'
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           prompt: |
