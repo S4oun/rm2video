@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -25,6 +26,32 @@ type Retry struct {
 
 // DefaultRetry tries three times, waiting 1 s and then 2 s.
 var DefaultRetry = Retry{Attempts: 3, Backoff: time.Second}
+
+// ErrMaybeBilled marks a failure after which the provider may already have
+// done and billed the work: a timeout, a dropped connection, a cut-off or
+// unusable answer. Adapters book such a call at its estimate
+// (ports.Generated.Estimated) instead of as free.
+var ErrMaybeBilled = errors.New("the provider may have billed this failed call")
+
+// NewClient is an HTTP client for a TTS provider that does not follow
+// redirects. A redirect to another host would carry the API key header and
+// the user's text with it (Go strips only Authorization and Cookie); a 3xx
+// is returned as a StatusError instead.
+func NewClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:       timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+// CheckPrice refuses a price that would break the budget: negative, NaN or
+// infinite.
+func CheckPrice(usdPer1KChars float64) error {
+	if !(usdPer1KChars >= 0) || math.IsInf(usdPer1KChars, 1) { // also rejects NaN
+		return fmt.Errorf("price %v per 1000 characters must be a finite amount, zero or more", usdPer1KChars)
+	}
+	return nil
+}
 
 // StatusError is a non-2xx answer from a provider.
 type StatusError struct {
@@ -65,11 +92,24 @@ func (r Retry) Do(ctx context.Context, client *http.Client, provider string, new
 			return resp, nil
 		}
 		last = err
-		if ctx.Err() != nil || !unbilled(err) {
+		if !unbilled(err) {
+			return Response{}, maybeBilled(err)
+		}
+		if ctx.Err() != nil {
 			return Response{}, err
 		}
 	}
 	return Response{}, fmt.Errorf("gave up after %d attempts: %w", attempts, last)
+}
+
+// maybeBilled marks a failure that reached the provider and is not a
+// refusal: a 4xx answer did no paid work, anything else may have.
+func maybeBilled(err error) error {
+	var se *StatusError
+	if errors.As(err, &se) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrMaybeBilled, err)
 }
 
 // unbilled reports whether a failed call certainly did no paid work.

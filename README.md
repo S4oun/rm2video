@@ -45,19 +45,20 @@ python -m rm2v_ml.tts_server --device cuda:0 --port 8090
 go run ./cmd/rm2v -in chapter.txt -rights own -tts qwen -voices voices.json
 
 # опционально, ElevenLabs: ключ из окружения, голос каждому говорящему в voices.json
-ELEVENLABS_API_KEY=... go run ./cmd/rm2v -in chapter.txt -rights own -tts elevenlabs -voices voices.json
+ELEVENLABS_API_KEY=... go run ./cmd/rm2v -in chapter.txt -rights own -tts elevenlabs -tts-usd-per-1k-chars 0.30 -voices voices.json
 ```
 
 Голоса назначает владелец проекта в `voices.json`: `{"narrator": "<голос>", "characters": {"char-1": "<голос>"}}`. Id персонажей берутся из `story_bible` в `out/projects/<id>/project.json` после пробного прогона с `-tts fake` (остановленный запуск проект не сохраняет; Story Bible и сценарий потом возьмутся из кэша). Qwen озвучивает неназначенных своими голосами по умолчанию, ElevenLabs требует голос для каждого.
 
-Флаг `-target-sec` (по умолчанию 60) кроме сценариста задаёт проверку: если озвученная глава длиннее цели больше чем на 10%, запуск останавливается до картинок; озвучка остаётся в кэше ([ADR-0009](docs/adr/0009-voice-first.md)).
+Флаг `-target-sec` (по умолчанию 60) кроме сценариста задаёт проверку: если озвученная глава длиннее цели больше чем на 10%, запуск останавливается до картинок ([ADR-0009](docs/adr/0009-voice-first.md)). Повтор с теми же флагами плюс `-accept-length` рендерит её как есть: сценарий и озвучка берутся из кэша, заново платятся только картинки. Смена `-target-sec` просит у сценариста новый сценарий и платит за него снова.
 
 | Флаг / переменная | Что делает |
 |---|---|
 | `-tts fake\|qwen\|elevenlabs` | Кто озвучивает. По умолчанию `fake`: ни воркер, ни ключ в окружении сами по себе ничего не включают |
 | `-tts-url` | Адрес Qwen-воркера, по умолчанию `http://127.0.0.1:8090` |
 | `-tts-model` | Модель; для `qwen` должна совпадать с `--model` воркера (по умолчанию `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`) |
-| `-tts-usd-per-1k-chars` | Цена за 1000 символов для бюджета: для `qwen` стоимость своей GPU (по умолчанию 0), для `elevenlabs` не ниже прайса |
+| `-tts-usd-per-1k-chars` | Цена за 1000 символов для бюджета: для `qwen` стоимость своей GPU (по умолчанию 0); для `elevenlabs` обязательна — цена вашего тарифа, не ниже прайса ($0,10 для multilingual_v2) |
+| `-accept-length` | Рендерить главу, озвученную длиннее `-target-sec` больше чем на 10%; сценарий и озвучка из кэша |
 | `-voices` | Файл каста голосов |
 | `ELEVENLABS_API_KEY` | Ключ ElevenLabs, нужен для `-tts elevenlabs` |
 

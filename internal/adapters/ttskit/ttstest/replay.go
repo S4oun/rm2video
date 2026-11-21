@@ -25,6 +25,7 @@ type Answer struct {
 	ContentType string
 	Body        []byte
 	Cut         int
+	Location    string // redirect target, for 3xx answers
 }
 
 // Request is what the server received.
@@ -54,6 +55,9 @@ func New(t *testing.T, answers ...Answer) *Replay {
 		a := r.answers[min(n, len(r.answers)-1)]
 		r.mu.Unlock()
 		w.Header().Set("Content-Type", a.ContentType)
+		if a.Location != "" {
+			w.Header().Set("Location", a.Location)
+		}
 		if a.Cut > 0 {
 			w.Header().Set("Content-Length", strconv.Itoa(len(a.Body)))
 			w.WriteHeader(a.Status)

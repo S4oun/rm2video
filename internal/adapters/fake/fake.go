@@ -29,8 +29,9 @@ const (
 // model and bill nothing, so a fake run spends only on image, video and TTS.
 // It is part of the LLM cache keys: bump the version when the shape of the
 // bible or scenes changes, so a cached result in the old shape, which no
-// longer decodes, is not served (v2: characters lost voice_id).
-const LLMProvider = "fake-llm/v2"
+// longer decodes, is not served (v2: characters lost voice_id; v3: the
+// screenwriter keeps to the target length).
+const LLMProvider = "fake-llm/v3"
 
 // llmCall is what one fake LLM call reports: one free attempt, accepted.
 func llmCall() ports.LLMCall {
@@ -128,18 +129,12 @@ func (Screenwriter) WriteScenes(_ context.Context, req ports.ScenesRequest) ([]d
 		return nil, ports.LLMCall{}, fmt.Errorf("chapter %d is empty", ch.Index)
 	}
 
+	// Like a real screenwriter asked for TargetSec, the fake stops planning
+	// once the next shot would take the chapter past it.
 	var scenes []domain.Scene
+	planned := 0.0
 	for i, p := range paras {
-		if i%4 == 0 {
-			scenes = append(scenes, domain.Scene{
-				ID: fmt.Sprintf("%s-sc%d", ch.ID, len(scenes)+1), ChapterID: ch.ID, Summary: clip(p, 80),
-			})
-		}
-		sc := &scenes[len(scenes)-1]
 		shot := domain.Shot{
-			ID:          fmt.Sprintf("%s-sh%d", sc.ID, len(sc.Shots)+1),
-			SceneID:     sc.ID,
-			Order:       len(sc.Shots) + 1,
 			DurationSec: 4,
 			Tier:        domain.TierStillMotion,
 			Camera:      "medium",
@@ -160,9 +155,36 @@ func (Screenwriter) WriteScenes(_ context.Context, req ports.ScenesRequest) ([]d
 		case strings.HasPrefix(p, "—") && len(shot.Characters) > 0:
 			shot.Dialogue = []domain.Line{{CharacterID: shot.Characters[0], Text: clip(strings.TrimPrefix(p, "—"), 200)}}
 		}
+		est := plannedSec(shot)
+		if req.TargetSec > 0 && planned > 0 && planned+est > req.TargetSec {
+			break
+		}
+		planned += est
+
+		if i%4 == 0 {
+			scenes = append(scenes, domain.Scene{
+				ID: fmt.Sprintf("%s-sc%d", ch.ID, len(scenes)+1), ChapterID: ch.ID, Summary: clip(p, 80),
+			})
+		}
+		sc := &scenes[len(scenes)-1]
+		shot.ID = fmt.Sprintf("%s-sh%d", sc.ID, len(sc.Shots)+1)
+		shot.SceneID = sc.ID
+		shot.Order = len(sc.Shots) + 1
 		sc.Shots = append(sc.Shots, shot)
 	}
 	return scenes, llmCall(), nil
+}
+
+// plannedSec is how long a shot will last once the fake TTS voices it.
+func plannedSec(s domain.Shot) float64 {
+	if len(s.Dialogue) == 0 {
+		return s.DurationSec
+	}
+	sec := domain.SpeechPadSec
+	for _, l := range s.Dialogue {
+		sec += SpeechSec(l.Text) + domain.LineGapSec
+	}
+	return max(sec-domain.LineGapSec, domain.MinShotSec)
 }
 
 func clip(s string, n int) string {

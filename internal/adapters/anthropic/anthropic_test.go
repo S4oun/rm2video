@@ -736,16 +736,17 @@ func TestWriteScenesResetsPipelineFields(t *testing.T) {
 	}
 }
 
-// Voices and reference images belong to the pipeline: a new character gets
-// none, a known one keeps what the previous bible had.
+// Reference images belong to the pipeline: a new character gets none, a
+// known one keeps what the previous bible had. Voices are not in the bible
+// at all (docs/adr/0010-local-tts.md).
 func TestExtractBibleKeepsPipelineFields(t *testing.T) {
 	prev := domain.StoryBible{Version: 1, Characters: []domain.Character{{
-		ID: "char-1", Name: "Аки", Appearance: "unknown", VoiceID: "voice-aki",
+		ID: "char-1", Name: "Аки", Appearance: "unknown",
 		RefImages: []domain.AssetRef{{Kind: domain.AssetRefImage, Key: "ref/aki"}},
 	}}}
 	doc := `{"version": 2, "characters": [
-		{"id": "char-1", "name": "Аки", "appearance": "unknown", "voice_id": "voice-x", "ref_images": [{"kind": "ref_image", "key": "ref/forged"}]},
-		{"id": "char-2", "name": "Рен", "appearance": "unknown", "voice_id": "voice-y", "ref_images": [{"kind": "ref_image", "key": "ref/forged-2"}]}
+		{"id": "char-1", "name": "Аки", "appearance": "unknown", "ref_images": [{"kind": "ref_image", "key": "ref/forged"}]},
+		{"id": "char-2", "name": "Рен", "appearance": "unknown", "ref_images": [{"kind": "ref_image", "key": "ref/forged-2"}]}
 	], "locations": []}`
 	api, _, _ := newTestAPI(t, answer(t, doc, "end_turn", 1000, 400))
 	a, _ := NewAnalyzer(api)
@@ -755,10 +756,10 @@ func TestExtractBibleKeepsPipelineFields(t *testing.T) {
 	}
 	aki, _ := bible.Character("char-1")
 	ren, _ := bible.Character("char-2")
-	if aki.VoiceID != "voice-aki" || len(aki.RefImages) != 1 || aki.RefImages[0].Key != "ref/aki" {
+	if len(aki.RefImages) != 1 || aki.RefImages[0].Key != "ref/aki" {
 		t.Errorf("known character lost its pipeline fields: %+v", aki)
 	}
-	if ren.VoiceID != "" || len(ren.RefImages) != 0 {
+	if len(ren.RefImages) != 0 {
 		t.Errorf("new character keeps model-set pipeline fields: %+v", ren)
 	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,12 +36,15 @@ func TestTTSFlagsBuild(t *testing.T) {
 				t.Errorf("got %+v", q)
 			}
 		}, ""},
-		{"elevenlabs with key", ttsFlags{provider: "elevenlabs"}, "k", func(t *testing.T, got any) {
+		{"elevenlabs with key and price", ttsFlags{provider: "elevenlabs", usdPer1K: 0.3}, "k", func(t *testing.T, got any) {
 			if e, ok := got.(*elevenlabs.Adapter); !ok || e.Model != elevenlabs.DefaultModel {
 				t.Errorf("got %+v", got)
 			}
 		}, ""},
-		{"elevenlabs without key", ttsFlags{provider: "elevenlabs"}, "", nil, "API key"},
+		{"elevenlabs without key", ttsFlags{provider: "elevenlabs", usdPer1K: 0.3}, "", nil, "API key"},
+		{"elevenlabs without price", ttsFlags{provider: "elevenlabs"}, "k", nil, "price per 1000 characters is not set"},
+		{"qwen with a negative price", ttsFlags{provider: "qwen", usdPer1K: -1}, "", nil, "-tts-usd-per-1k-chars"},
+		{"qwen with NaN price", ttsFlags{provider: "qwen", usdPer1K: math.NaN()}, "", nil, "-tts-usd-per-1k-chars"},
 		{"elevenlabs below list price", ttsFlags{provider: "elevenlabs", usdPer1K: 0.01}, "k", nil, "below the list price"},
 		{"unknown provider", ttsFlags{provider: "say"}, "", nil, "want fake, qwen or elevenlabs"},
 	}

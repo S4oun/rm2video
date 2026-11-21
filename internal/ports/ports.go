@@ -21,6 +21,11 @@ type Generated struct {
 	ContentType string
 	Provider    string  // e.g. "fake", "seedance-2.5", "kling-4.0"
 	CostUSD     float64 // what this single call cost
+	// Estimated means CostUSD is an upper bound, not a bill: the call failed
+	// after the provider may have done and billed the work (a timeout, a
+	// cut-off or unusable answer). An adapter returns such a Generated
+	// together with the error, so the money is booked rather than lost.
+	Estimated bool
 }
 
 // LLMAttempt is one billed model response within an LLM call.

@@ -40,6 +40,7 @@ import (
 	"rm2video/internal/adapters/fsstore"
 	"rm2video/internal/adapters/qwentts"
 	"rm2video/internal/adapters/sysclock"
+	"rm2video/internal/adapters/ttskit"
 	"rm2video/internal/app"
 	"rm2video/internal/domain"
 	"rm2video/internal/ingest"
@@ -63,6 +64,8 @@ func run() error {
 	maxUSD := flag.Float64("max-usd", 1, "spending limit for this run in USD; cache hits are free")
 	targetSec := flag.Float64("target-sec", 60,
 		"intended video length of the chapter in seconds: given to the screenwriter, and a chapter that voices longer than it by over 10% is not drawn; 0 disables both")
+	acceptLength := flag.Bool("accept-length", false,
+		"render a chapter that voices more than 10% past -target-sec; the script and speech come from the cache")
 	llmProvider := flag.String("llm", "fake", "LLM for the story bible and scenes: fake | anthropic (key from $ANTHROPIC_API_KEY)")
 	llmModel := flag.String("llm-model", anthropic.DefaultModel, "Claude model for -llm anthropic")
 	voices := flag.String("voices", "", `voice cast file: {"narrator": "<voice>", "characters": {"<character id>": "<voice>"}}`)
@@ -71,7 +74,7 @@ func run() error {
 	flag.StringVar(&tf.url, "tts-url", "http://127.0.0.1:8090", "qwen: address of the local TTS worker")
 	flag.StringVar(&tf.model, "tts-model", "", "model id; qwen: must be the model the worker loaded")
 	flag.Float64Var(&tf.usdPer1K, "tts-usd-per-1k-chars", 0,
-		"price per 1000 characters for the budget; qwen: your GPU cost (default 0); elevenlabs: at least the list price (default)")
+		"price per 1000 characters for the budget; qwen: your GPU cost (default 0); elevenlabs: required, what your plan bills, at least the list price")
 	flag.Parse()
 
 	speech, err := tf.build()
@@ -124,7 +127,8 @@ func run() error {
 		Runs:     store,
 		Clock:    sysclock.Clock{},
 
-		TargetSec: *targetSec,
+		TargetSec:    *targetSec,
+		AcceptLength: *acceptLength,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -150,7 +154,9 @@ func run() error {
 			}
 		}
 		if errors.Is(err, domain.ErrOverTarget) {
-			fmt.Fprintf(os.Stderr, "rm2v: the voiced chapter runs %.1fs, target %.0fs; speech is cached, nothing was drawn\n",
+			fmt.Fprintf(os.Stderr, "rm2v: the voiced chapter runs %.1fs against a target of %.0fs; nothing was drawn"+
+				"\nrm2v: to render it as it is, rerun with the same flags plus -accept-length: the script and speech come from the cache"+
+				"\nrm2v: changing -target-sec asks the screenwriter for a new script, which is paid again\n",
 				res.Runtime.TotalSec, res.Runtime.TargetSec)
 		}
 		if errors.Is(err, domain.ErrRightsRequired) {
@@ -231,6 +237,9 @@ func (f ttsFlags) build() (ports.SpeechSynth, error) {
 	case "fake":
 		return fake.Speech{}, nil
 	case "qwen":
+		if err := ttskit.CheckPrice(f.usdPer1K); err != nil {
+			return nil, fmt.Errorf("-tts-usd-per-1k-chars: %w", err)
+		}
 		q := qwentts.New(f.url)
 		if f.model != "" {
 			q.Model = f.model

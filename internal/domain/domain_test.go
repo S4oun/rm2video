@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -71,6 +72,12 @@ func TestShotValidate(t *testing.T) {
 		{"unknown character", func(s *Shot) { s.Characters = []string{"ghost"} }, true},
 		{"unknown speaker", func(s *Shot) { s.Dialogue = []Line{{CharacterID: "ghost", Text: "..."}} }, true},
 		{"narrator line", func(s *Shot) { s.Dialogue = []Line{{Text: "Тем временем..."}} }, false},
+		{"dialogue a shot can hold", func(s *Shot) {
+			s.Dialogue = []Line{{Text: strings.Repeat("а", MaxShotSpeechRunes-100)}, {Text: strings.Repeat("б", 100)}}
+		}, false},
+		{"dialogue over a shot's speech", func(s *Shot) {
+			s.Dialogue = []Line{{Text: strings.Repeat("а", MaxShotSpeechRunes-100)}, {Text: strings.Repeat("б", 101)}}
+		}, true},
 		{"unknown location", func(s *Shot) { s.LocationID = "nowhere" }, true},
 	}
 	for _, tc := range tests {

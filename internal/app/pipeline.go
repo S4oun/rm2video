@@ -41,9 +41,15 @@ type Pipeline struct {
 	// TargetSec is the intended video length of one chapter in seconds,
 	// passed to the screenwriter (60 in phase 0). Zero means no target.
 	// Once every shot is voiced, a chapter that runs past it by more than
-	// domain.RuntimeTolerance is not drawn or animated
-	// (docs/adr/0009-voice-first.md).
+	// domain.RuntimeTolerance is not drawn or animated, unless
+	// AcceptLength is set (docs/adr/0009-voice-first.md).
 	TargetSec float64
+
+	// AcceptLength renders a chapter that voices longer than TargetSec
+	// allows. It is the way out of ErrOverTarget: it is part of no cache
+	// key, so the rerun takes the script and the speech from the cache and
+	// pays only for the pictures.
+	AcceptLength bool
 
 	// MaxUSD caps what one RunChapter call may spend on providers. It must
 	// be positive: there is no unlimited mode. Cache hits cost nothing and
@@ -121,8 +127,15 @@ type attempt struct {
 	estimated bool // the real bill is unknown; costUSD is an upper bound
 }
 
-// single wraps a provider that answers with one response per call.
-func single(out ports.Generated, err error) (outcome, error) { return outcome{Generated: out}, err }
+// single wraps a provider that answers with one response per call. A
+// failed call that may have been billed (Generated.Estimated) is booked as
+// one rejected attempt at its estimate.
+func single(out ports.Generated, err error) (outcome, error) {
+	if out.Estimated {
+		return outcome{Generated: out, attempts: []attempt{{costUSD: out.CostUSD, estimated: true}}}, err
+	}
+	return outcome{Generated: out}, err
+}
 
 // RunChapter extracts the bible, writes scenes and renders every shot.
 // Running it twice with the same inputs and store generates nothing new:
@@ -214,9 +227,10 @@ func (p *Pipeline) runChapter(
 		}
 	}
 	runtime := domain.ChapterRuntime(scenes, p.TargetSec)
-	if err := runtime.Check(); err != nil {
+	if err := runtime.Check(); err != nil && !p.AcceptLength {
 		// Like any stopped run, nothing is saved (docs/adr/0013-run-journal.md);
-		// the speech stays in the cache for the rerun.
+		// the script and the speech stay in the cache for a rerun with
+		// AcceptLength.
 		return Result{Ledger: run.ledger, Runtime: runtime}, err
 	}
 	for i := range scenes {
