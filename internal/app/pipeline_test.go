@@ -33,6 +33,7 @@ func newPipeline(t *testing.T, root string) *app.Pipeline {
 		Store:    store,
 		Repo:     store,
 		Style:    "modern seinen anime",
+		MaxUSD:   10, // far above a fake chapter; budget_test.go tests the limit
 	}
 }
 
@@ -95,6 +96,9 @@ type noVideo struct{}
 
 func (noVideo) Name() string                    { return "none" }
 func (noVideo) Supports(domain.RenderTier) bool { return false }
+func (noVideo) EstimateAnimate(context.Context, ports.AnimateRequest) (float64, error) {
+	return 0, nil
+}
 func (noVideo) Animate(context.Context, ports.AnimateRequest) (ports.Generated, error) {
 	return ports.Generated{}, nil
 }

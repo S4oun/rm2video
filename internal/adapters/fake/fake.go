@@ -146,6 +146,11 @@ func clip(s string, n int) string {
 // Images returns a placeholder keyframe.
 type Images struct{}
 
+// EstimateKeyframe is exact: the fake bills a flat price per keyframe.
+func (Images) EstimateKeyframe(context.Context, ports.KeyframeRequest) (float64, error) {
+	return KeyframeUSD, nil
+}
+
 func (Images) Keyframe(_ context.Context, req ports.KeyframeRequest) (ports.Generated, error) {
 	return ports.Generated{
 		Data: []byte("FAKE-KEYFRAME " + req.Shot.ID), ContentType: "image/png",
@@ -160,19 +165,35 @@ func (Video) Name() string { return "fake-i2v" }
 
 func (Video) Supports(t domain.RenderTier) bool { return t.NeedsVideoModel() }
 
+// EstimateAnimate is exact: the fake bills per second of the shot.
+func (Video) EstimateAnimate(_ context.Context, req ports.AnimateRequest) (float64, error) {
+	return videoCost(req), nil
+}
+
 func (Video) Animate(_ context.Context, req ports.AnimateRequest) (ports.Generated, error) {
 	return ports.Generated{
 		Data: []byte("FAKE-CLIP " + req.Shot.ID), ContentType: "video/mp4",
-		Provider: "fake-i2v", CostUSD: VideoUSDPerSec * req.Shot.DurationSec,
+		Provider: "fake-i2v", CostUSD: videoCost(req),
 	}, nil
 }
+
+func videoCost(req ports.AnimateRequest) float64 { return VideoUSDPerSec * req.Shot.DurationSec }
 
 // Speech is a fake TTS.
 type Speech struct{}
 
+// EstimateSpeak is exact: the fake bills per character of the line.
+func (Speech) EstimateSpeak(_ context.Context, req ports.SpeechRequest) (float64, error) {
+	return speechCost(req), nil
+}
+
 func (Speech) Speak(_ context.Context, req ports.SpeechRequest) (ports.Generated, error) {
 	return ports.Generated{
 		Data: []byte("FAKE-SPEECH " + req.VoiceID + ": " + req.Text), ContentType: "audio/wav",
-		Provider: "fake-tts", CostUSD: SpeechUSDPerRun * float64(utf8.RuneCountInString(req.Text)),
+		Provider: "fake-tts", CostUSD: speechCost(req),
 	}, nil
+}
+
+func speechCost(req ports.SpeechRequest) float64 {
+	return SpeechUSDPerRun * float64(utf8.RuneCountInString(req.Text))
 }
