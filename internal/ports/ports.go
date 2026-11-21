@@ -5,9 +5,15 @@ package ports
 
 import (
 	"context"
+	"errors"
 
 	"rm2video/internal/domain"
 )
+
+// ErrContentPolicy means a provider declined the request under its content
+// policy. Adapters wrap it and do not retry: the same input will be
+// declined again. Any generative adapter (LLM, image, video) returns it.
+var ErrContentPolicy = errors.New("declined by the provider's content policy")
 
 // Generated is the raw output of any generative provider.
 type Generated struct {
@@ -17,15 +23,56 @@ type Generated struct {
 	CostUSD     float64 // what this single call cost
 }
 
+// LLMAttempt is one billed model response within an LLM call.
+type LLMAttempt struct {
+	CostUSD float64
+	// Rejected means the response was paid for but not used: it failed
+	// validation, was refused or truncated, or the call broke after it.
+	Rejected bool
+	// Estimated means the real bill is unknown, e.g. the response could
+	// not be read, and CostUSD is the attempt's upper bound.
+	Estimated bool
+}
+
+// LLMCall describes one structured LLM call as billed: who served it and
+// every billed response, in order. An adapter that retries invalid answers
+// reports each retry as its own attempt. It returns LLMCall also together
+// with an error: attempts paid before the failure are still money spent.
+type LLMCall struct {
+	Provider string
+	Attempts []LLMAttempt
+}
+
 // StoryAnalyzer builds or extends the Story Bible from source chapters.
+//
+// Name identifies everything that changes the output for the same input
+// (provider, model, prompt). It is part of the cache key, so a different
+// analyzer never gets another analyzer's cached bible. EstimateBible must
+// not be lower than what ExtractBible will be billed, every retry included
+// (docs/adr/0006-run-budget.md).
 type StoryAnalyzer interface {
-	ExtractBible(ctx context.Context, chapters []domain.Chapter, prev domain.StoryBible) (domain.StoryBible, error)
+	Name() string
+	EstimateBible(ctx context.Context, chapters []domain.Chapter, prev domain.StoryBible) (float64, error)
+	ExtractBible(ctx context.Context, chapters []domain.Chapter, prev domain.StoryBible) (domain.StoryBible, LLMCall, error)
+}
+
+// ScenesRequest asks for the shot list of one chapter.
+type ScenesRequest struct {
+	Chapter domain.Chapter
+	Bible   domain.StoryBible
+	Mode    domain.AdaptationMode
+	// TargetSec is the intended length of the video for this chapter in
+	// seconds (60 in phase 0). Zero means no target.
+	TargetSec float64
 }
 
 // Screenwriter turns a chapter into scenes with planned shots.
 // Implementations must only reference ids that exist in the bible.
+// Name and EstimateScenes follow the same rules as in StoryAnalyzer.
 type Screenwriter interface {
-	WriteScenes(ctx context.Context, ch domain.Chapter, bible domain.StoryBible, mode domain.AdaptationMode) ([]domain.Scene, error)
+	Name() string
+	EstimateScenes(ctx context.Context, req ScenesRequest) (float64, error)
+	WriteScenes(ctx context.Context, req ScenesRequest) ([]domain.Scene, LLMCall, error)
 }
 
 // KeyframeRequest asks for one still image of a shot. Shot.DurationSec and
@@ -79,7 +126,7 @@ type SpeechRequest struct {
 
 // SpeechSynth is a TTS backend. Speech is generated before the keyframe and
 // the clip: the length of a shot's audio fixes the shot's duration
-// (docs/adr/0008-voice-first.md).
+// (docs/adr/0009-voice-first.md).
 type SpeechSynth interface {
 	// Name identifies the provider and its output format. It is part of
 	// the speech cache key, so switching providers does not serve audio

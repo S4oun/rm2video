@@ -1,6 +1,6 @@
 // Package qwentts is a SpeechSynth backed by the local Qwen3-TTS worker
 // (workers/ml/rm2v_ml/tts_server.py) running on our own GPU.
-// See docs/adr/0009-local-tts.md.
+// See docs/adr/0010-local-tts.md.
 package qwentts
 
 import (

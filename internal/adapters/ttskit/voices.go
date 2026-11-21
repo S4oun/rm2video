@@ -58,7 +58,7 @@ func (v Voices) Fingerprint() string {
 }
 
 // Language codes the adapters send. The first version speaks Russian and
-// English (docs/adr/0009-local-tts.md).
+// English (docs/adr/0010-local-tts.md).
 const (
 	LangRussian = "ru"
 	LangEnglish = "en"

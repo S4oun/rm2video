@@ -2,7 +2,7 @@
 // ports.SpeechSynth (qwentts, elevenlabs): WAV length, default voices,
 // language detection and retries. Both adapters hand the
 // pipeline 16-bit PCM WAV, whose length is read exactly from its header.
-// See docs/adr/0009-local-tts.md.
+// See docs/adr/0010-local-tts.md.
 package ttskit
 
 import (

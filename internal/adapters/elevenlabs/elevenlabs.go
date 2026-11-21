@@ -1,5 +1,5 @@
 // Package elevenlabs is an optional cloud SpeechSynth on the ElevenLabs
-// text-to-speech API. See docs/adr/0009-local-tts.md.
+// text-to-speech API. See docs/adr/0010-local-tts.md.
 package elevenlabs
 
 import (

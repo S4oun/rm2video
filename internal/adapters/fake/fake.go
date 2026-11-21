@@ -25,11 +25,30 @@ const (
 	SpeechUSDPerRun = 0.00002
 )
 
+// LLMProvider is the provider name the fake LLM steps report. They run no
+// model and bill nothing, so a fake run spends only on image, video and TTS.
+// It is part of the LLM cache keys: bump the version when the shape of the
+// bible or scenes changes, so a cached result in the old shape, which no
+// longer decodes, is not served (v2: characters lost voice_id).
+const LLMProvider = "fake-llm/v2"
+
+// llmCall is what one fake LLM call reports: one free attempt, accepted.
+func llmCall() ports.LLMCall {
+	return ports.LLMCall{Provider: LLMProvider, Attempts: []ports.LLMAttempt{{}}}
+}
+
 // Analyzer treats capitalised words seen at least twice mid-sentence as
 // character names. Good enough to drive the pipeline; not real NLP.
 type Analyzer struct{}
 
-func (Analyzer) ExtractBible(_ context.Context, chapters []domain.Chapter, prev domain.StoryBible) (domain.StoryBible, error) {
+func (Analyzer) Name() string { return LLMProvider }
+
+// EstimateBible is exact: the fake analyzer is free.
+func (Analyzer) EstimateBible(context.Context, []domain.Chapter, domain.StoryBible) (float64, error) {
+	return 0, nil
+}
+
+func (Analyzer) ExtractBible(_ context.Context, chapters []domain.Chapter, prev domain.StoryBible) (domain.StoryBible, ports.LLMCall, error) {
 	counts := map[string]int{}
 	first := map[string]int{}
 	pos := 0
@@ -67,7 +86,7 @@ func (Analyzer) ExtractBible(_ context.Context, chapters []domain.Chapter, prev 
 		})
 		known[n] = true
 	}
-	return out, nil
+	return out, llmCall(), nil
 }
 
 func midSentenceCapitalised(text string) []string {
@@ -86,10 +105,19 @@ func midSentenceCapitalised(text string) []string {
 }
 
 // Screenwriter makes one shot per paragraph and one scene per four shots.
-// Every fourth shot is rendered as T2 to exercise the video path.
+// Every fourth shot is rendered as T2 to exercise the video path. It
+// ignores the target duration: shots are 4 seconds each.
 type Screenwriter struct{}
 
-func (Screenwriter) WriteScenes(_ context.Context, ch domain.Chapter, bible domain.StoryBible, mode domain.AdaptationMode) ([]domain.Scene, error) {
+func (Screenwriter) Name() string { return LLMProvider }
+
+// EstimateScenes is exact: the fake screenwriter is free.
+func (Screenwriter) EstimateScenes(context.Context, ports.ScenesRequest) (float64, error) {
+	return 0, nil
+}
+
+func (Screenwriter) WriteScenes(_ context.Context, req ports.ScenesRequest) ([]domain.Scene, ports.LLMCall, error) {
+	ch, bible, mode := req.Chapter, req.Bible, req.Mode
 	var paras []string
 	for _, p := range strings.Split(ch.Text, "\n") {
 		if p = strings.TrimSpace(p); p != "" {
@@ -97,7 +125,7 @@ func (Screenwriter) WriteScenes(_ context.Context, ch domain.Chapter, bible doma
 		}
 	}
 	if len(paras) == 0 {
-		return nil, fmt.Errorf("chapter %d is empty", ch.Index)
+		return nil, ports.LLMCall{}, fmt.Errorf("chapter %d is empty", ch.Index)
 	}
 
 	var scenes []domain.Scene
@@ -134,7 +162,7 @@ func (Screenwriter) WriteScenes(_ context.Context, ch domain.Chapter, bible doma
 		}
 		sc.Shots = append(sc.Shots, shot)
 	}
-	return scenes, nil
+	return scenes, llmCall(), nil
 }
 
 func clip(s string, n int) string {

@@ -95,7 +95,7 @@ func voiced(t *testing.T, tier RenderTier) Shot {
 	return s
 }
 
-// The lifecycle follows ADR-0008: speech first, because it fixes the
+// The lifecycle follows ADR-0009: speech first, because it fixes the
 // duration the keyframe and the clip are made for.
 func TestShotLifecycleFollowsTier(t *testing.T) {
 	tests := []struct {
@@ -298,7 +298,7 @@ func TestVoiceCast(t *testing.T) {
 	}
 }
 
-func TestProjectValidatesCastAndTarget(t *testing.T) {
+func TestProjectValidatesCast(t *testing.T) {
 	base := Project{
 		ID: "p1", Source: SourceRanobe, Mode: ModeRecap, Rights: RightsOwn,
 		Chapters: []Chapter{{ID: "p1-ch001", Index: 1, Text: "..."}},
@@ -309,12 +309,9 @@ func TestProjectValidatesCastAndTarget(t *testing.T) {
 		wantErr bool
 	}{
 		{"defaults", func(*Project) {}, false},
-		{"target and cast", func(p *Project) {
-			p.TargetSec = 60
+		{"cast", func(p *Project) {
 			p.Voices = VoiceCast{Narrator: "n", Characters: map[string]string{"c1": "v"}}
 		}, false},
-		{"negative target", func(p *Project) { p.TargetSec = -1 }, true},
-		{"NaN target", func(p *Project) { p.TargetSec = math.NaN() }, true},
 		{"blank voice", func(p *Project) { p.Voices.Characters = map[string]string{"c1": " "} }, true},
 		{"blank character", func(p *Project) { p.Voices.Characters = map[string]string{"": "v"} }, true},
 	}

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://rm2video.local/contracts/tts_request.schema.json",
   "title": "TTSRequest",
-  "description": "Body of POST /v1/speech on the local TTS worker (workers/ml/rm2v_ml/tts_server.py). Mirrors internal/adapters/qwentts.Request. The answer is a 16-bit PCM WAV file. See docs/adr/0009-local-tts.md.",
+  "description": "Body of POST /v1/speech on the local TTS worker (workers/ml/rm2v_ml/tts_server.py). Mirrors internal/adapters/qwentts.Request. The answer is a 16-bit PCM WAV file. See docs/adr/0010-local-tts.md.",
   "type": "object",
   "additionalProperties": false,
   "required": ["model", "text", "language", "speaker", "instruct"],

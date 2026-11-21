@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://rm2video.local/contracts/v2/story_bible.schema.json",
   "title": "StoryBible",
-  "description": "Canonical world description shared by every generation step. Mirrors internal/domain.StoryBible. v2: characters carry no voice_id; voices are cast in the project (docs/adr/0009-local-tts.md).",
+  "description": "Canonical world description shared by every generation step. Mirrors internal/domain.StoryBible. v2: characters carry no voice_id; voices are cast in the project (docs/adr/0010-local-tts.md).",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "characters", "locations"],

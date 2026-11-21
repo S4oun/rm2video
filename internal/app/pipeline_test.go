@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"rm2video/internal/adapters/fake"
 	"rm2video/internal/adapters/fsstore"
@@ -37,8 +40,13 @@ func newPipeline(t *testing.T, root string) *app.Pipeline {
 		Repo:     store,
 		Style:    "modern seinen anime",
 		MaxUSD:   10, // far above a fake chapter; budget_test.go tests the limit
+		Runs:     store,
+		Clock:    &fake.Clock{Start: testStart, Step: time.Second},
 	}
 }
+
+// testStart is when the first run of a test starts by the fake clock.
+var testStart = time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
 
 func project() domain.Project {
 	return domain.Project{
@@ -54,7 +62,7 @@ type spyAnalyzer struct {
 	called *bool
 }
 
-func (a spyAnalyzer) ExtractBible(ctx context.Context, chs []domain.Chapter, prev domain.StoryBible) (domain.StoryBible, error) {
+func (a spyAnalyzer) ExtractBible(ctx context.Context, chs []domain.Chapter, prev domain.StoryBible) (domain.StoryBible, ports.LLMCall, error) {
 	*a.called = true
 	return a.Analyzer.ExtractBible(ctx, chs, prev)
 }
@@ -91,6 +99,9 @@ func TestRunChapterRefusesProjectWithoutRights(t *testing.T) {
 			if m.calls != 0 || len(res.Ledger.Entries) != 0 {
 				t.Errorf("want no provider calls, got %d calls and %d ledger entries", m.calls, len(res.Ledger.Entries))
 			}
+			if recs := records(t, p); len(recs) != 0 || res.RunID != "" {
+				t.Errorf("a refused project must leave no run record, got %+v", recs)
+			}
 		})
 	}
 }
@@ -123,6 +134,39 @@ func TestRunChapterRendersEveryShot(t *testing.T) {
 	if res.Ledger.Total() <= 0 {
 		t.Fatal("first run must record spend")
 	}
+	// Every cent booked against a shot is also on that shot.
+	var onShots, booked float64
+	for _, sc := range res.Scenes {
+		for _, s := range sc.Shots {
+			onShots += s.CostUSD
+		}
+	}
+	for _, e := range res.Ledger.Entries {
+		if e.ShotID != "" {
+			booked += e.CostUSD
+		}
+	}
+	if math.Abs(onShots-booked) > 1e-12 || booked == 0 {
+		t.Errorf("Shot.CostUSD adds up to $%v, ledger has $%v for shots", onShots, booked)
+	}
+}
+
+// A target length that is not a number of seconds is refused before any
+// provider is called: NaN would otherwise fail only after the bible is paid.
+func TestRunChapterRejectsInvalidTarget(t *testing.T) {
+	for _, target := range []float64{-1, math.NaN(), math.Inf(1)} {
+		p, m := meteredPipeline(t, t.TempDir(), 10)
+		analyzed := false
+		p.Analyzer = spyAnalyzer{called: &analyzed}
+		p.TargetSec = target
+		_, err := p.RunChapter(context.Background(), project(), 1)
+		if !errors.Is(err, app.ErrInvalidTarget) {
+			t.Errorf("TargetSec=%v: want ErrInvalidTarget, got %v", target, err)
+		}
+		if analyzed || m.calls != 0 {
+			t.Errorf("TargetSec=%v: a provider was called", target)
+		}
+	}
 }
 
 func TestRunChapterIsIdempotent(t *testing.T) {
@@ -141,6 +185,24 @@ func TestRunChapterIsIdempotent(t *testing.T) {
 	if res.Ledger.CacheHits() != len(res.Ledger.Entries) {
 		t.Fatalf("want every step cached, got %d of %d", res.Ledger.CacheHits(), len(res.Ledger.Entries))
 	}
+	// The LLM steps are generations too: a rerun must not pay for them.
+	for _, step := range []string{app.StepBible, app.StepScenes} {
+		if !hasChapterStep(res.Ledger, step, "demo-ch001") {
+			t.Errorf("rerun ledger has no %s entry for the chapter: %+v", step, res.Ledger.Entries)
+		}
+	}
+	if _, calls := res.Ledger.FirstTry(app.StepBible, app.StepScenes); calls != 0 {
+		t.Errorf("rerun made %d LLM calls, want 0", calls)
+	}
+}
+
+func hasChapterStep(l app.Ledger, step, chapterID string) bool {
+	for _, e := range l.Entries {
+		if e.Step == step && e.ChapterID == chapterID && e.ShotID == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // The declared basis is stored with the project: a finished run keeps a
@@ -185,12 +247,14 @@ func TestRunChapterFailsWithoutVideoProvider(t *testing.T) {
 	}
 }
 
-type panelWriter struct{}
+type panelWriter struct{ fake.Screenwriter }
 
-func (panelWriter) WriteScenes(_ context.Context, ch domain.Chapter, _ domain.StoryBible, _ domain.AdaptationMode) ([]domain.Scene, error) {
-	return []domain.Scene{{ID: "sc", ChapterID: ch.ID, Shots: []domain.Shot{{
+func (panelWriter) Name() string { return "panel-writer" }
+
+func (panelWriter) WriteScenes(_ context.Context, req ports.ScenesRequest) ([]domain.Scene, ports.LLMCall, error) {
+	return []domain.Scene{{ID: "sc", ChapterID: req.Chapter.ID, Shots: []domain.Shot{{
 		ID: "sh", SceneID: "sc", DurationSec: 3, Tier: domain.TierMotionComic, Status: domain.ShotPlanned,
-	}}}}, nil
+	}}}}, ports.LLMCall{Provider: "panel-writer"}, nil
 }
 
 func TestMotionComicShotNeedsPanel(t *testing.T) {
@@ -202,13 +266,20 @@ func TestMotionComicShotNeedsPanel(t *testing.T) {
 	}
 }
 
-type takeWriter struct{ take int }
+type takeWriter struct {
+	fake.Screenwriter
+	take int
+}
 
-func (w takeWriter) WriteScenes(_ context.Context, ch domain.Chapter, _ domain.StoryBible, _ domain.AdaptationMode) ([]domain.Scene, error) {
-	return []domain.Scene{{ID: "sc", ChapterID: ch.ID, Shots: []domain.Shot{{
+// Name includes the take: the writer's output depends on it, and the name
+// is part of the scenes cache key.
+func (w takeWriter) Name() string { return fmt.Sprintf("take-writer-%d", w.take) }
+
+func (w takeWriter) WriteScenes(_ context.Context, req ports.ScenesRequest) ([]domain.Scene, ports.LLMCall, error) {
+	return []domain.Scene{{ID: "sc", ChapterID: req.Chapter.ID, Shots: []domain.Shot{{
 		ID: "sh", SceneID: "sc", DurationSec: 3, Tier: domain.TierStillMotion,
 		Status: domain.ShotPlanned, Take: w.take,
-	}}}}, nil
+	}}}}, ports.LLMCall{Provider: w.Name()}, nil
 }
 
 // A reviewer rejecting a shot must get a new generation, not the cached one.

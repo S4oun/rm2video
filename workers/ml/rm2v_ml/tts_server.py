@@ -3,7 +3,7 @@
 The Go side (internal/adapters/qwentts) owns caching, budget and retries; this
 process only turns one line of text into 16-bit PCM WAV on the GPU. The
 request body is contracts/tts_request.schema.json. See
-docs/adr/0009-local-tts.md.
+docs/adr/0010-local-tts.md.
 
 Run: python -m rm2v_ml.tts_server --device cuda:0 --port 8090
 """

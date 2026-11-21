@@ -6,7 +6,6 @@ package domain
 import (
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 )
 
@@ -73,15 +72,11 @@ type Project struct {
 	// Voices is cast by the project owner, not by the story analyzer: an
 	// LLM does not know which voices a TTS provider has.
 	Voices VoiceCast `json:"voices"`
-	// TargetSec is how long one chapter's video should be; 0 means no
-	// target. A chapter whose voiced shots run past it is not rendered
-	// (see Runtime).
-	TargetSec float64 `json:"target_sec,omitempty"`
 }
 
 // VoiceCast assigns provider voices to the speakers of a project. A voice is
 // the TTS provider's own id or name, so recasting is needed when the
-// provider changes. See docs/adr/0009-local-tts.md.
+// provider changes. See docs/adr/0010-local-tts.md.
 type VoiceCast struct {
 	Narrator   string            `json:"narrator,omitempty"`
 	Characters map[string]string `json:"characters,omitempty"` // character id → voice
@@ -139,9 +134,6 @@ func (p Project) Validate() error {
 	}
 	if len(p.Chapters) == 0 {
 		return invalidf("project %s has no chapters", p.ID)
-	}
-	if !(p.TargetSec >= 0) || math.IsInf(p.TargetSec, 1) { // also rejects NaN
-		return invalidf("project %s: target length %v must be a non-negative number of seconds", p.ID, p.TargetSec)
 	}
 	if err := p.Voices.validate(); err != nil {
 		return fmt.Errorf("project %s: %w", p.ID, err)
