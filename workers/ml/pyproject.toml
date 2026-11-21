@@ -1,12 +1,17 @@
 [project]
 name = "rm2v-ml"
 version = "0.1.0"
-description = "RM2Video ML workers: manga panel processing, consistency checks, contract validation"
+description = "RM2Video ML workers: local TTS, manga panel processing, consistency checks, contract validation"
 requires-python = ">=3.11"
 dependencies = ["jsonschema>=4.20"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
+# Local TTS worker (docs/adr/0009-local-tts.md). Needs an NVIDIA GPU with CUDA.
+tts = ["qwen-tts", "torch"]
+
+[project.scripts]
+rm2v-tts = "rm2v_ml.tts_server:main"
 
 [tool.ruff]
 line-length = 100

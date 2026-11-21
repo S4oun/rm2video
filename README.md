@@ -1,6 +1,6 @@
 # RM2Video
 
-Сервис, который превращает ранобе и мангу в видео: текст или страницы → Story Bible → сценарий → shot list → ключевые кадры → анимация → озвучка → сборка.
+Сервис, который превращает ранобе и мангу в видео: текст или страницы → Story Bible → сценарий → shot list → озвучка → ключевые кадры → анимация → сборка.
 
 Сейчас в репозитории фаза 0: рабочее ядро на фейковых провайдерах. Пайплайн проходит целиком, считает стоимость и кэширует генерации, но картинок и видео пока не делает.
 
@@ -14,6 +14,22 @@ make demo    # второй прогон: spent_usd = 0, всё из кэша
 
 Нужны Go 1.24+, Python 3.11+, `golangci-lint` v2, `ruff`. Для Python-тестов: `pip install -e "workers/ml[dev]"`.
 
+### Озвучка
+
+По умолчанию озвучку делает фейк (`-tts fake`), сеть не нужна. Настоящая озвучка ([ADR-0009](docs/adr/0009-local-tts.md)):
+
+```bash
+# локально, Qwen3-TTS на NVIDIA GPU
+pip install -e "workers/ml[tts]"
+python -m rm2v_ml.tts_server --device cuda:0 --port 8090   # из workers/ml
+go run ./cmd/rm2v -in chapter.txt -rights own -tts qwen
+
+# опционально, ElevenLabs: ключ из окружения, голоса своего аккаунта в файле
+ELEVENLABS_API_KEY=... go run ./cmd/rm2v -in chapter.txt -rights own -tts elevenlabs -tts-voices voices.json
+```
+
+Файл голосов: `{"named": {"narrator": "<voice>", "voice-char-1": "<voice>"}, "pool": ["<voice>", ...]}`. Персонаж без явного голоса получает голос из `pool` по хэшу своего id, одинаковый от запуска к запуску.
+
 ## Структура
 
 ```
@@ -26,9 +42,10 @@ internal/
   adapters/
     fake/              офлайн-реализации всех генеративных портов
     fsstore/           хранилище ассетов и проектов на диске
+    tts/               озвучка: локальный Qwen3-TTS-воркер и ElevenLabs
   archtest/            тест правила зависимостей между слоями
 contracts/             JSON Schema + примеры (Go ⇄ Python ⇄ LLM)
-workers/ml/            Python: порядок чтения панелей, валидация контрактов
+workers/ml/            Python: TTS-воркер, порядок чтения панелей, валидация контрактов
 docs/
   architecture.md      слои, пайплайн, статусы кадра
   roadmap.md           план по фазам и критерии готовности

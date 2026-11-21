@@ -5,6 +5,10 @@
 //
 // -rights is required and has no default: the owner of the text states on
 // what basis it may be adapted (docs/adr/0007-project-rights.md).
+//
+// -tts picks the speech provider: fake (default, offline), qwen (the local
+// Qwen3-TTS worker, see workers/ml) or elevenlabs (needs ELEVENLABS_API_KEY
+// and -tts-voices). See docs/adr/0009-local-tts.md.
 package main
 
 import (
@@ -20,9 +24,11 @@ import (
 
 	"rm2video/internal/adapters/fake"
 	"rm2video/internal/adapters/fsstore"
+	"rm2video/internal/adapters/tts"
 	"rm2video/internal/app"
 	"rm2video/internal/domain"
 	"rm2video/internal/ingest"
+	"rm2video/internal/ports"
 )
 
 func main() {
@@ -40,7 +46,18 @@ func run() error {
 	style := flag.String("style", "modern seinen anime, clean line art", "visual style prompt")
 	rights := flag.String("rights", "", "required: basis for adapting the source: own | licensed | public_domain")
 	maxUSD := flag.Float64("max-usd", 1, "spending limit for this run in USD; cache hits are free")
+	var tf ttsFlags
+	flag.StringVar(&tf.provider, "tts", "fake", "speech provider: fake | qwen | elevenlabs")
+	flag.StringVar(&tf.url, "tts-url", "http://127.0.0.1:8090", "qwen: address of the local TTS worker")
+	flag.StringVar(&tf.model, "tts-model", "", "model id; default: the provider's default")
+	flag.StringVar(&tf.voices, "tts-voices", "", `voices file {"named": {...}, "pool": [...]}; required for elevenlabs`)
+	flag.Float64Var(&tf.usdPerChar, "tts-usd-per-char", 0, "qwen: what a character costs on your GPU, for the budget")
 	flag.Parse()
+
+	speech, err := tf.build()
+	if err != nil {
+		return err
+	}
 
 	if *in == "" {
 		return fmt.Errorf("-in is required")
@@ -70,7 +87,7 @@ func run() error {
 		Writer:   fake.Screenwriter{},
 		Images:   fake.Images{},
 		Video:    app.NewVideoRouter(fake.Video{}),
-		Speech:   fake.Speech{},
+		Speech:   speech,
 		Store:    store,
 		Repo:     store,
 		Style:    *style,
@@ -110,4 +127,46 @@ func run() error {
 		return fmt.Errorf("write summary: %w", err)
 	}
 	return nil
+}
+
+type ttsFlags struct {
+	provider, url, model, voices string
+	usdPerChar                   float64
+}
+
+// build picks the SpeechSynth. Misconfiguration fails here, before any
+// provider is called.
+func (f ttsFlags) build() (ports.SpeechSynth, error) {
+	var voices *tts.Voices
+	if f.voices != "" {
+		v, err := tts.LoadVoices(f.voices)
+		if err != nil {
+			return nil, err
+		}
+		voices = &v
+	}
+	switch f.provider {
+	case "fake":
+		return fake.Speech{}, nil
+	case "qwen":
+		q := tts.NewQwen(f.url)
+		if f.model != "" {
+			q.Model = f.model
+		}
+		if voices != nil {
+			q.Voices = *voices
+		}
+		q.USDPerChar = f.usdPerChar
+		return q, nil
+	case "elevenlabs":
+		if voices == nil {
+			return nil, fmt.Errorf("-tts elevenlabs needs -tts-voices: ElevenLabs voice ids belong to your account")
+		}
+		e, err := tts.NewElevenLabs(os.Getenv("ELEVENLABS_API_KEY"), f.model, *voices)
+		if err != nil {
+			return nil, fmt.Errorf("-tts elevenlabs: %w", err)
+		}
+		return e, nil
+	}
+	return nil, fmt.Errorf("-tts %q: want fake, qwen or elevenlabs", f.provider)
 }

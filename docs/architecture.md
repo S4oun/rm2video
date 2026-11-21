@@ -8,7 +8,7 @@
 flowchart LR
   cmd["cmd/*<br/>composition root"] --> adapters
   cmd --> app
-  adapters["internal/adapters/*<br/>fake, fsstore, (seedance, kling, s3, postgres…)"] --> ports
+  adapters["internal/adapters/*<br/>fake, fsstore, tts, (seedance, kling, s3, postgres…)"] --> ports
   app["internal/app<br/>use cases, кэш, учёт стоимости, роутинг"] --> ports
   ports["internal/ports<br/>интерфейсы"] --> domain
   app --> domain
@@ -69,6 +69,24 @@ flowchart TD
 
 Отсюда два свойства, на которые опирается продукт: повторный запуск ничего не стоит (тест `TestRunChapterIsIdempotent`), а у каждого цента есть привязка к кадру.
 
+### Озвучка: локальный воркер
+
+`SpeechSynth` реализуют два адаптера из `internal/adapters/tts` ([ADR-0009](adr/0009-local-tts.md)), провайдер выбирает флаг CLI `-tts`:
+
+- `qwen` — основной. Модель Qwen3-TTS работает в Python-воркере `workers/ml/rm2v_ml/tts_server.py` на своей GPU. Go ходит к нему по HTTP на localhost (`POST /v1/speech`). Тело запроса — контракт `contracts/tts_request.schema.json`, ответ — WAV 16-bit PCM. Воркер только синтезирует. Кэш, бюджет, ретраи и выбор голоса остаются в Go.
+- `elevenlabs` — опциональный облачный провайдер. Запрашивается PCM 24 кГц, адаптер оборачивает его в WAV.
+
+Язык реплики (русский или английский) адаптер определяет по алфавиту. Логический голос из Story Bible превращается в голос провайдера по файлу голосов. В `Name()` адаптера входят модель и отпечаток этого маппинга, поэтому смена голосов или модели меняет ключ кэша озвучки.
+
+```mermaid
+flowchart LR
+  app["app.Pipeline<br/>cached, бюджет"] --> port["ports.SpeechSynth"]
+  port -.-> qwen["tts.Qwen<br/>ретраи, голоса, язык"]
+  port -.-> eleven["tts.ElevenLabs"]
+  qwen -- "HTTP localhost<br/>tts_request.schema.json → WAV" --> worker["workers/ml<br/>tts_server + Qwen3-TTS на GPU"]
+  eleven -- HTTPS --> cloud["api.elevenlabs.io"]
+```
+
 ## Статусы кадра
 
 ```mermaid
@@ -94,7 +112,7 @@ stateDiagram-v2
 
 | Фаза | Что добавляется | Куда |
 |---|---|---|
-| 0 | Реальные LLM, image и TTS вместо фейков | `internal/adapters/<provider>` |
+| 0 | Реальные LLM, image и TTS вместо фейков | `internal/adapters/<provider>`; TTS — `internal/adapters/tts` + воркер `workers/ml` ([ADR-0009](adr/0009-local-tts.md)) |
 | 0 | Сборка видео через ffmpeg | новый порт `Assembler` + `internal/adapters/ffmpeg` |
 | 1 | Манга: панели, OCR, T0 | `workers/ml` + порт `PanelExtractor` |
 | 2 | I2V-провайдеры, проверка консистентности | `internal/adapters/{seedance,kling,…}`, `workers/ml` |

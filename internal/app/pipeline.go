@@ -224,7 +224,7 @@ func (p *Pipeline) voice(ctx context.Context, run *runState, bible domain.StoryB
 		}
 		sec, err := p.Speech.Duration(audio)
 		if err != nil {
-			return fmt.Errorf("speech: line %d: audio length: %w", i+1, err)
+			return fmt.Errorf("speech: %s: line %d: audio length: %w", p.Speech.Name(), i+1, err)
 		}
 		lineSec = append(lineSec, sec)
 		s.Assets = append(s.Assets, domain.AssetRef{Kind: domain.AssetSpeech, Key: key})
