@@ -41,6 +41,13 @@ type Pipeline struct {
 	// be positive: there is no unlimited mode. Cache hits cost nothing and
 	// never count against it. See docs/adr/0006-run-budget.md.
 	MaxUSD float64
+
+	// Runs records every run before its first provider call: when, on
+	// which declared rights, with which limit, how it ended and what it
+	// paid for. Clock timestamps the records. Both are required.
+	// See docs/adr/0013-run-journal.md.
+	Runs  ports.RunJournal
+	Clock ports.Clock
 }
 
 // Result is what one chapter run produced.
@@ -48,12 +55,16 @@ type Result struct {
 	Project domain.Project
 	Scenes  []domain.Scene
 	Ledger  Ledger
+	RunID   string // the run's record in Pipeline.Runs; empty if none was made
 }
 
 // runState is what one RunChapter call accumulates while rendering.
 type runState struct {
 	ledger Ledger
 	budget *budget
+	record ports.RunRecord // as written when the run started
+	// paidBefore is what earlier runs of the chapter paid, by asset key.
+	paidBefore map[string]float64
 }
 
 // generation is one provider call: what it is expected to cost and how to
@@ -76,16 +87,21 @@ type generation struct {
 // A project that fails validation is rejected before any provider is
 // called. That includes a project with no declared source rights
 // (domain.ErrRightsRequired).
+//
+// A valid run is recorded in Pipeline.Runs before the first provider call,
+// and the record is updated with the ledger after every paid call and with
+// the outcome at the end, whether the run succeeded or not. See
+// docs/adr/0013-run-journal.md.
 func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index int) (Result, error) {
 	b, err := newBudget(p.MaxUSD)
 	if err != nil {
 		return Result{}, err
 	}
-	run := &runState{budget: b}
 
 	// Checked before the first provider call: a project that is invalid, in
 	// particular one without declared source rights, sends nothing to a
-	// provider and spends nothing. See docs/adr/0007-project-rights.md.
+	// provider, spends nothing and leaves no run record.
+	// See docs/adr/0007-project-rights.md.
 	if err := proj.Validate(); err != nil {
 		return Result{}, err
 	}
@@ -95,6 +111,19 @@ func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index in
 		return Result{}, err
 	}
 
+	run, err := p.startRun(ctx, b, proj, index)
+	if err != nil {
+		return Result{}, err
+	}
+	res, err := p.runChapter(ctx, run, proj, ch, index)
+	res.RunID = run.record.ID
+	return res, p.finishRun(ctx, run, err)
+}
+
+// runChapter is RunChapter after the run is recorded.
+func (p *Pipeline) runChapter(
+	ctx context.Context, run *runState, proj domain.Project, ch domain.Chapter, index int,
+) (Result, error) {
 	bible, err := p.Analyzer.ExtractBible(ctx, []domain.Chapter{ch}, proj.Bible)
 	if err != nil {
 		return Result{}, fmt.Errorf("extract story bible: %w", err)
@@ -121,6 +150,7 @@ func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index in
 			}
 		}
 	}
+	run.chargeShots(scenes)
 
 	if err := p.Repo.SaveProject(ctx, proj); err != nil {
 		return Result{Ledger: run.ledger}, fmt.Errorf("save project: %w", err)
@@ -230,7 +260,7 @@ func (p *Pipeline) cached(
 		if err != nil {
 			return nil, "", fmt.Errorf("%s: cache read: %w", step, err)
 		}
-		run.ledger.Add(LedgerEntry{ShotID: s.ID, Step: step, Cached: true})
+		run.ledger.Add(LedgerEntry{ShotID: s.ID, Step: step, Cached: true, Key: key})
 		return data, key, nil
 	}
 
@@ -257,12 +287,15 @@ func (p *Pipeline) cached(
 	}
 	run.budget.settle(estimate, cost)
 	s.CostUSD += cost
-	run.ledger.Add(LedgerEntry{ShotID: s.ID, Step: step, Provider: out.Provider, CostUSD: cost})
+	run.ledger.Add(LedgerEntry{ShotID: s.ID, Step: step, Provider: out.Provider, CostUSD: cost, Key: key})
 	if costErr != nil {
 		return nil, "", costErr
 	}
 	if err := p.Store.Put(ctx, key, out.Data, out.ContentType); err != nil {
 		return nil, "", fmt.Errorf("%s: store: %w", step, err)
+	}
+	if err := p.checkpoint(ctx, run); err != nil {
+		return nil, "", fmt.Errorf("%s: %w", step, err)
 	}
 	return out.Data, key, nil
 }

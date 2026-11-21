@@ -7,6 +7,10 @@ type LedgerEntry struct {
 	Provider string  `json:"provider,omitempty"`
 	CostUSD  float64 `json:"cost_usd"`
 	Cached   bool    `json:"cached"`
+	// Key is the asset the step produced or read from the cache. It ties
+	// money to an asset, so a shot that reuses a cached asset keeps the
+	// price paid for it (docs/adr/0013-run-journal.md).
+	Key string `json:"key,omitempty"`
 }
 
 // Ledger is the per-run cost record. Unit economics are only knowable if
@@ -25,6 +29,15 @@ func (l Ledger) Total() float64 {
 		t += e.CostUSD
 	}
 	return t
+}
+
+// addPaid adds what each asset generated in this ledger cost to paid.
+func (l Ledger) addPaid(paid map[string]float64) {
+	for _, e := range l.Entries {
+		if !e.Cached && e.Key != "" {
+			paid[e.Key] += e.CostUSD
+		}
+	}
 }
 
 // CacheHits counts steps served from the asset store.
