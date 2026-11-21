@@ -46,6 +46,7 @@ func run() error {
 	mode := flag.String("mode", string(domain.ModeDramatization), "recap | dramatization")
 	style := flag.String("style", "modern seinen anime, clean line art", "visual style prompt")
 	rights := flag.String("rights", "", "required: basis for adapting the source: own | licensed | public_domain")
+	aspect := flag.String("aspect", string(domain.AspectVertical), "frame format: 9:16 | 16:9 | 1:1")
 	maxUSD := flag.Float64("max-usd", 1, "spending limit for this run in USD; cache hits are free")
 	imageProvider := flag.String("image", "fake", "image generator: fake | comfyui")
 	var comfy comfyui.Config
@@ -75,6 +76,7 @@ func run() error {
 		Source:   domain.SourceRanobe,
 		Mode:     domain.AdaptationMode(*mode),
 		Rights:   domain.RightsBasis(*rights),
+		Aspect:   domain.AspectRatio(*aspect),
 		Chapters: ingest.SplitChapters(id, string(text)),
 	}
 

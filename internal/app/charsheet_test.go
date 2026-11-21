@@ -286,3 +286,40 @@ func (motionComicWriter) WriteScenes(_ context.Context, ch domain.Chapter, _ dom
 		Characters: []string{"char-1"}, Assets: []domain.AssetRef{{Kind: domain.AssetPanel, Key: "panel/1"}},
 	}}}}, nil
 }
+
+// The frame format is set by the project and changes every keyframe, but
+// not the character sheets, which are drawn in their own layout.
+func TestKeyframeFollowsProjectAspect(t *testing.T) {
+	root := t.TempDir()
+	ctx := context.Background()
+	var first []ports.KeyframeRequest
+	p := newPipeline(t, root)
+	p.Images = recordingImages{keyframes: &first}
+	if _, err := p.RunChapter(ctx, project(), 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range first {
+		if req.Aspect != domain.AspectVertical {
+			t.Fatalf("shot %s requested %q, want the project's 9:16", req.Shot.ID, req.Aspect)
+		}
+	}
+
+	wide := project()
+	wide.Aspect = domain.AspectHorizontal
+	res, err := newPipeline(t, root).RunChapter(ctx, wide, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range res.Ledger.Entries {
+		switch e.Step {
+		case "keyframe":
+			if e.Cached {
+				t.Errorf("keyframe %s served from cache after the frame format changed", e.ShotID)
+			}
+		case "charsheet":
+			if !e.Cached {
+				t.Errorf("sheet of %s redrawn although only the frame format changed", e.CharacterID)
+			}
+		}
+	}
+}

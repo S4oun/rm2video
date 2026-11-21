@@ -10,11 +10,11 @@ import (
 	"rm2video/internal/domain"
 )
 
-// ErrContentRefused means a provider declined the request under its content
+// ErrContentPolicy means a provider declined the request under its content
 // policy. Unlike a transient failure it will not succeed on retry with the
 // same input, so adapters return it unretried and wrapped with the
 // provider's reason. Match it with errors.Is.
-var ErrContentRefused = errors.New("provider refused the request under its content policy")
+var ErrContentPolicy = errors.New("provider refused the request under its content policy")
 
 // Generated is the raw output of any generative provider.
 type Generated struct {
@@ -47,6 +47,7 @@ type KeyframeRequest struct {
 	Shot       domain.Shot
 	Characters []domain.Character // resolved from the bible, with ref images
 	Style      string
+	Aspect     domain.AspectRatio // frame format of the project
 	// References holds the bytes of every Characters[i].RefImages, in the
 	// order of Characters and then of RefImages.
 	References []RefImage

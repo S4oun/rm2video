@@ -18,7 +18,7 @@
         "assets": [
           {
             "kind": "keyframe",
-            "key": "keyframe/dffcd8b9901270071914c7f6c6ea311fbb100187bdf1325661f62ccc5d93daa9"
+            "key": "keyframe/019db6eb7ec03c7b6b8b73f317a084ae3c09745b6b163df9072105790a117793"
           }
         ],
         "cost_usd": 0.04
@@ -40,7 +40,7 @@
         "assets": [
           {
             "kind": "keyframe",
-            "key": "keyframe/160b0a3ae3d8c2cfece53661a6c69b155fe7bd7763ad344a1964552b200c56c9"
+            "key": "keyframe/d299a4deee9d131d7ae34837e90a1e2a3b97b23b13305721276a87bd4fd1a908"
           }
         ],
         "cost_usd": 0.04
@@ -68,7 +68,7 @@
         "assets": [
           {
             "kind": "keyframe",
-            "key": "keyframe/3146d94182a3418a2f7a741cff1a1e05b317fecfaefaf8536ec47d5c239d018a"
+            "key": "keyframe/11c9c54d4c13e36368d4fecb4fdebb9e0edcd78b1c4ec0b19e3bd5638a9654eb"
           },
           {
             "kind": "speech",
@@ -93,7 +93,7 @@
         "assets": [
           {
             "kind": "keyframe",
-            "key": "keyframe/cdaaee5dee1a463398cc1369e009f013e192baff16e2d794e99fba53f48c064e"
+            "key": "keyframe/bb13bd18973628888e11f3540b24d815974492508cd0785d22bbd79d11333b9a"
           },
           {
             "kind": "clip",
@@ -125,7 +125,7 @@
         "assets": [
           {
             "kind": "keyframe",
-            "key": "keyframe/26f3e8a0fa80ba6b04bc2efe4eb9c7fa6d4a6839914a85d492b6534fe365f5c6"
+            "key": "keyframe/a4c3acec3449bd06668de88c6e16ffc7fdd3bdfeccfdb8e4d92c8a429c97efe1"
           }
         ],
         "cost_usd": 0.04

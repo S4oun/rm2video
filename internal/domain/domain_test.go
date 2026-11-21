@@ -15,7 +15,7 @@ func bible() StoryBible {
 
 func TestProjectRequiresDeclaredRights(t *testing.T) {
 	base := Project{
-		ID: "p1", Source: SourceRanobe, Mode: ModeRecap,
+		ID: "p1", Source: SourceRanobe, Mode: ModeRecap, Aspect: AspectVertical,
 		Chapters: []Chapter{{ID: "p1-ch001", Index: 1, Text: "..."}},
 	}
 	tests := []struct {
@@ -43,6 +43,24 @@ func TestProjectRequiresDeclaredRights(t *testing.T) {
 				t.Fatalf("ErrRightsRequired: want %v, got error %v", tc.wantRequired, err)
 			}
 		})
+	}
+}
+
+func TestProjectRequiresFrameFormat(t *testing.T) {
+	for _, tc := range []struct {
+		aspect AspectRatio
+		valid  bool
+	}{
+		{AspectVertical, true}, {AspectHorizontal, true}, {AspectSquare, true},
+		{"", false}, {"9x16", false}, {"4:3", false},
+	} {
+		p := Project{
+			ID: "p1", Source: SourceRanobe, Mode: ModeRecap, Rights: RightsOwn, Aspect: tc.aspect,
+			Chapters: []Chapter{{ID: "p1-ch001", Index: 1, Text: "..."}},
+		}
+		if err := p.Validate(); (err == nil) != tc.valid || (err != nil && !errors.Is(err, ErrInvalid)) {
+			t.Errorf("aspect %q: valid=%v, got error %v", tc.aspect, tc.valid, err)
+		}
 	}
 }
 

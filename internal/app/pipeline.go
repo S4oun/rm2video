@@ -64,6 +64,7 @@ type runState struct {
 	ledger Ledger
 	budget *budget
 	refs   map[string][]byte // reference images by asset key, loaded once per run
+	aspect domain.AspectRatio
 }
 
 // target is what a generation is billed to: a shot or a character. The
@@ -103,7 +104,7 @@ func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index in
 	if err != nil {
 		return Result{}, err
 	}
-	run := &runState{budget: b, refs: map[string][]byte{}}
+	run := &runState{budget: b, refs: map[string][]byte{}, aspect: proj.Aspect}
 
 	// Checked before the first provider call: a project that is invalid, in
 	// particular one without declared source rights, sends nothing to a
@@ -187,7 +188,7 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 				refSums = append(refSums, sum(data))
 			}
 		}
-		req := ports.KeyframeRequest{Shot: fp, Characters: chars, Style: p.Style, References: refs}
+		req := ports.KeyframeRequest{Shot: fp, Characters: chars, Style: p.Style, Aspect: run.aspect, References: refs}
 		// The reference bytes are keyed by their hash: a sheet or a user
 		// reference that changes must change the keyframe.
 		keyMaterial := struct {
@@ -195,8 +196,9 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 			Shot       domain.Shot
 			Characters []domain.Character
 			Style      string
+			Aspect     domain.AspectRatio
 			References []string
-		}{p.Images.Name(), fp, chars, p.Style, refSums}
+		}{p.Images.Name(), fp, chars, p.Style, run.aspect, refSums}
 		data, key, err := p.cached(ctx, run, shotTarget(s), stepKeyframe, keyMaterial, generation{
 			estimate: func() (float64, error) { return p.Images.EstimateKeyframe(ctx, req) },
 			call:     func() (ports.Generated, error) { return p.Images.Keyframe(ctx, req) },

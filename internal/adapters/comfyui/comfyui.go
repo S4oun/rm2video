@@ -32,6 +32,7 @@ import (
 	"strings"
 	"time"
 
+	"rm2video/internal/domain"
 	"rm2video/internal/ports"
 )
 
@@ -65,8 +66,9 @@ type Config struct {
 	// keyframe_ref.json that replace the built-in workflows.
 	WorkflowDir string
 
-	SheetWidth, SheetHeight       int // default 1536×1024: several views side by side
-	KeyframeWidth, KeyframeHeight int // default 768×1344: 9:16 for Shorts
+	// SheetWidth×SheetHeight, default 1536×1024: several views side by
+	// side. Keyframes take their size from the project's frame format.
+	SheetWidth, SheetHeight int
 
 	Attempts     int           // tries per HTTP call, default 3
 	Backoff      time.Duration // pause before the 2nd try, doubled after; default 500ms
@@ -98,8 +100,6 @@ func New(cfg Config) (*Client, error) {
 	}
 	setDefault(&cfg.SheetWidth, 1536)
 	setDefault(&cfg.SheetHeight, 1024)
-	setDefault(&cfg.KeyframeWidth, 768)
-	setDefault(&cfg.KeyframeHeight, 1344)
 	setDefault(&cfg.Attempts, 3)
 	setDefault(&cfg.Backoff, 500*time.Millisecond)
 	setDefault(&cfg.PollInterval, time.Second)
@@ -112,7 +112,7 @@ func New(cfg Config) (*Client, error) {
 	c := &Client{base: base, cfg: cfg, http: httpc, templates: map[string][]byte{}}
 	h := sha256.New()
 	// sha256 writes never fail.
-	_, _ = fmt.Fprintf(h, "%s|%dx%d|%dx%d", cfg.Checkpoint, cfg.SheetWidth, cfg.SheetHeight, cfg.KeyframeWidth, cfg.KeyframeHeight)
+	_, _ = fmt.Fprintf(h, "%s|%dx%d", cfg.Checkpoint, cfg.SheetWidth, cfg.SheetHeight)
 	for _, name := range []string{wfSheet, wfKeyframe, wfKeyframeRef} {
 		raw, err := c.loadTemplate(name)
 		if err != nil {
@@ -174,6 +174,10 @@ func (c *Client) CharacterSheet(ctx context.Context, req ports.CharacterSheetReq
 // Keyframe draws one shot. With references it uses the keyframe_ref
 // workflow; several references are joined into one picture first.
 func (c *Client) Keyframe(ctx context.Context, req ports.KeyframeRequest) (ports.Generated, error) {
+	w, h, err := keyframeSize(req.Aspect)
+	if err != nil {
+		return ports.Generated{}, fmt.Errorf("comfyui: shot %s: %w", req.Shot.ID, err)
+	}
 	prompt := keyframePrompt(req)
 	shot, err := json.Marshal(req.Shot)
 	if err != nil {
@@ -184,7 +188,7 @@ func (c *Client) Keyframe(ctx context.Context, req ports.KeyframeRequest) (ports
 	for _, r := range req.References {
 		seedParts = append(seedParts, r.Data)
 	}
-	vars := c.vars(prompt, seedOf(seedParts...), c.cfg.KeyframeWidth, c.cfg.KeyframeHeight)
+	vars := c.vars(prompt, seedOf(seedParts...), w, h)
 
 	workflow := wfKeyframe
 	if len(req.References) > 0 {
@@ -204,6 +208,20 @@ func (c *Client) Keyframe(ctx context.Context, req ports.KeyframeRequest) (ports
 		return ports.Generated{}, fmt.Errorf("shot %s: %w", req.Shot.ID, err)
 	}
 	return out, nil
+}
+
+// keyframeSize maps a frame format to an SDXL training resolution of about
+// one megapixel; other sizes draw noticeably worse.
+func keyframeSize(a domain.AspectRatio) (w, h int, err error) {
+	switch a {
+	case domain.AspectVertical:
+		return 768, 1344, nil
+	case domain.AspectHorizontal:
+		return 1344, 768, nil
+	case domain.AspectSquare:
+		return 1024, 1024, nil
+	}
+	return 0, 0, fmt.Errorf("unsupported frame format %q", a)
 }
 
 func (c *Client) vars(prompt string, seed int64, w, h int) map[string]any {

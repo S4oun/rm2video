@@ -237,7 +237,7 @@ func TestKeyframeReferences(t *testing.T) {
 			fc, srv := newComfy(t, happy())
 			c := newClient(t, srv.URL)
 			_, err := c.Keyframe(context.Background(), ports.KeyframeRequest{
-				Shot: shot(0), Style: "anime", References: tc.refs,
+				Shot: shot(0), Style: "anime", Aspect: domain.AspectVertical, References: tc.refs,
 				Characters: []domain.Character{{ID: "char-1", Name: "Аки", Appearance: "red scarf"}},
 			})
 			if err != nil {
@@ -335,7 +335,7 @@ func TestErrors(t *testing.T) {
 					cfg.Timeout = tc.timeout
 				}
 			})
-			_, err := c.Keyframe(context.Background(), ports.KeyframeRequest{Shot: shot(0), Style: "anime"})
+			_, err := c.Keyframe(context.Background(), ports.KeyframeRequest{Shot: shot(0), Style: "anime", Aspect: domain.AspectVertical})
 			switch {
 			case tc.want == nil && tc.wantInError == "" && err != nil:
 				t.Fatalf("want success, got %v", err)
@@ -383,7 +383,7 @@ func TestSeedFollowsTheRequest(t *testing.T) {
 	seedFor := func(take int) any {
 		fc, srv := newComfy(t, happy())
 		c := newClient(t, srv.URL)
-		if _, err := c.Keyframe(context.Background(), ports.KeyframeRequest{Shot: shot(take), Style: "anime"}); err != nil {
+		if _, err := c.Keyframe(context.Background(), ports.KeyframeRequest{Shot: shot(take), Style: "anime", Aspect: domain.AspectVertical}); err != nil {
 			t.Fatal(err)
 		}
 		return node(t, fc.graphs[0], "KSampler")["seed"]
@@ -393,6 +393,34 @@ func TestSeedFollowsTheRequest(t *testing.T) {
 	}
 	if a, b := seedFor(0), seedFor(1); a == b {
 		t.Errorf("a retake must change the seed, both are %v", a)
+	}
+}
+
+func TestKeyframeSizeFollowsAspect(t *testing.T) {
+	tests := []struct {
+		aspect domain.AspectRatio
+		w, h   float64
+	}{
+		{domain.AspectVertical, 768, 1344},
+		{domain.AspectHorizontal, 1344, 768},
+		{domain.AspectSquare, 1024, 1024},
+	}
+	for _, tc := range tests {
+		fc, srv := newComfy(t, happy())
+		c := newClient(t, srv.URL)
+		if _, err := c.Keyframe(context.Background(), ports.KeyframeRequest{Shot: shot(0), Aspect: tc.aspect}); err != nil {
+			t.Fatal(err)
+		}
+		lat := node(t, fc.graphs[0], "EmptyLatentImage")
+		if lat["width"] != tc.w || lat["height"] != tc.h {
+			t.Errorf("%s: drew %v×%v, want %v×%v", tc.aspect, lat["width"], lat["height"], tc.w, tc.h)
+		}
+	}
+
+	fc, srv := newComfy(t, happy())
+	_, err := newClient(t, srv.URL).Keyframe(context.Background(), ports.KeyframeRequest{Shot: shot(0)})
+	if err == nil || !strings.Contains(err.Error(), "unsupported frame format") || fc.count("/prompt") != 0 {
+		t.Errorf("a request without a frame format must fail before queueing: %v", err)
 	}
 }
 
@@ -465,7 +493,7 @@ func TestNameChangesWithModelAndSize(t *testing.T) {
 	base := newClient(t, "http://h").Name()
 	other := map[string]string{
 		"checkpoint": newClient(t, "http://h", func(c *Config) { c.Checkpoint = "other.safetensors" }).Name(),
-		"size":       newClient(t, "http://h", func(c *Config) { c.KeyframeWidth = 512 }).Name(),
+		"size":       newClient(t, "http://h", func(c *Config) { c.SheetWidth = 1024 }).Name(),
 	}
 	for what, name := range other {
 		if name == base {

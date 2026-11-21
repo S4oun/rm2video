@@ -44,6 +44,7 @@ func project() domain.Project {
 	return domain.Project{
 		ID: "demo", Title: "Demo", Source: domain.SourceRanobe, Mode: domain.ModeDramatization,
 		Rights:   domain.RightsOwn, // chapterText is our own demo text
+		Aspect:   domain.AspectVertical,
 		Chapters: []domain.Chapter{{ID: "demo-ch001", Index: 1, Text: chapterText}},
 	}
 }
