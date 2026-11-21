@@ -5,7 +5,6 @@
       "id": "char-1",
       "name": "Аки",
       "appearance": "TBD: describe Аки",
-      "voice_id": "voice-char-1",
       "ref_images": [
         {
           "kind": "ref_image",
@@ -17,7 +16,6 @@
       "id": "char-2",
       "name": "Рен",
       "appearance": "TBD: describe Рен",
-      "voice_id": "voice-char-2",
       "ref_images": [
         {
           "kind": "ref_image",

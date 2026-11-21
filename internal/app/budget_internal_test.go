@@ -20,7 +20,7 @@ func TestBudgetReserveRejectsInvalidEstimate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = b.reserve(target{shotID: "sh"}, "keyframe", est)
+		err = b.reserve("sh", "keyframe", est)
 		if err == nil || errors.Is(err, ErrBudgetExceeded) {
 			t.Errorf("estimate %v: want an invalid-estimate error, got %v", est, err)
 		}
@@ -35,7 +35,7 @@ func TestBudgetReservations(t *testing.T) {
 		refused bool
 	}
 	reserve := func(est float64) func(*budget) error {
-		return func(b *budget) error { return b.reserve(target{shotID: "sh"}, "keyframe", est) }
+		return func(b *budget) error { return b.reserve("sh", "keyframe", est) }
 	}
 	steps := []step{
 		{name: "reserve 0.06", do: reserve(0.06)},

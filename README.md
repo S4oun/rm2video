@@ -1,6 +1,6 @@
 # RM2Video
 
-Сервис, который превращает ранобе и мангу в видео: текст или страницы → Story Bible → сценарий → shot list → ключевые кадры → анимация → озвучка → сборка.
+Сервис, который превращает ранобе и мангу в видео: текст или страницы → Story Bible → сценарий → shot list → озвучка → ключевые кадры → анимация → сборка.
 
 Сейчас в репозитории фаза 0: рабочее ядро на фейковых провайдерах. Пайплайн проходит целиком, считает стоимость и кэширует генерации. Видео он пока не делает. Картинки (keyframe и листы персонажей) можно рисовать на своей видеокарте через локальный ComfyUI, флаг `-image comfyui`, см. [docs/comfyui.md](docs/comfyui.md).
 
@@ -14,6 +14,53 @@ make demo    # второй прогон: spent_usd = 0, всё из кэша
 
 Нужны Go 1.24+, Python 3.11+, `golangci-lint` v2, `ruff`. Для Python-тестов: `pip install -e "workers/ml[dev]"`.
 
+### Настоящий LLM
+
+По умолчанию Story Bible и сценарий пишут фейки. Claude API включается только флагом, ключ берётся из окружения:
+
+```bash
+export ANTHROPIC_API_KEY=...   # только из окружения, в логи и файлы не попадает
+go run ./cmd/rm2v -in testdata/demo.txt -rights own -llm anthropic -max-usd 3
+```
+
+| Флаг / переменная | Что делает |
+|---|---|
+| `-llm fake\|anthropic` | Кто пишет Bible и сценарий. По умолчанию `fake`: ключ в окружении сам по себе ничего не включает |
+| `-llm-model` | Модель Claude, по умолчанию `claude-opus-5-5`. Модель без цены в адаптере не запустится |
+| `-target-sec` | Целевая длительность ролика по главе в секундах, по умолчанию 60. Уходит сценаристу |
+| `ANTHROPIC_API_KEY` | Ключ Claude API, нужен для `-llm anthropic` |
+
+Главы на русском и английском; ролик получается на языке главы, перевода нет. `-max-usd` резервирует под каждый LLM-вызов худший случай (все попытки, полный `max_tokens`), поэтому нужен запас: около 3 на главу. Списывается реальная сумма, она видна в `spent_usd`. `llm_calls` и `llm_first_try` в итоге запуска показывают, сколько вызовов LLM приняты с первой попытки ([ADR-0008](docs/adr/0008-llm-adapters.md)).
+
+### Озвучка
+
+По умолчанию озвучку делает фейк (`-tts fake`), сеть не нужна. Настоящая озвучка ([ADR-0010](docs/adr/0010-local-tts.md)):
+
+```bash
+# локально, Qwen3-TTS на NVIDIA GPU
+# torch с CUDA ставится до остального, на Windows обычный PyPI даёт сборку только для CPU:
+# https://pytorch.org/get-started/locally/ (например, --index-url https://download.pytorch.org/whl/cu128)
+pip install -e "workers/ml[tts]"     # именно -e: воркер читает схему контракта из рабочей копии
+python -m rm2v_ml.tts_server --device cuda:0 --port 8090
+go run ./cmd/rm2v -in chapter.txt -rights own -tts qwen -voices voices.json
+
+# опционально, ElevenLabs: ключ из окружения, голос каждому говорящему в voices.json
+ELEVENLABS_API_KEY=... go run ./cmd/rm2v -in chapter.txt -rights own -tts elevenlabs -voices voices.json
+```
+
+Голоса назначает владелец проекта в `voices.json`: `{"narrator": "<голос>", "characters": {"char-1": "<голос>"}}`. Id персонажей берутся из `story_bible` в `out/projects/<id>/project.json` после пробного прогона с `-tts fake` (остановленный запуск проект не сохраняет; Story Bible и сценарий потом возьмутся из кэша). Qwen озвучивает неназначенных своими голосами по умолчанию, ElevenLabs требует голос для каждого.
+
+Флаг `-target-sec` (по умолчанию 60) кроме сценариста задаёт проверку: если озвученная глава длиннее цели больше чем на 10%, запуск останавливается до картинок; озвучка остаётся в кэше ([ADR-0009](docs/adr/0009-voice-first.md)).
+
+| Флаг / переменная | Что делает |
+|---|---|
+| `-tts fake\|qwen\|elevenlabs` | Кто озвучивает. По умолчанию `fake`: ни воркер, ни ключ в окружении сами по себе ничего не включают |
+| `-tts-url` | Адрес Qwen-воркера, по умолчанию `http://127.0.0.1:8090` |
+| `-tts-model` | Модель; для `qwen` должна совпадать с `--model` воркера (по умолчанию `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`) |
+| `-tts-usd-per-1k-chars` | Цена за 1000 символов для бюджета: для `qwen` стоимость своей GPU (по умолчанию 0), для `elevenlabs` не ниже прайса |
+| `-voices` | Файл каста голосов |
+| `ELEVENLABS_API_KEY` | Ключ ElevenLabs, нужен для `-tts elevenlabs` |
+
 ## Структура
 
 ```
@@ -26,10 +73,14 @@ internal/
   adapters/
     fake/              офлайн-реализации всех генеративных портов
     fsstore/           хранилище ассетов и проектов на диске
+    anthropic/         StoryAnalyzer и Screenwriter на Claude API
+    qwentts/           озвучка через локальный Qwen3-TTS-воркер
+    elevenlabs/        озвучка через ElevenLabs (опционально)
+    ttskit/            общее для TTS: длина WAV, голоса, ретраи
     comfyui/           keyframe и листы персонажей на локальном ComfyUI
   archtest/            тест правила зависимостей между слоями
-contracts/             JSON Schema + примеры (Go ⇄ Python ⇄ LLM)
-workers/ml/            Python: порядок чтения панелей, валидация контрактов
+contracts/             JSON Schema + примеры (Go ⇄ Python ⇄ LLM), go:embed для Go
+workers/ml/            Python: TTS-воркер, порядок чтения панелей, валидация контрактов
 docs/
   architecture.md      слои, пайплайн, статусы кадра
   roadmap.md           план по фазам и критерии готовности

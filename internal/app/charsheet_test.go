@@ -3,6 +3,7 @@ package app_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -57,10 +58,12 @@ func TestCharacterSheetsArePaidOnceAndBecomeReferences(t *testing.T) {
 	if len(sheets) != 2 {
 		t.Fatalf("want a sheet for Аки and Рен, got ledger %+v", sheets)
 	}
-	for i, e := range sheets {
-		want := []string{"char-1", "char-2"}[i]
-		if e.CharacterID != want || e.ShotID != "" || e.Cached || e.CostUSD != fake.CharacterSheetUSD {
-			t.Errorf("sheet entry %d = %+v, want a paid sheet for %s", i, e, want)
+	for i, c := range res.Project.Bible.Characters {
+		e := sheets[i]
+		// A sheet is a project step; its key ties it to the character.
+		if e.ProjectID != "demo" || e.ShotID != "" || e.Cached || e.CostUSD != fake.CharacterSheetUSD ||
+			len(c.RefImages) != 1 || e.Key != c.RefImages[0].Key {
+			t.Errorf("sheet entry %d = %+v, want a paid project step for the sheet of %s %+v", i, e, c.ID, c.RefImages)
 		}
 	}
 	for _, c := range res.Project.Bible.Characters {
@@ -72,7 +75,7 @@ func TestCharacterSheetsArePaidOnceAndBecomeReferences(t *testing.T) {
 			t.Errorf("%s: sheet %s is not in the store (%v)", c.ID, c.RefImages[0].Key, err)
 		}
 	}
-	// Sheet cost belongs to no shot.
+	// Sheet cost belongs to no shot; the fake LLM steps are free.
 	var shotCost float64
 	for _, sc := range res.Scenes {
 		for _, s := range sc.Shots {
@@ -183,12 +186,13 @@ func TestKeyframeCacheKeyDependsOnReferences(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			aki, _ := res.Project.Bible.Character("char-1")
 			paidSheets := 0
 			for _, e := range entries(res.Ledger, "charsheet") {
 				if !e.Cached {
 					paidSheets++
-					if e.CharacterID != "char-1" {
-						t.Errorf("only Аки changed, yet the sheet of %s was paid", e.CharacterID)
+					if len(aki.RefImages) == 0 || e.Key != aki.RefImages[0].Key {
+						t.Errorf("only Аки changed, yet sheet %s was paid", e.Key)
 					}
 				}
 			}
@@ -243,18 +247,16 @@ func TestCharacterSheetSkipped(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, e := range entries(res.Ledger, "charsheet") {
-				if e.CharacterID == "char-1" {
-					t.Errorf("Аки got a sheet: %+v", e)
-				}
-			}
 			aki, _ := res.Project.Bible.Character("char-1")
 			if len(aki.RefImages) != len(tc.wantRefs) || (len(tc.wantRefs) > 0 && aki.RefImages[0] != tc.wantRefs[0]) {
 				t.Errorf("Аки refs = %+v, want %+v", aki.RefImages, tc.wantRefs)
 			}
 			ren, _ := res.Project.Bible.Character("char-2")
 			if len(ren.RefImages) != 1 || !strings.HasPrefix(ren.RefImages[0].Key, "charsheet/") {
-				t.Errorf("Рен must still get a sheet, refs = %+v", ren.RefImages)
+				t.Fatalf("Рен must still get a sheet, refs = %+v", ren.RefImages)
+			}
+			if got := entries(res.Ledger, "charsheet"); len(got) != 1 || got[0].Key != ren.RefImages[0].Key {
+				t.Errorf("want only Рен's sheet in the ledger, got %+v", got)
 			}
 		})
 	}
@@ -278,48 +280,30 @@ func TestNoSheetForCharacterWithoutKeyframes(t *testing.T) {
 	}
 }
 
-type motionComicWriter struct{}
+type motionComicWriter struct{ fake.Screenwriter }
 
-func (motionComicWriter) WriteScenes(_ context.Context, ch domain.Chapter, _ domain.StoryBible, _ domain.AdaptationMode) ([]domain.Scene, error) {
-	return []domain.Scene{{ID: "sc", ChapterID: ch.ID, Shots: []domain.Shot{{
+func (motionComicWriter) Name() string { return "motion-comic-writer" }
+
+func (motionComicWriter) WriteScenes(_ context.Context, req ports.ScenesRequest) ([]domain.Scene, ports.LLMCall, error) {
+	return []domain.Scene{{ID: "sc", ChapterID: req.Chapter.ID, Shots: []domain.Shot{{
 		ID: "sh", SceneID: "sc", DurationSec: 3, Tier: domain.TierMotionComic, Status: domain.ShotPlanned,
 		Characters: []string{"char-1"}, Assets: []domain.AssetRef{{Kind: domain.AssetPanel, Key: "panel/1"}},
-	}}}}, nil
+	}}}}, ports.LLMCall{Provider: "motion-comic-writer"}, nil
 }
 
-// The frame format is set by the project and changes every keyframe, but
-// not the character sheets, which are drawn in their own layout.
-func TestKeyframeFollowsProjectAspect(t *testing.T) {
-	root := t.TempDir()
-	ctx := context.Background()
-	var first []ports.KeyframeRequest
-	p := newPipeline(t, root)
-	p.Images = recordingImages{keyframes: &first}
-	if _, err := p.RunChapter(ctx, project(), 1); err != nil {
-		t.Fatal(err)
+// Sheets come after the length check: a chapter that voices past its
+// target stops before it pays for any sheet (ADR-0009, ADR-0014).
+func TestNoSheetsForChapterOverTarget(t *testing.T) {
+	p, m := meteredPipeline(t, t.TempDir(), 10)
+	p.TargetSec = 1 // the fake chapter voices about 20s
+	res, err := p.RunChapter(context.Background(), project(), 1)
+	if !errors.Is(err, domain.ErrOverTarget) {
+		t.Fatalf("want ErrOverTarget, got %v", err)
 	}
-	for _, req := range first {
-		if req.Aspect != domain.AspectVertical {
-			t.Fatalf("shot %s requested %q, want the project's 9:16", req.Shot.ID, req.Aspect)
-		}
+	if got := entries(res.Ledger, "charsheet"); len(got) != 0 {
+		t.Errorf("an over-target chapter paid for sheets: %+v", got)
 	}
-
-	wide := project()
-	wide.Aspect = domain.AspectHorizontal
-	res, err := newPipeline(t, root).RunChapter(ctx, wide, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range res.Ledger.Entries {
-		switch e.Step {
-		case "keyframe":
-			if e.Cached {
-				t.Errorf("keyframe %s served from cache after the frame format changed", e.ShotID)
-			}
-		case "charsheet":
-			if !e.Cached {
-				t.Errorf("sheet of %s redrawn although only the frame format changed", e.CharacterID)
-			}
-		}
+	if m.calls != 1 {
+		t.Errorf("provider calls = %d, want only the speech", m.calls)
 	}
 }

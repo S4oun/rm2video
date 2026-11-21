@@ -11,10 +11,9 @@ import (
 )
 
 // ErrContentPolicy means a provider declined the request under its content
-// policy. Unlike a transient failure it will not succeed on retry with the
-// same input, so adapters return it unretried and wrapped with the
-// provider's reason. Match it with errors.Is.
-var ErrContentPolicy = errors.New("provider refused the request under its content policy")
+// policy. Adapters wrap it and do not retry: the same input will be
+// declined again. Any generative adapter (LLM, image, video) returns it.
+var ErrContentPolicy = errors.New("declined by the provider's content policy")
 
 // Generated is the raw output of any generative provider.
 type Generated struct {
@@ -24,15 +23,56 @@ type Generated struct {
 	CostUSD     float64 // what this single call cost
 }
 
+// LLMAttempt is one billed model response within an LLM call.
+type LLMAttempt struct {
+	CostUSD float64
+	// Rejected means the response was paid for but not used: it failed
+	// validation, was refused or truncated, or the call broke after it.
+	Rejected bool
+	// Estimated means the real bill is unknown, e.g. the response could
+	// not be read, and CostUSD is the attempt's upper bound.
+	Estimated bool
+}
+
+// LLMCall describes one structured LLM call as billed: who served it and
+// every billed response, in order. An adapter that retries invalid answers
+// reports each retry as its own attempt. It returns LLMCall also together
+// with an error: attempts paid before the failure are still money spent.
+type LLMCall struct {
+	Provider string
+	Attempts []LLMAttempt
+}
+
 // StoryAnalyzer builds or extends the Story Bible from source chapters.
+//
+// Name identifies everything that changes the output for the same input
+// (provider, model, prompt). It is part of the cache key, so a different
+// analyzer never gets another analyzer's cached bible. EstimateBible must
+// not be lower than what ExtractBible will be billed, every retry included
+// (docs/adr/0006-run-budget.md).
 type StoryAnalyzer interface {
-	ExtractBible(ctx context.Context, chapters []domain.Chapter, prev domain.StoryBible) (domain.StoryBible, error)
+	Name() string
+	EstimateBible(ctx context.Context, chapters []domain.Chapter, prev domain.StoryBible) (float64, error)
+	ExtractBible(ctx context.Context, chapters []domain.Chapter, prev domain.StoryBible) (domain.StoryBible, LLMCall, error)
+}
+
+// ScenesRequest asks for the shot list of one chapter.
+type ScenesRequest struct {
+	Chapter domain.Chapter
+	Bible   domain.StoryBible
+	Mode    domain.AdaptationMode
+	// TargetSec is the intended length of the video for this chapter in
+	// seconds (60 in phase 0). Zero means no target.
+	TargetSec float64
 }
 
 // Screenwriter turns a chapter into scenes with planned shots.
 // Implementations must only reference ids that exist in the bible.
+// Name and EstimateScenes follow the same rules as in StoryAnalyzer.
 type Screenwriter interface {
-	WriteScenes(ctx context.Context, ch domain.Chapter, bible domain.StoryBible, mode domain.AdaptationMode) ([]domain.Scene, error)
+	Name() string
+	EstimateScenes(ctx context.Context, req ScenesRequest) (float64, error)
+	WriteScenes(ctx context.Context, req ScenesRequest) ([]domain.Scene, LLMCall, error)
 }
 
 // RefImage is the content of one reference picture. The pipeline loads it
@@ -42,7 +82,9 @@ type RefImage struct {
 	Data        []byte
 }
 
-// KeyframeRequest asks for one still image of a shot.
+// KeyframeRequest asks for one still image of a shot. Shot.DurationSec and
+// the line timings are zero: a still does not depend on them, and keeping
+// them out of the request keeps them out of the keyframe cache key.
 type KeyframeRequest struct {
 	Shot       domain.Shot
 	Characters []domain.Character // resolved from the bible, with ref images
@@ -70,7 +112,8 @@ type CharacterSheetRequest struct {
 // Every generative port pairs a call with an Estimate* method. The pipeline
 // asks for the estimate before the call and refuses to spend past the run
 // budget (docs/adr/0006-run-budget.md). An estimate must not be lower than
-// what the call will be billed: an underestimate lets a run overspend.
+// what the call will be billed, every internal retry included: an
+// underestimate lets a run overspend.
 type ImageGenerator interface {
 	Name() string
 	EstimateKeyframe(ctx context.Context, req KeyframeRequest) (float64, error)
@@ -97,15 +140,32 @@ type VideoProvider interface {
 
 // SpeechRequest asks for one spoken line.
 type SpeechRequest struct {
-	VoiceID string
+	// Voice is the provider voice the project cast for the speaker
+	// (domain.VoiceCast). Empty means nobody was cast: the adapter uses
+	// its default for Speaker or fails if it has none.
+	Voice string
+	// Speaker is the character id, empty for the narrator. Adapters use it
+	// to pick a stable default voice.
+	Speaker string
 	Text    string
 	Mood    string
 }
 
-// SpeechSynth is a TTS backend.
+// SpeechSynth is a TTS backend. Speech is generated before the keyframe and
+// the clip: the length of a shot's audio fixes the shot's duration
+// (docs/adr/0009-voice-first.md).
 type SpeechSynth interface {
+	// Name identifies the provider and its output format. It is part of
+	// the speech cache key, so switching providers does not serve audio
+	// made by the previous one.
+	Name() string
 	EstimateSpeak(ctx context.Context, req SpeechRequest) (float64, error)
 	Speak(ctx context.Context, req SpeechRequest) (Generated, error)
+	// Duration returns the length in seconds of audio that Speak returned.
+	// It is pure: no I/O, the same bytes always give the same length. The
+	// pipeline calls it on fresh and on cached audio alike, so a rerun
+	// fixes the same duration and hits the same animation cache key.
+	Duration(audio []byte) (float64, error)
 }
 
 // AssetStore keeps binaries by content-addressed key.

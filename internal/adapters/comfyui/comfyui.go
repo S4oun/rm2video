@@ -1,7 +1,7 @@
 // Package comfyui implements ports.ImageGenerator on a ComfyUI server,
 // usually one running on the user's own GPU. Local generation is not
 // billed, so estimates and costs are zero; the run budget still applies to
-// every other provider. See docs/adr/0008-character-sheets-local-images.md
+// every other provider. See docs/adr/0014-character-sheets-local-images.md
 // and docs/comfyui.md for setup.
 //
 // The adapter talks to the ComfyUI HTTP API: upload a reference with

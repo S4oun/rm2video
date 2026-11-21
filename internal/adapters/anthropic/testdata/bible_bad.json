@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "characters": [
+    { "id": "char-1", "name": "Аки", "age": "16" }
+  ],
+  "locations": []
+}

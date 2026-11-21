@@ -6,6 +6,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // AdaptationMode decides how a chapter is turned into video.
@@ -87,6 +88,36 @@ type Project struct {
 	Aspect   AspectRatio    `json:"aspect_ratio"`
 	Chapters []Chapter      `json:"chapters"`
 	Bible    StoryBible     `json:"story_bible"`
+	// Voices is cast by the project owner, not by the story analyzer: an
+	// LLM does not know which voices a TTS provider has.
+	Voices VoiceCast `json:"voices"`
+}
+
+// VoiceCast assigns provider voices to the speakers of a project. A voice is
+// the TTS provider's own id or name, so recasting is needed when the
+// provider changes. See docs/adr/0010-local-tts.md.
+type VoiceCast struct {
+	Narrator   string            `json:"narrator,omitempty"`
+	Characters map[string]string `json:"characters,omitempty"` // character id → voice
+}
+
+// Voice returns the voice cast for a speaker, where an empty characterID is
+// the narrator. An empty result means nobody was cast: the TTS adapter then
+// uses its default for that speaker, if it has one.
+func (c VoiceCast) Voice(characterID string) string {
+	if characterID == "" {
+		return c.Narrator
+	}
+	return c.Characters[characterID]
+}
+
+func (c VoiceCast) validate() error {
+	for id, voice := range c.Characters {
+		if strings.TrimSpace(id) == "" || strings.TrimSpace(voice) == "" {
+			return invalidf("voice cast: empty character id or voice (%q: %q)", id, voice)
+		}
+	}
+	return nil
 }
 
 // ErrInvalid is wrapped by every validation error in this package.
@@ -126,6 +157,9 @@ func (p Project) Validate() error {
 	}
 	if len(p.Chapters) == 0 {
 		return invalidf("project %s has no chapters", p.ID)
+	}
+	if err := p.Voices.validate(); err != nil {
+		return fmt.Errorf("project %s: %w", p.ID, err)
 	}
 	return p.Bible.Validate()
 }

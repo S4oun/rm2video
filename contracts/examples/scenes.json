@@ -13,12 +13,12 @@
         "camera": "medium",
         "characters": [],
         "action": "Утро было тихим.",
-        "status": "voiced",
+        "status": "keyframed",
         "take": 0,
         "assets": [
           {
             "kind": "keyframe",
-            "key": "keyframe/019db6eb7ec03c7b6b8b73f317a084ae3c09745b6b163df9072105790a117793"
+            "key": "keyframe/a5fae64fd8ddae0a5079ddcaa6c146e097f6e8c055694907fda5d767beefe74a"
           }
         ],
         "cost_usd": 0.04
@@ -35,12 +35,12 @@
           "char-2"
         ],
         "action": "Когда Аки вышла из дома, её уже ждал Рен.",
-        "status": "voiced",
+        "status": "keyframed",
         "take": 0,
         "assets": [
           {
             "kind": "keyframe",
-            "key": "keyframe/d299a4deee9d131d7ae34837e90a1e2a3b97b23b13305721276a87bd4fd1a908"
+            "key": "keyframe/451a334db04141fbf8c978a7925f7783e17c5ca18f7be25815deb1b8c785ff05"
           }
         ],
         "cost_usd": 0.04
@@ -49,7 +49,7 @@
         "id": "demo-ch001-sc1-sh3",
         "scene_id": "demo-ch001-sc1",
         "order": 3,
-        "duration_sec": 4,
+        "duration_sec": 3.2,
         "tier": "T1",
         "camera": "medium",
         "characters": [
@@ -60,19 +60,22 @@
         "dialogue": [
           {
             "character_id": "char-1",
-            "text": "Ты опять опоздала, Аки, — сказал Рен."
+            "text": "Ты опять опоздала, Аки, — сказал Рен.",
+            "audio_key": "speech/df9fd8477e357de918c58ac28ab16f6276b5b87bd3d367eced9fae98029bbbf3",
+            "start_sec": 0.25,
+            "duration_sec": 2.643
           }
         ],
-        "status": "voiced",
+        "status": "keyframed",
         "take": 0,
         "assets": [
           {
-            "kind": "keyframe",
-            "key": "keyframe/11c9c54d4c13e36368d4fecb4fdebb9e0edcd78b1c4ec0b19e3bd5638a9654eb"
+            "kind": "speech",
+            "key": "speech/df9fd8477e357de918c58ac28ab16f6276b5b87bd3d367eced9fae98029bbbf3"
           },
           {
-            "kind": "speech",
-            "key": "speech/7e47c576b3839843cbd84e261834e9e87c52c7abf2f5ec762413b1c591f69ff4"
+            "kind": "keyframe",
+            "key": "keyframe/69ade5257ddd6f1b380b71d5f5911c13d94c975bc10e931b16ebadd62b9bfb05"
           }
         ],
         "cost_usd": 0.04074
@@ -88,12 +91,12 @@
           "char-2"
         ],
         "action": "Они пошли к школе, и Рен молчал всю дорогу.",
-        "status": "voiced",
+        "status": "animated",
         "take": 0,
         "assets": [
           {
             "kind": "keyframe",
-            "key": "keyframe/bb13bd18973628888e11f3540b24d815974492508cd0785d22bbd79d11333b9a"
+            "key": "keyframe/9a764d0ec45795be22c954c1bd19a02120623c72aa095af8519e8b83371c04aa"
           },
           {
             "kind": "clip",
@@ -120,12 +123,12 @@
           "char-1"
         ],
         "action": "Аки думала о вчерашнем сне.",
-        "status": "voiced",
+        "status": "keyframed",
         "take": 0,
         "assets": [
           {
             "kind": "keyframe",
-            "key": "keyframe/a4c3acec3449bd06668de88c6e16ffc7fdd3bdfeccfdb8e4d92c8a429c97efe1"
+            "key": "keyframe/0723149797eb01703aa88796bddfc926ec8d10bdcf6c91cddc13c11895315813"
           }
         ],
         "cost_usd": 0.04

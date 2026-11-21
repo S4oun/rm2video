@@ -6,7 +6,9 @@ package fake
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -24,11 +26,30 @@ const (
 	SpeechUSDPerRun   = 0.00002
 )
 
+// LLMProvider is the provider name the fake LLM steps report. They run no
+// model and bill nothing, so a fake run spends only on image, video and TTS.
+// It is part of the LLM cache keys: bump the version when the shape of the
+// bible or scenes changes, so a cached result in the old shape, which no
+// longer decodes, is not served (v2: characters lost voice_id).
+const LLMProvider = "fake-llm/v2"
+
+// llmCall is what one fake LLM call reports: one free attempt, accepted.
+func llmCall() ports.LLMCall {
+	return ports.LLMCall{Provider: LLMProvider, Attempts: []ports.LLMAttempt{{}}}
+}
+
 // Analyzer treats capitalised words seen at least twice mid-sentence as
 // character names. Good enough to drive the pipeline; not real NLP.
 type Analyzer struct{}
 
-func (Analyzer) ExtractBible(_ context.Context, chapters []domain.Chapter, prev domain.StoryBible) (domain.StoryBible, error) {
+func (Analyzer) Name() string { return LLMProvider }
+
+// EstimateBible is exact: the fake analyzer is free.
+func (Analyzer) EstimateBible(context.Context, []domain.Chapter, domain.StoryBible) (float64, error) {
+	return 0, nil
+}
+
+func (Analyzer) ExtractBible(_ context.Context, chapters []domain.Chapter, prev domain.StoryBible) (domain.StoryBible, ports.LLMCall, error) {
 	counts := map[string]int{}
 	first := map[string]int{}
 	pos := 0
@@ -62,11 +83,11 @@ func (Analyzer) ExtractBible(_ context.Context, chapters []domain.Chapter, prev 
 		}
 		id := fmt.Sprintf("char-%d", len(out.Characters)+1)
 		out.Characters = append(out.Characters, domain.Character{
-			ID: id, Name: n, Appearance: "TBD: describe " + n, VoiceID: "voice-" + id,
+			ID: id, Name: n, Appearance: "TBD: describe " + n,
 		})
 		known[n] = true
 	}
-	return out, nil
+	return out, llmCall(), nil
 }
 
 func midSentenceCapitalised(text string) []string {
@@ -85,10 +106,19 @@ func midSentenceCapitalised(text string) []string {
 }
 
 // Screenwriter makes one shot per paragraph and one scene per four shots.
-// Every fourth shot is rendered as T2 to exercise the video path.
+// Every fourth shot is rendered as T2 to exercise the video path. It
+// ignores the target duration: shots are 4 seconds each.
 type Screenwriter struct{}
 
-func (Screenwriter) WriteScenes(_ context.Context, ch domain.Chapter, bible domain.StoryBible, mode domain.AdaptationMode) ([]domain.Scene, error) {
+func (Screenwriter) Name() string { return LLMProvider }
+
+// EstimateScenes is exact: the fake screenwriter is free.
+func (Screenwriter) EstimateScenes(context.Context, ports.ScenesRequest) (float64, error) {
+	return 0, nil
+}
+
+func (Screenwriter) WriteScenes(_ context.Context, req ports.ScenesRequest) ([]domain.Scene, ports.LLMCall, error) {
+	ch, bible, mode := req.Chapter, req.Bible, req.Mode
 	var paras []string
 	for _, p := range strings.Split(ch.Text, "\n") {
 		if p = strings.TrimSpace(p); p != "" {
@@ -96,7 +126,7 @@ func (Screenwriter) WriteScenes(_ context.Context, ch domain.Chapter, bible doma
 		}
 	}
 	if len(paras) == 0 {
-		return nil, fmt.Errorf("chapter %d is empty", ch.Index)
+		return nil, ports.LLMCall{}, fmt.Errorf("chapter %d is empty", ch.Index)
 	}
 
 	var scenes []domain.Scene
@@ -133,7 +163,7 @@ func (Screenwriter) WriteScenes(_ context.Context, ch domain.Chapter, bible doma
 		}
 		sc.Shots = append(sc.Shots, shot)
 	}
-	return scenes, nil
+	return scenes, llmCall(), nil
 }
 
 func clip(s string, n int) string {
@@ -194,8 +224,19 @@ func (Video) Animate(_ context.Context, req ports.AnimateRequest) (ports.Generat
 
 func videoCost(req ports.AnimateRequest) float64 { return VideoUSDPerSec * req.Shot.DurationSec }
 
-// Speech is a fake TTS.
+// SpeechCharsPerSec is the speaking rate of the fake TTS, close to calm
+// Russian narration.
+const SpeechCharsPerSec = 14.0
+
+// speechHeader starts every fake audio blob; the length in seconds follows.
+const speechHeader = "FAKE-SPEECH "
+
+// Speech is a fake TTS. Its "audio" is text that carries a plausible length
+// derived from the line, so the pipeline's timing math runs on real
+// numbers.
 type Speech struct{}
+
+func (Speech) Name() string { return "fake-tts" }
 
 // EstimateSpeak is exact: the fake bills per character of the line.
 func (Speech) EstimateSpeak(_ context.Context, req ports.SpeechRequest) (float64, error) {
@@ -203,10 +244,36 @@ func (Speech) EstimateSpeak(_ context.Context, req ports.SpeechRequest) (float64
 }
 
 func (Speech) Speak(_ context.Context, req ports.SpeechRequest) (ports.Generated, error) {
+	sec := SpeechSec(req.Text)
+	voice := req.Voice
+	if voice == "" {
+		voice = "default:" + req.Speaker
+	}
+	data := fmt.Sprintf("%s%s\n%s: %s", speechHeader, strconv.FormatFloat(sec, 'f', 3, 64), voice, req.Text)
 	return ports.Generated{
-		Data: []byte("FAKE-SPEECH " + req.VoiceID + ": " + req.Text), ContentType: "audio/wav",
+		Data: []byte(data), ContentType: "audio/wav",
 		Provider: "fake-tts", CostUSD: speechCost(req),
 	}, nil
+}
+
+// Duration reads the length back from the blob Speak made.
+func (Speech) Duration(audio []byte) (float64, error) {
+	head, _, ok := strings.Cut(string(audio), "\n")
+	num, found := strings.CutPrefix(head, speechHeader)
+	if !ok || !found {
+		return 0, fmt.Errorf("fake-tts: not fake speech audio (%d bytes)", len(audio))
+	}
+	sec, err := strconv.ParseFloat(num, 64)
+	if err != nil {
+		return 0, fmt.Errorf("fake-tts: audio length: %w", err)
+	}
+	return sec, nil
+}
+
+// SpeechSec is how long the fake TTS speaks text, to the millisecond.
+func SpeechSec(text string) float64 {
+	sec := float64(utf8.RuneCountInString(text)) / SpeechCharsPerSec
+	return math.Round(max(sec, 0.3)*1000) / 1000
 }
 
 func speechCost(req ports.SpeechRequest) float64 {

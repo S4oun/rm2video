@@ -18,11 +18,12 @@ const module = "rm2video/"
 // allowed maps a layer to the internal layers it may import.
 // Anything not listed is forbidden. Test files are exempt.
 var allowed = map[string][]string{
+	"contracts":         {}, // embedded JSON Schemas, a leaf (docs/adr/0008)
 	"internal/domain":   {},
 	"internal/ports":    {"internal/domain"},
 	"internal/app":      {"internal/domain", "internal/ports"},
 	"internal/ingest":   {"internal/domain"},
-	"internal/adapters": {"internal/domain", "internal/ports"},
+	"internal/adapters": {"internal/domain", "internal/ports", "contracts"},
 	"cmd":               {"internal/"}, // composition root may wire everything
 }
 
