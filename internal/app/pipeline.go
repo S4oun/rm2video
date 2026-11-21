@@ -60,8 +60,26 @@ type runState struct {
 // make it.
 type generation struct {
 	estimate func() (float64, error)
-	call     func() (ports.Generated, error)
+	call     func() (outcome, error)
 }
+
+// outcome is what a provider call returned. A provider that retries
+// internally reports every billed response in attempts, in order, also when
+// the call fails; then Generated.CostUSD is ignored. Without attempts the
+// call is one response costing Generated.CostUSD.
+type outcome struct {
+	ports.Generated
+	attempts []attempt
+}
+
+// attempt is one billed provider response within a call.
+type attempt struct {
+	costUSD  float64
+	rejected bool // paid for but not used
+}
+
+// single wraps a provider that answers with one response per call.
+func single(out ports.Generated, err error) (outcome, error) { return outcome{Generated: out}, err }
 
 // RunChapter extracts the bible, writes scenes and renders every shot.
 // Running it twice with the same inputs and store generates nothing new:
@@ -152,9 +170,9 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 			chars = append(chars, c)
 		}
 		req := ports.KeyframeRequest{Shot: fp, Characters: chars, Style: p.Style}
-		data, key, err := p.cached(ctx, run, s, "keyframe", req, generation{
+		data, key, err := p.cached(ctx, run, forShot(s), "keyframe", req, generation{
 			estimate: func() (float64, error) { return p.Images.EstimateKeyframe(ctx, req) },
-			call:     func() (ports.Generated, error) { return p.Images.Keyframe(ctx, req) },
+			call:     func() (outcome, error) { return single(p.Images.Keyframe(ctx, req)) },
 		})
 		if err != nil {
 			return err
@@ -177,9 +195,9 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 			Shot     domain.Shot
 			Keyframe string
 		}{prov.Name(), fp, sum(keyframe)}
-		_, key, err := p.cached(ctx, run, s, "animate", keyMaterial, generation{
+		_, key, err := p.cached(ctx, run, forShot(s), "animate", keyMaterial, generation{
 			estimate: func() (float64, error) { return prov.EstimateAnimate(ctx, req) },
-			call:     func() (ports.Generated, error) { return prov.Animate(ctx, req) },
+			call:     func() (outcome, error) { return single(prov.Animate(ctx, req)) },
 		})
 		if err != nil {
 			return err
@@ -196,9 +214,9 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 			voice = c.VoiceID
 		}
 		req := ports.SpeechRequest{VoiceID: voice, Text: line.Text, Mood: s.Mood}
-		_, key, err := p.cached(ctx, run, s, "speech", req, generation{
+		_, key, err := p.cached(ctx, run, forShot(s), "speech", req, generation{
 			estimate: func() (float64, error) { return p.Speech.EstimateSpeak(ctx, req) },
-			call:     func() (ports.Generated, error) { return p.Speech.Speak(ctx, req) },
+			call:     func() (outcome, error) { return single(p.Speech.Speak(ctx, req)) },
 		})
 		if err != nil {
 			return err
@@ -208,12 +226,38 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 	return s.Transition(domain.ShotVoiced)
 }
 
+// costTarget is what a generation is booked against: a shot, or a whole
+// chapter or project for steps that run before shots exist.
+type costTarget struct {
+	shotID    string
+	chapterID string
+	projectID string
+	shotCost  *float64 // the shot's running CostUSD; nil for other targets
+}
+
+func forShot(s *domain.Shot) costTarget { return costTarget{shotID: s.ID, shotCost: &s.CostUSD} }
+
+// forChapter books a chapter step, such as an LLM call over the chapter.
+func forChapter(id string) costTarget { return costTarget{chapterID: id} }
+
+// forProject books a project step, such as a character sheet.
+func forProject(id string) costTarget { return costTarget{projectID: id} }
+
+func (t costTarget) entry(step string) LedgerEntry {
+	return LedgerEntry{ShotID: t.shotID, ChapterID: t.chapterID, ProjectID: t.projectID, Step: step}
+}
+
 // cached returns the stored blob for keyMaterial or generates and stores it.
 // Every call, cached or not, is written to the ledger. A cache miss reserves
 // the estimated cost in the run budget before the provider is called; if the
 // budget would be exceeded the provider is not called at all.
+//
+// Each billed response gets its own ledger entry with its attempt number.
+// A call that fails after billed attempts is booked like a successful one
+// and then returns its error: the money is gone either way. A failed call
+// that reports no cost is assumed unbilled and only drops its reservation.
 func (p *Pipeline) cached(
-	ctx context.Context, run *runState, s *domain.Shot, step string, keyMaterial any, gen generation,
+	ctx context.Context, run *runState, t costTarget, step string, keyMaterial any, gen generation,
 ) ([]byte, string, error) {
 	raw, err := json.Marshal(keyMaterial)
 	if err != nil {
@@ -230,7 +274,9 @@ func (p *Pipeline) cached(
 		if err != nil {
 			return nil, "", fmt.Errorf("%s: cache read: %w", step, err)
 		}
-		run.ledger.Add(LedgerEntry{ShotID: s.ID, Step: step, Cached: true})
+		hit := t.entry(step)
+		hit.Cached = true
+		run.ledger.Add(hit)
 		return data, key, nil
 	}
 
@@ -238,26 +284,48 @@ func (p *Pipeline) cached(
 	if err != nil {
 		return nil, "", fmt.Errorf("%s: estimate cost: %w", step, err)
 	}
-	if err := run.budget.reserve(s.ID, step, estimate); err != nil {
+	if err := run.budget.reserve(t.shotID, step, estimate); err != nil {
+		var be *BudgetError
+		if errors.As(err, &be) {
+			be.ChapterID, be.ProjectID = t.chapterID, t.projectID
+		}
 		return nil, "", err
 	}
-	out, err := gen.call()
-	if err != nil {
+	out, callErr := gen.call()
+	attempts := out.attempts
+	if len(attempts) == 0 {
+		attempts = []attempt{{costUSD: out.CostUSD, rejected: callErr != nil}}
+	}
+	total, valid := 0.0, true
+	for _, a := range attempts {
+		valid = valid && validUSD(a.costUSD)
+		total += a.costUSD
+	}
+	if callErr != nil && valid && total == 0 {
 		run.budget.cancel(estimate)
-		return nil, "", fmt.Errorf("%s: generate: %w", step, err)
+		return nil, "", fmt.Errorf("%s: generate: %w", step, callErr)
 	}
 	// The money is spent once the provider answered, so it is recorded
 	// before the store write that may still fail. A bogus reported cost is
 	// recorded at the estimate and stops the run.
-	cost := out.CostUSD
 	var costErr error
-	if !validUSD(cost) {
-		costErr = fmt.Errorf("%s: %w: %v from %s", step, ErrInvalidCost, cost, out.Provider)
-		cost = estimate
+	if !valid || !validUSD(total) {
+		costErr = fmt.Errorf("%s: %w: %v from %s", step, ErrInvalidCost, total, out.Provider)
+		total = estimate
+		attempts = []attempt{{costUSD: estimate, rejected: callErr != nil}}
 	}
-	run.budget.settle(estimate, cost)
-	s.CostUSD += cost
-	run.ledger.Add(LedgerEntry{ShotID: s.ID, Step: step, Provider: out.Provider, CostUSD: cost})
+	run.budget.settle(estimate, total)
+	if t.shotCost != nil {
+		*t.shotCost += total
+	}
+	for i, a := range attempts {
+		e := t.entry(step)
+		e.Provider, e.CostUSD, e.Attempt, e.Rejected = out.Provider, a.costUSD, i+1, a.rejected
+		run.ledger.Add(e)
+	}
+	if callErr != nil {
+		return nil, "", errors.Join(fmt.Errorf("%s: generate (billed $%.4f): %w", step, total, callErr), costErr)
+	}
 	if costErr != nil {
 		return nil, "", costErr
 	}

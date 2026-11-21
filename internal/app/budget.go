@@ -30,7 +30,9 @@ const budgetSlack = 1e-9
 // BudgetError describes the call that was refused. Nothing was sent to the
 // provider for it.
 type BudgetError struct {
-	ShotID      string
+	ShotID      string // set for shot steps
+	ChapterID   string // set for chapter steps, e.g. LLM calls
+	ProjectID   string // set for project steps, e.g. character sheets
 	Step        string
 	SpentUSD    float64 // committed spend plus in-flight reservations
 	EstimateUSD float64
@@ -38,8 +40,15 @@ type BudgetError struct {
 }
 
 func (e *BudgetError) Error() string {
-	return fmt.Sprintf("%s: shot %s step %s needs ~$%.4f, already $%.4f of $%.4f",
-		ErrBudgetExceeded, e.ShotID, e.Step, e.EstimateUSD, e.SpentUSD, e.LimitUSD)
+	subject := "shot " + e.ShotID
+	switch {
+	case e.ChapterID != "":
+		subject = "chapter " + e.ChapterID
+	case e.ProjectID != "":
+		subject = "project " + e.ProjectID
+	}
+	return fmt.Sprintf("%s: %s step %s needs ~$%.4f, already $%.4f of $%.4f",
+		ErrBudgetExceeded, subject, e.Step, e.EstimateUSD, e.SpentUSD, e.LimitUSD)
 }
 
 // Unwrap makes errors.Is(err, ErrBudgetExceeded) true.
@@ -92,6 +101,6 @@ func (b *budget) settle(estimate, actual float64) {
 	b.spent += actual
 }
 
-// cancel drops a reservation for a call that returned an error. Failed
-// calls are assumed unbilled; revisit if a provider bills them (ADR-0006).
+// cancel drops a reservation for a call that returned an error and reported
+// no cost. A failed call that reports billed attempts is settled instead.
 func (b *budget) cancel(estimate float64) { b.settle(estimate, 0) }
