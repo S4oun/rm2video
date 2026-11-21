@@ -1,9 +1,9 @@
-// Package tts holds the text-to-speech adapters that implement
-// ports.SpeechSynth: Qwen, a client of the local Qwen3-TTS worker in
-// workers/ml, and ElevenLabs, an optional cloud provider. Both hand the
+// Package ttskit is shared by the text-to-speech adapters that implement
+// ports.SpeechSynth (qwentts, elevenlabs): WAV length, default voices,
+// language detection and retries. Both adapters hand the
 // pipeline 16-bit PCM WAV, whose length is read exactly from its header.
 // See docs/adr/0009-local-tts.md.
-package tts
+package ttskit
 
 import (
 	"encoding/binary"

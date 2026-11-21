@@ -20,13 +20,16 @@ from rm2v_ml.tts_server import (
     resolve,
 )
 
-GO_FIXTURES = Path(__file__).resolve().parents[3] / "internal" / "adapters" / "tts" / "testdata"
+GO_FIXTURES = Path(__file__).resolve().parents[3] / "internal" / "adapters" / "qwentts" / "testdata"
+
+
+MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
 
 
 class StubSynth:
     """Speaks one second of silence per 14 characters, like the Go fake."""
 
-    name = "stub"
+    name = MODEL
 
     def __init__(self, fail: Exception | None = None) -> None:
         self.fail = fail
@@ -84,6 +87,7 @@ def test_speech_is_wav_of_the_right_length(serve):
         assert w.getnframes() == 24000 * 56 // 14  # the example line is 56 characters
     req = example()
     assert synth.calls == [(req["text"], "ru", "Ryan", "tense")]
+    assert req["model"] == MODEL
 
 
 # The Go adapter's tests replay this answer from testdata/qwen_400.json;
@@ -93,6 +97,27 @@ def test_invalid_request_matches_go_fixture(serve):
     status, ctype, body = post(serve(StubSynth()), json.dumps(req).encode())
     assert (status, ctype) == (400, "application/json")
     assert json.loads(body) == json.loads((GO_FIXTURES / "qwen_400.json").read_text("utf-8"))
+
+
+# A worker that loaded another model refuses the request; the Go adapter's
+# tests replay this answer from testdata/qwen_400_model.json.
+def test_model_mismatch_matches_go_fixture(serve):
+    synth = StubSynth()
+    synth.name = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+    status, _, body = post(serve(synth), json.dumps(example()).encode())
+    assert status == 400
+    assert json.loads(body) == json.loads((GO_FIXTURES / "qwen_400_model.json").read_text("utf-8"))
+    assert synth.calls == []
+
+
+# The line's text is the user's chapter: errors never quote it.
+def test_too_long_text_is_not_echoed(serve):
+    secret = "Тайная глава. " * 200
+    status, _, body = post(serve(StubSynth()), json.dumps(example() | {"text": secret}).encode())
+    assert status == 400
+    error = json.loads(body)["error"]
+    assert "Тайная" not in error
+    assert error.startswith("text: fails 'maxLength'")
 
 
 @pytest.mark.parametrize(
@@ -124,7 +149,7 @@ def test_model_errors(serve, fail, status):
 
 def test_healthz(serve):
     with urllib.request.urlopen(serve(StubSynth()) + "/healthz", timeout=5) as resp:
-        assert json.loads(resp.read()) == {"status": "ok", "model": "stub"}
+        assert json.loads(resp.read()) == {"status": "ok", "model": MODEL}
 
 
 def test_float_to_pcm16_clips():

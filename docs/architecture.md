@@ -8,7 +8,7 @@
 flowchart LR
   cmd["cmd/*<br/>composition root"] --> adapters
   cmd --> app
-  adapters["internal/adapters/*<br/>fake, fsstore, tts, (seedance, kling, s3, postgres…)"] --> ports
+  adapters["internal/adapters/*<br/>fake, fsstore, qwentts, elevenlabs, (seedance, kling, s3, postgres…)"] --> ports
   app["internal/app<br/>use cases, кэш, учёт стоимости, роутинг"] --> ports
   ports["internal/ports<br/>интерфейсы"] --> domain
   app --> domain
@@ -40,11 +40,11 @@ flowchart TD
   C -- да --> D[Screenwriter → сцены и кадры]
   D --> E{Кадры ссылаются на Bible?}
   E -- нет --> X
-  E -- да --> F[Для каждого кадра]
-  F --> L[TTS по репликам]
-  L --> T{Длительность:<br/>речь + запас ≤ 20 с?}
+  E -- да --> L[TTS по репликам всех кадров]
+  L --> T{Каждый кадр ≤ 20 с,<br/>глава ≤ цели + 10%?}
   T -- нет --> X
-  T -- да --> G{Уровень}
+  T -- да --> F[Для каждого кадра]
+  F --> G{Уровень}
   G -- T0 --> H[Панель манги]
   G -- T1–T3 --> I[Keyframe через ImageGenerator]
   H --> J{T2/T3?}
@@ -54,7 +54,7 @@ flowchart TD
   K --> M
 ```
 
-Озвучка идёт первой, потому что длина аудио задаёт длительность кадра, а keyframe и клип делаются уже под неё ([ADR-0008](adr/0008-voice-first.md)). Длительность озвученного кадра = сумма реплик + 0,3 с между репликами + 0,5 с запаса, с округлением вверх до 0,1 с, не меньше 1,5 с. Кадр без реплик сохраняет план сценариста, но не короче 1,5 с. Длину аудио считает адаптер TTS (`SpeechSynth.Duration`) по байтам, одинаково для свежего и закэшированного аудио, поэтому повторный запуск получает ту же длительность и попадает в кэш клипа.
+Озвучка идёт первой, потому что длина аудио задаёт длительность кадра, а keyframe и клип делаются уже под неё ([ADR-0008](adr/0008-voice-first.md)). Сначала озвучиваются все кадры главы, и сумма длительностей сверяется с целью `Project.TargetSec` (60 с по умолчанию). Глава длиннее цели больше чем на 10% останавливается с `ErrOverTarget`, пока потрачено только на озвучку. Длительность озвученного кадра = сумма реплик + 0,3 с между репликами + 0,5 с запаса, с округлением вверх до 0,1 с, не меньше 1,5 с. Кадр без реплик сохраняет длительность из сценария. Тайминги каждой реплики (`audio_key`, `start_sec`, `duration_sec` в `Line`) сохраняются в сценах для сборки и субтитров. Длину аудио считает адаптер TTS (`SpeechSynth.Duration`) по байтам, одинаково для свежего и закэшированного аудио, поэтому повторный запуск получает ту же длительность и попадает в кэш клипа.
 
 Проект валидируется до первого обращения к провайдеру. У проекта должно быть заявлено основание, по которому исходник можно адаптировать: `Project.Rights` = `own`, `licensed` или `public_domain`. Значения по умолчанию нет, в CLI это обязательный флаг `-rights`. Без него запуск завершается с `ErrRightsRequired`, и текст не уходит даже в StoryAnalyzer ([ADR-0007](adr/0007-project-rights.md)).
 
@@ -71,18 +71,18 @@ flowchart TD
 
 ### Озвучка: локальный воркер
 
-`SpeechSynth` реализуют два адаптера из `internal/adapters/tts` ([ADR-0009](adr/0009-local-tts.md)), провайдер выбирает флаг CLI `-tts`:
+`SpeechSynth` реализуют два адаптера ([ADR-0009](adr/0009-local-tts.md)), провайдер выбирает флаг CLI `-tts`:
 
-- `qwen` — основной. Модель Qwen3-TTS работает в Python-воркере `workers/ml/rm2v_ml/tts_server.py` на своей GPU. Go ходит к нему по HTTP на localhost (`POST /v1/speech`). Тело запроса — контракт `contracts/tts_request.schema.json`, ответ — WAV 16-bit PCM. Воркер только синтезирует. Кэш, бюджет, ретраи и выбор голоса остаются в Go.
-- `elevenlabs` — опциональный облачный провайдер. Запрашивается PCM 24 кГц, адаптер оборачивает его в WAV.
+- `qwen` (`internal/adapters/qwentts`) — основной. Модель Qwen3-TTS работает в Python-воркере `workers/ml/rm2v_ml/tts_server.py` на своей GPU. Go ходит к нему по HTTP на localhost (`POST /v1/speech`). Тело запроса — контракт `contracts/tts_request.schema.json`, ответ — WAV 16-bit PCM. Воркер только синтезирует. Кэш, бюджет, ретраи и выбор голоса остаются в Go.
+- `elevenlabs` (`internal/adapters/elevenlabs`) — опциональный облачный провайдер. Запрашивается PCM 24 кГц, адаптер оборачивает его в WAV.
 
-Язык реплики (русский или английский) адаптер определяет по алфавиту. Логический голос из Story Bible превращается в голос провайдера по файлу голосов. В `Name()` адаптера входят модель и отпечаток этого маппинга, поэтому смена голосов или модели меняет ключ кэша озвучки.
+Язык реплики (русский или английский) адаптер определяет по алфавиту. Голоса назначает владелец проекта: `Project.Voices` (`domain.VoiceCast`, флаг `-voices`) задаёт голос провайдера диктору и персонажам. Story Bible голосов не содержит, поэтому смена каста не меняет ключи keyframe. В `Name()` адаптера входят модель и голоса по умолчанию, назначенный голос входит в ключ озвучки через запрос. Воркер сверяет модель в каждом запросе. Общий код адаптеров (длина WAV, голоса по умолчанию, ретраи только неоплачиваемых сбоев) лежит в `internal/adapters/ttskit`.
 
 ```mermaid
 flowchart LR
   app["app.Pipeline<br/>cached, бюджет"] --> port["ports.SpeechSynth"]
-  port -.-> qwen["tts.Qwen<br/>ретраи, голоса, язык"]
-  port -.-> eleven["tts.ElevenLabs"]
+  port -.-> qwen["qwentts<br/>ретраи, голоса, язык"]
+  port -.-> eleven["elevenlabs"]
   qwen -- "HTTP localhost<br/>tts_request.schema.json → WAV" --> worker["workers/ml<br/>tts_server + Qwen3-TTS на GPU"]
   eleven -- HTTPS --> cloud["api.elevenlabs.io"]
 ```
@@ -112,7 +112,7 @@ stateDiagram-v2
 
 | Фаза | Что добавляется | Куда |
 |---|---|---|
-| 0 | Реальные LLM, image и TTS вместо фейков | `internal/adapters/<provider>`; TTS — `internal/adapters/tts` + воркер `workers/ml` ([ADR-0009](adr/0009-local-tts.md)) |
+| 0 | Реальные LLM, image и TTS вместо фейков | `internal/adapters/<provider>`; TTS — `internal/adapters/{qwentts,elevenlabs}` + воркер `workers/ml` ([ADR-0009](adr/0009-local-tts.md)) |
 | 0 | Сборка видео через ffmpeg | новый порт `Assembler` + `internal/adapters/ffmpeg` |
 | 1 | Манга: панели, OCR, T0 | `workers/ml` + порт `PanelExtractor` |
 | 2 | I2V-провайдеры, проверка консистентности | `internal/adapters/{seedance,kling,…}`, `workers/ml` |

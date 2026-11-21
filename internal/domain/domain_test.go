@@ -2,7 +2,9 @@ package domain
 
 import (
 	"errors"
+	"fmt"
 	"math"
+	"slices"
 	"testing"
 )
 
@@ -152,28 +154,39 @@ func TestShotRejectsIllegalTransitions(t *testing.T) {
 	}
 }
 
+// audioOf voices each length as a line with a made-up key.
+func audioOf(lineSec ...float64) []LineAudio {
+	out := make([]LineAudio, len(lineSec))
+	for i, sec := range lineSec {
+		out[i] = LineAudio{Key: fmt.Sprintf("speech/%d", i), DurationSec: sec}
+	}
+	return out
+}
+
+func linesOf(n int) []Line {
+	return slices.Repeat([]Line{{Text: "..."}}, n)
+}
+
 func TestMarkVoicedFixesDuration(t *testing.T) {
-	line := Line{Text: "..."}
 	tests := []struct {
 		name    string
 		planned float64
-		lines   []Line
 		lineSec []float64
 		want    float64
 	}{
-		{"silent shot keeps the plan", 4, nil, nil, 4},
-		{"silent shot gets the floor", 0.4, nil, nil, MinShotSec},
-		{"one line plus padding", 10, []Line{line}, []float64{2.6}, 3.1},
-		{"two lines plus gap and padding", 3, []Line{line, line}, []float64{2, 3.15}, 6},
-		{"rounded up to a tenth", 4, []Line{line}, []float64{2.01}, 2.6},
-		{"exact tenth stays", 4, []Line{line}, []float64{2.5}, 3},
-		{"short line gets the floor", 4, []Line{line}, []float64{0.4}, MinShotSec},
-		{"longest line that fits", 4, []Line{line}, []float64{MaxShotSec - SpeechPadSec}, MaxShotSec},
+		{"silent shot keeps the plan", 4, nil, 4},
+		{"short silent shot keeps the plan", 0.4, nil, 0.4},
+		{"one line plus padding", 10, []float64{2.6}, 3.1},
+		{"two lines plus gap and padding", 3, []float64{2, 3.15}, 6},
+		{"rounded up to a tenth", 4, []float64{2.01}, 2.6},
+		{"exact tenth stays", 4, []float64{2.5}, 3},
+		{"short line gets the floor", 4, []float64{0.4}, MinShotSec},
+		{"longest line that fits", 4, []float64{MaxShotSec - SpeechPadSec}, MaxShotSec},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			s := Shot{ID: "s1", Tier: TierI2V, DurationSec: tc.planned, Dialogue: tc.lines, Status: ShotPlanned}
-			if err := s.MarkVoiced(tc.lineSec); err != nil {
+			s := Shot{ID: "s1", Tier: TierI2V, DurationSec: tc.planned, Dialogue: linesOf(len(tc.lineSec)), Status: ShotPlanned}
+			if err := s.MarkVoiced(audioOf(tc.lineSec...)); err != nil {
 				t.Fatal(err)
 			}
 			if math.Abs(s.DurationSec-tc.want) > 1e-9 {
@@ -186,29 +199,55 @@ func TestMarkVoicedFixesDuration(t *testing.T) {
 	}
 }
 
+// Line timings are what subtitles and assembly (task 0.8) read.
+func TestMarkVoicedTimesEachLine(t *testing.T) {
+	writers := []Line{{CharacterID: "c1", Text: "Раз."}, {Text: "Два."}, {CharacterID: "c2", Text: "Три."}}
+	s := Shot{ID: "s1", Tier: TierStillMotion, DurationSec: 4, Dialogue: writers, Status: ShotPlanned}
+	if err := s.MarkVoiced(audioOf(1, 2, 0.5)); err != nil {
+		t.Fatal(err)
+	}
+	want := []struct{ start, dur float64 }{{0.25, 1}, {1.55, 2}, {3.85, 0.5}}
+	for i, w := range want {
+		l := s.Dialogue[i]
+		if math.Abs(l.StartSec-w.start) > 1e-9 || l.DurationSec != w.dur || l.AudioKey != fmt.Sprintf("speech/%d", i) {
+			t.Errorf("line %d: start %v, length %v, key %q; want %v, %v", i+1, l.StartSec, l.DurationSec, l.AudioKey, w.start, w.dur)
+		}
+	}
+	// 0.25 + 1 + 0.3 + 2 + 0.3 + 0.5 + 0.25 = 4.6
+	if last := s.Dialogue[2]; last.StartSec+last.DurationSec+SpeechPadSec/2 > s.DurationSec+1e-9 {
+		t.Errorf("last line ends after the shot: %v > %v", last.StartSec+last.DurationSec, s.DurationSec)
+	}
+	if math.Abs(s.DurationSec-4.6) > 1e-9 {
+		t.Errorf("duration = %v, want 4.6", s.DurationSec)
+	}
+	if writers[0].AudioKey != "" {
+		t.Error("MarkVoiced wrote into the screenwriter's slice")
+	}
+}
+
 func TestMarkVoicedRejectsBadSpeech(t *testing.T) {
-	line := Line{Text: "..."}
 	tests := []struct {
 		name    string
 		status  ShotStatus
-		lines   []Line
-		lineSec []float64
+		lines   int
+		audio   []LineAudio
 		tooLong bool
 	}{
-		{"longer than a shot", ShotPlanned, []Line{line}, []float64{MaxShotSec}, true},
-		{"many lines add up", ShotPlanned, []Line{line, line, line}, []float64{7, 7, 6}, true},
-		{"missing duration", ShotPlanned, []Line{line, line}, []float64{2}, false},
-		{"extra duration", ShotPlanned, nil, []float64{2}, false},
-		{"zero-length audio", ShotPlanned, []Line{line}, []float64{0}, false},
-		{"negative length", ShotPlanned, []Line{line}, []float64{-1}, false},
-		{"NaN length", ShotPlanned, []Line{line}, []float64{math.NaN()}, false},
-		{"infinite length", ShotPlanned, []Line{line}, []float64{math.Inf(1)}, false},
-		{"already keyframed", ShotKeyframed, []Line{line}, []float64{2}, false},
+		{"longer than a shot", ShotPlanned, 1, audioOf(MaxShotSec), true},
+		{"many lines add up", ShotPlanned, 3, audioOf(7, 7, 6), true},
+		{"missing audio", ShotPlanned, 2, audioOf(2), false},
+		{"extra audio", ShotPlanned, 0, audioOf(2), false},
+		{"zero-length audio", ShotPlanned, 1, audioOf(0), false},
+		{"negative length", ShotPlanned, 1, audioOf(-1), false},
+		{"NaN length", ShotPlanned, 1, audioOf(math.NaN()), false},
+		{"infinite length", ShotPlanned, 1, audioOf(math.Inf(1)), false},
+		{"no audio key", ShotPlanned, 1, []LineAudio{{DurationSec: 2}}, false},
+		{"already keyframed", ShotKeyframed, 1, audioOf(2), false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			s := Shot{ID: "s1", Tier: TierStillMotion, DurationSec: 4, Dialogue: tc.lines, Status: tc.status}
-			err := s.MarkVoiced(tc.lineSec)
+			s := Shot{ID: "s1", Tier: TierStillMotion, DurationSec: 4, Dialogue: linesOf(tc.lines), Status: tc.status}
+			err := s.MarkVoiced(tc.audio)
 			if !errors.Is(err, ErrInvalid) {
 				t.Fatalf("want ErrInvalid, got %v", err)
 			}
@@ -217,6 +256,74 @@ func TestMarkVoicedRejectsBadSpeech(t *testing.T) {
 			}
 			if s.Status != tc.status || s.DurationSec != 4 {
 				t.Fatalf("a refused MarkVoiced changed the shot: %s, %vs", s.Status, s.DurationSec)
+			}
+			for _, l := range s.Dialogue {
+				if l.AudioKey != "" || l.DurationSec != 0 {
+					t.Fatalf("a refused MarkVoiced timed a line: %+v", l)
+				}
+			}
+		})
+	}
+}
+
+func TestChapterRuntimeAgainstTarget(t *testing.T) {
+	scenes := []Scene{
+		{Shots: []Shot{{DurationSec: 20}, {DurationSec: 25}}},
+		{Shots: []Shot{{DurationSec: 20.5}}},
+	}
+	tests := []struct {
+		target float64
+		over   bool
+	}{
+		{0, false},  // no target
+		{60, false}, // 65.5s is within +10%
+		{59, true},  // 65.5 > 64.9
+		{120, false},
+	}
+	for _, tc := range tests {
+		r := ChapterRuntime(scenes, tc.target)
+		if r.TotalSec != 65.5 || r.TargetSec != tc.target {
+			t.Fatalf("runtime %+v", r)
+		}
+		if got := errors.Is(r.Check(), ErrOverTarget); got != tc.over {
+			t.Errorf("target %v: over = %v, want %v (%v)", tc.target, got, tc.over, r.Check())
+		}
+	}
+}
+
+func TestVoiceCast(t *testing.T) {
+	c := VoiceCast{Narrator: "n", Characters: map[string]string{"c1": "v1"}}
+	if c.Voice("") != "n" || c.Voice("c1") != "v1" || c.Voice("c2") != "" {
+		t.Fatalf("cast lookup: %q %q %q", c.Voice(""), c.Voice("c1"), c.Voice("c2"))
+	}
+}
+
+func TestProjectValidatesCastAndTarget(t *testing.T) {
+	base := Project{
+		ID: "p1", Source: SourceRanobe, Mode: ModeRecap, Rights: RightsOwn,
+		Chapters: []Chapter{{ID: "p1-ch001", Index: 1, Text: "..."}},
+	}
+	tests := []struct {
+		name    string
+		mutate  func(*Project)
+		wantErr bool
+	}{
+		{"defaults", func(*Project) {}, false},
+		{"target and cast", func(p *Project) {
+			p.TargetSec = 60
+			p.Voices = VoiceCast{Narrator: "n", Characters: map[string]string{"c1": "v"}}
+		}, false},
+		{"negative target", func(p *Project) { p.TargetSec = -1 }, true},
+		{"NaN target", func(p *Project) { p.TargetSec = math.NaN() }, true},
+		{"blank voice", func(p *Project) { p.Voices.Characters = map[string]string{"c1": " "} }, true},
+		{"blank character", func(p *Project) { p.Voices.Characters = map[string]string{"": "v"} }, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := base
+			tc.mutate(&p)
+			if err := p.Validate(); (err != nil) != tc.wantErr || (err != nil && !errors.Is(err, ErrInvalid)) {
+				t.Fatalf("wantErr=%v, got %v", tc.wantErr, err)
 			}
 		})
 	}
@@ -254,7 +361,7 @@ func TestTierCapabilities(t *testing.T) {
 }
 
 func TestRejectedShotStartsNewTake(t *testing.T) {
-	s := Shot{ID: "s1", Status: ShotVoiced, Assets: []AssetRef{
+	s := Shot{ID: "s1", Status: ShotVoiced, Dialogue: []Line{{Text: "...", AudioKey: "speech/1", StartSec: 0.25, DurationSec: 2}}, Assets: []AssetRef{
 		{Kind: AssetPanel, Key: "panel/1"}, {Kind: AssetKeyframe, Key: "keyframe/1"}, {Kind: AssetSpeech, Key: "speech/1"},
 	}}
 	if err := s.Transition(ShotRejected); err != nil {
@@ -268,5 +375,8 @@ func TestRejectedShotStartsNewTake(t *testing.T) {
 	}
 	if len(s.Assets) != 1 || s.Assets[0].Kind != AssetPanel {
 		t.Fatalf("retake must keep only source assets, got %+v", s.Assets)
+	}
+	if l := s.Dialogue[0]; l.AudioKey != "" || l.StartSec != 0 || l.DurationSec != 0 || l.Text != "..." {
+		t.Fatalf("retake must drop line timings and keep the text, got %+v", l)
 	}
 }

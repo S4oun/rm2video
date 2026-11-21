@@ -51,11 +51,12 @@ const (
 const (
 	// MaxShotSec is the longest a shot may last.
 	MaxShotSec = 20.0
-	// MinShotSec is the shortest a shot may last, voiced or not: a still
-	// needs time to be read.
+	// MinShotSec is the shortest a voiced shot may last: a one-word line
+	// still needs time for the picture to be read. A shot without lines
+	// keeps the screenwriter's duration.
 	MinShotSec = 1.5
-	// SpeechPadSec is the silence added around a shot's speech, split
-	// between a lead-in before the first line and a tail after the last.
+	// SpeechPadSec is the silence added around a shot's speech: half of it
+	// is a lead-in before the first line, half a tail after the last.
 	SpeechPadSec = 0.5
 	// LineGapSec is the pause between consecutive lines of one shot.
 	LineGapSec = 0.3
@@ -83,6 +84,17 @@ var allowed = map[ShotStatus][]ShotStatus{
 type Line struct {
 	CharacterID string `json:"character_id"` // empty means narrator
 	Text        string `json:"text"`
+	// Set by MarkVoiced: the line's audio and when it plays, in seconds
+	// from the start of the shot. Subtitles and assembly read them.
+	AudioKey    string  `json:"audio_key,omitempty"`
+	StartSec    float64 `json:"start_sec,omitempty"`
+	DurationSec float64 `json:"duration_sec,omitempty"`
+}
+
+// LineAudio is the voiced audio of one line: its asset key and length.
+type LineAudio struct {
+	Key         string
+	DurationSec float64
 }
 
 // Shot is the smallest unit that is generated, reviewed and regenerated.
@@ -90,8 +102,9 @@ type Shot struct {
 	ID      string `json:"id"`
 	SceneID string `json:"scene_id"`
 	Order   int    `json:"order"`
-	// DurationSec is planned by the screenwriter and fixed by MarkVoiced
-	// from the voiced lines before the keyframe and the clip are made.
+	// DurationSec is planned by the screenwriter. For a shot with lines,
+	// MarkVoiced replaces it with the voiced length before the keyframe and
+	// the clip are made.
 	DurationSec float64    `json:"duration_sec"`
 	Tier        RenderTier `json:"tier"`
 	Camera      string     `json:"camera"`
@@ -118,49 +131,49 @@ func (s *Shot) Transition(to ShotStatus) error {
 	return s.move(to)
 }
 
-// MarkVoiced fixes the shot's duration from its voiced lines and moves it
-// from planned to voiced. lineSec holds the length of each line's audio in
-// seconds, in the order of Dialogue.
+// MarkVoiced fixes the shot's timing from its voiced lines and moves it
+// from planned to voiced. audio holds each line's audio, in the order of
+// Dialogue.
 //
-// A voiced shot lasts as long as its speech, plus LineGapSec between lines
-// and SpeechPadSec around them, rounded up to 0.1 s and at least
-// MinShotSec; the planned duration is ignored. A shot without lines keeps
-// the planned duration, raised to MinShotSec. Speech longer than MaxShotSec
-// is ErrSpeechTooLong.
-func (s *Shot) MarkVoiced(lineSec []float64) error {
-	if len(lineSec) != len(s.Dialogue) {
-		return invalidf("shot %s: %d voiced lines for %d lines of dialogue", s.ID, len(lineSec), len(s.Dialogue))
+// The lines play one after another: the first starts SpeechPadSec/2 into
+// the shot, the next LineGapSec after the previous ends. A voiced shot lasts
+// as long as its speech plus the gaps and SpeechPadSec, rounded up to 0.1 s
+// and at least MinShotSec; the planned duration is ignored. A shot without
+// lines keeps the planned duration. Speech longer than MaxShotSec is
+// ErrSpeechTooLong.
+func (s *Shot) MarkVoiced(audio []LineAudio) error {
+	if len(audio) != len(s.Dialogue) {
+		return invalidf("shot %s: %d voiced lines for %d lines of dialogue", s.ID, len(audio), len(s.Dialogue))
 	}
-	d, err := s.voicedDuration(lineSec)
-	if err != nil {
-		return err
+	// A copy: the dialogue slice may be shared with the screenwriter's output.
+	lines := slices.Clone(s.Dialogue)
+	at := SpeechPadSec / 2
+	for i, a := range audio {
+		if a.Key == "" {
+			return invalidf("shot %s: line %d: no audio key", s.ID, i+1)
+		}
+		if !(a.DurationSec > 0) || math.IsInf(a.DurationSec, 1) { // also rejects NaN
+			return invalidf("shot %s: line %d: invalid audio length %v", s.ID, i+1, a.DurationSec)
+		}
+		lines[i].AudioKey, lines[i].StartSec, lines[i].DurationSec = a.Key, at, a.DurationSec
+		at += a.DurationSec + LineGapSec
+	}
+	d := s.DurationSec
+	if len(audio) > 0 {
+		// Rounding keeps durations readable and stable; the epsilon stops
+		// a float error from adding a tenth to an exact value.
+		total := at - LineGapSec + SpeechPadSec/2
+		d = max(math.Ceil(total*10-1e-9)/10, MinShotSec)
+		if d > MaxShotSec {
+			return fmt.Errorf("%w: shot %s: %w: needs %.1fs, a shot lasts at most %.0fs",
+				ErrInvalid, s.ID, ErrSpeechTooLong, d, MaxShotSec)
+		}
 	}
 	if err := s.move(ShotVoiced); err != nil {
 		return err
 	}
-	s.DurationSec = d
+	s.DurationSec, s.Dialogue = d, lines
 	return nil
-}
-
-func (s Shot) voicedDuration(lineSec []float64) (float64, error) {
-	if len(lineSec) == 0 {
-		return max(s.DurationSec, MinShotSec), nil
-	}
-	total := SpeechPadSec + LineGapSec*float64(len(lineSec)-1)
-	for i, sec := range lineSec {
-		if !(sec > 0) || math.IsInf(sec, 1) { // also rejects NaN
-			return 0, invalidf("shot %s: line %d: invalid audio length %v", s.ID, i+1, sec)
-		}
-		total += sec
-	}
-	// Rounding keeps durations readable and stable; the epsilon stops a
-	// float error from adding a tenth to an exact value.
-	d := max(math.Ceil(total*10-1e-9)/10, MinShotSec)
-	if d > MaxShotSec {
-		return 0, fmt.Errorf("%w: shot %s: %w: needs %.1fs, a shot lasts at most %.0fs",
-			ErrInvalid, s.ID, ErrSpeechTooLong, d, MaxShotSec)
-	}
-	return d, nil
 }
 
 // Rendered reports whether every generation step of the shot's tier is
@@ -203,10 +216,15 @@ func (s Shot) canMove(to ShotStatus) bool {
 	return true
 }
 
-// startRetake bumps the take and drops generated assets. Source panels and
-// reference images are inputs, not outputs, so they are kept.
+// startRetake bumps the take and drops generated assets and line timings.
+// Source panels and reference images are inputs, not outputs, so they are
+// kept.
 func (s *Shot) startRetake() {
 	s.Take++
+	s.Dialogue = slices.Clone(s.Dialogue)
+	for i := range s.Dialogue {
+		s.Dialogue[i].AudioKey, s.Dialogue[i].StartSec, s.Dialogue[i].DurationSec = "", 0, 0
+	}
 	kept := s.Assets[:0:0]
 	for _, a := range s.Assets {
 		if a.Kind == AssetPanel || a.Kind == AssetRefImage {

@@ -38,7 +38,10 @@
             "required": ["character_id", "text"],
             "properties": {
               "character_id": { "type": "string", "description": "Empty string means narrator." },
-              "text": { "type": "string", "minLength": 1 }
+              "text": { "type": "string", "minLength": 1 },
+              "audio_key": { "type": "string", "minLength": 1, "description": "Asset key of the voiced line; set once the shot is voiced." },
+              "start_sec": { "type": "number", "minimum": 0, "description": "When the line starts, in seconds from the start of the shot." },
+              "duration_sec": { "type": "number", "exclusiveMinimum": 0, "description": "Length of the line's audio in seconds." }
             }
           }
         },

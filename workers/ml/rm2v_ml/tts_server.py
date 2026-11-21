@@ -1,6 +1,6 @@
 """Local TTS worker: serves Qwen3-TTS over HTTP to the Go adapter.
 
-The Go side (internal/adapters/tts) owns caching, budget and retries; this
+The Go side (internal/adapters/qwentts) owns caching, budget and retries; this
 process only turns one line of text into 16-bit PCM WAV on the GPU. The
 request body is contracts/tts_request.schema.json. See
 docs/adr/0009-local-tts.md.
@@ -24,7 +24,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Protocol
 
-from rm2v_ml.contracts import errors
+from rm2v_ml.contracts import validator
 
 DEFAULT_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
 
@@ -72,6 +72,20 @@ def float_to_pcm16(samples: Iterable[float]) -> bytes:
     if sys.byteorder == "big":
         pcm.byteswap()
     return pcm.tobytes()
+
+
+def request_errors(payload: object) -> list[str]:
+    """Validation errors for a request, without echoing the line's text.
+
+    The text is the user's chapter; it must not travel back in an error
+    that ends up in logs.
+    """
+    out = []
+    for e in sorted(validator("tts_request").iter_errors(payload), key=lambda e: list(e.path)):
+        path = "/".join(map(str, e.absolute_path)) or "<root>"
+        message = f"fails '{e.validator}'" if path == "text" else e.message
+        out.append(f"{path}: {message}")
+    return out
 
 
 def resolve(wanted: str, supported: Iterable[str], what: str) -> str:
@@ -136,9 +150,18 @@ def make_handler(synth: Synth) -> type[BaseHTTPRequestHandler]:
             except ValueError as e:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": f"invalid JSON: {e}"})
                 return
-            problems = errors("tts_request", payload)
+            problems = request_errors(payload)
             if problems:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": "; ".join(problems)})
+                return
+            if payload["model"] != synth.name:
+                self._json(
+                    HTTPStatus.BAD_REQUEST,
+                    {
+                        "error": f"model mismatch: the worker serves {synth.name}, "
+                        f"the request is for {payload['model']}"
+                    },
+                )
                 return
             try:
                 with lock:
@@ -184,6 +207,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args(argv)
 
+    # The schema is read from the repository checkout (`pip install -e`).
+    # Fail now, not on the first request after a minute of model loading.
+    validator("tts_request")
     synth = QwenSynth(args.model, args.device)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(synth))
     print(f"tts: {args.model} on {args.device}, listening on {args.host}:{args.port}", flush=True)

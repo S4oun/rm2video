@@ -17,7 +17,7 @@ func TestSpeechDurationReadsBackWhatSpeakMade(t *testing.T) {
 		{"Да.", 0.3}, // floor: even a short word takes time
 	}
 	for _, tc := range tests {
-		out, err := fake.Speech{}.Speak(context.Background(), ports.SpeechRequest{VoiceID: "v", Text: tc.text})
+		out, err := fake.Speech{}.Speak(context.Background(), ports.SpeechRequest{Voice: "v", Text: tc.text})
 		if err != nil {
 			t.Fatal(err)
 		}

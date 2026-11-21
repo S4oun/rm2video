@@ -28,7 +28,9 @@ type Screenwriter interface {
 	WriteScenes(ctx context.Context, ch domain.Chapter, bible domain.StoryBible, mode domain.AdaptationMode) ([]domain.Scene, error)
 }
 
-// KeyframeRequest asks for one still image of a shot.
+// KeyframeRequest asks for one still image of a shot. Shot.DurationSec and
+// the line timings are zero: a still does not depend on them, and keeping
+// them out of the request keeps them out of the keyframe cache key.
 type KeyframeRequest struct {
 	Shot       domain.Shot
 	Characters []domain.Character // resolved from the bible, with ref images
@@ -64,7 +66,13 @@ type VideoProvider interface {
 
 // SpeechRequest asks for one spoken line.
 type SpeechRequest struct {
-	VoiceID string
+	// Voice is the provider voice the project cast for the speaker
+	// (domain.VoiceCast). Empty means nobody was cast: the adapter uses
+	// its default for Speaker or fails if it has none.
+	Voice string
+	// Speaker is the character id, empty for the narrator. Adapters use it
+	// to pick a stable default voice.
+	Speaker string
 	Text    string
 	Mood    string
 }

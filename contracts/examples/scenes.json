@@ -18,7 +18,7 @@
         "assets": [
           {
             "kind": "keyframe",
-            "key": "keyframe/b1231a5cdd384324b756bd8c1166c254a70541535ea4468efada2e6747225bf5"
+            "key": "keyframe/99e7d8b782743bd6623188a184f4484986a417d938f90f36ba0fec6f1fe37ee8"
           }
         ],
         "cost_usd": 0.04
@@ -40,7 +40,7 @@
         "assets": [
           {
             "kind": "keyframe",
-            "key": "keyframe/c3f96011fc75a18932b7b515a110b4af22ed2051da7395b03be649f9ab00cabc"
+            "key": "keyframe/a241ddf3f0578e6a9e9bfa1a31917d50c2dc7b1645ab077c895edf1606a6f624"
           }
         ],
         "cost_usd": 0.04
@@ -60,7 +60,10 @@
         "dialogue": [
           {
             "character_id": "char-1",
-            "text": "Ты опять опоздала, Аки, — сказал Рен."
+            "text": "Ты опять опоздала, Аки, — сказал Рен.",
+            "audio_key": "speech/df9fd8477e357de918c58ac28ab16f6276b5b87bd3d367eced9fae98029bbbf3",
+            "start_sec": 0.25,
+            "duration_sec": 2.643
           }
         ],
         "status": "keyframed",
@@ -68,11 +71,11 @@
         "assets": [
           {
             "kind": "speech",
-            "key": "speech/857a69481528cf52249ed64044a3caf0618e577a981e99a95298c06cfec51627"
+            "key": "speech/df9fd8477e357de918c58ac28ab16f6276b5b87bd3d367eced9fae98029bbbf3"
           },
           {
             "kind": "keyframe",
-            "key": "keyframe/6f2a3fd2ebb8aec73dc5db03547e1fdbb9432a69b60949717edff21fa5bace18"
+            "key": "keyframe/11860c4f506cbd1a913859745f4e2dd2f5b5701ea64c54369e35053b180b4c0d"
           }
         ],
         "cost_usd": 0.04074
@@ -93,7 +96,7 @@
         "assets": [
           {
             "kind": "keyframe",
-            "key": "keyframe/5843ba0f7a3e1b08fa1c2984b86f659f3a8088a1aaf8cfc3c9b4551ef92580cf"
+            "key": "keyframe/8f62a1d087e082d671653011f3e0092115db5cf6b76e7637ac1cf6c16070f888"
           },
           {
             "kind": "clip",
@@ -125,7 +128,7 @@
         "assets": [
           {
             "kind": "keyframe",
-            "key": "keyframe/3ba75b3edc6ad9c086c53b5f57ada3526ecaa2565bd67e2098c6a4f017fbfd59"
+            "key": "keyframe/98580bfb126254da4d1b4f11933405496547dd5b16c453aefc9fd7020fe9fb14"
           }
         ],
         "cost_usd": 0.04

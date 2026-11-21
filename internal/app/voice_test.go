@@ -2,8 +2,11 @@ package app_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -76,7 +79,7 @@ func TestShotDurationComesFromSpeech(t *testing.T) {
 		{"one line: speech plus padding", 10, []string{lineFourSec}, 4.5},
 		{"two lines: plus the gap, rounded up", 3, []string{lineFourSec, lineShort}, 7.1},
 		{"silent shot keeps the plan", 4, nil, 4},
-		{"silent shot gets the floor", 0.5, nil, domain.MinShotSec},
+		{"short silent shot keeps the plan", 0.5, nil, 0.5},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -106,6 +109,26 @@ func TestShotDurationComesFromSpeech(t *testing.T) {
 				t.Errorf("T2 shot ended in %s", shot.Status)
 			}
 		})
+	}
+}
+
+// Every shot of the chapter is voiced before any is drawn (ADR-0008).
+func TestChapterIsVoicedBeforeAnyKeyframe(t *testing.T) {
+	p := newPipeline(t, t.TempDir())
+	p.Writer = shotsWriter{[]domain.Shot{
+		{ID: "a", DurationSec: 4, Tier: domain.TierStillMotion, Dialogue: narrated(lineShort)},
+		{ID: "b", DurationSec: 4, Dialogue: narrated(lineFourSec)},
+	}}
+	res, err := p.RunChapter(context.Background(), project(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var steps []string
+	for _, e := range res.Ledger.Entries {
+		steps = append(steps, e.ShotID+":"+e.Step)
+	}
+	if got, want := strings.Join(steps, " "), "a:speech b:speech a:keyframe b:keyframe b:animate"; got != want {
+		t.Fatalf("steps ran as %q, want %q", got, want)
 	}
 }
 
@@ -141,9 +164,9 @@ func (s renamedSpeech) Duration(audio []byte) (float64, error) {
 	return sec * s.pace, err
 }
 
-// The duration is part of the clip's cache key: new audio of the same
-// length keeps the clip, audio of another length makes a new one. A rerun
-// with the same audio pays nothing.
+// The duration is part of the clip's cache key, not the keyframe's: new
+// audio of the same length keeps the clip, audio of another length makes a
+// new clip for the same keyframe. A rerun with the same audio pays nothing.
 func TestAnimateKeyFollowsSpeechDuration(t *testing.T) {
 	root := t.TempDir()
 	paid := func(speech ports.SpeechSynth) string {
@@ -173,8 +196,9 @@ func TestAnimateKeyFollowsSpeechDuration(t *testing.T) {
 	if got := paid(renamedSpeech{name: "other-tts", pace: 1}); got != "speech" {
 		t.Errorf("another provider, same length: paid for %q, want only the speech", got)
 	}
-	if got := paid(renamedSpeech{name: "slow-tts", pace: 1.5}); got != "speech keyframe animate" {
-		t.Errorf("another length: paid for %q, want speech and a new keyframe and clip", got)
+	// The keyframe does not depend on the duration and stays cached.
+	if got := paid(renamedSpeech{name: "slow-tts", pace: 1.5}); got != "speech animate" {
+		t.Errorf("another length: paid for %q, want speech and a new clip", got)
 	}
 }
 
@@ -233,6 +257,122 @@ func TestBadSpeechStopsBeforeKeyframe(t *testing.T) {
 			}
 			if n := len(res.Ledger.Entries); n != 1 || res.Ledger.Entries[0].Step != "speech" {
 				t.Errorf("ledger = %+v, want the paid speech only", res.Ledger.Entries)
+			}
+		})
+	}
+}
+
+// The voice is cast in the project and reaches the TTS. A recast with the
+// same length re-voices the shot but keeps its keyframe and clip.
+func TestRecastRevoicesWithoutRedrawing(t *testing.T) {
+	root := t.TempDir()
+	run := func(cast domain.VoiceCast) (app.Result, *recordingSpeech) {
+		t.Helper()
+		p := newPipeline(t, root)
+		speech := &recordingSpeech{}
+		p.Speech = speech
+		p.Writer = shotsWriter{[]domain.Shot{{ID: "sh", DurationSec: 4, Dialogue: []domain.Line{
+			{CharacterID: "char-1", Text: lineFourSec}, {Text: lineShort},
+		}}}}
+		proj := project()
+		proj.Voices = cast
+		res, err := p.RunChapter(context.Background(), proj, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res, speech
+	}
+	_, first := run(domain.VoiceCast{Narrator: "narrator-a", Characters: map[string]string{"char-1": "aki-a"}})
+	if got := strings.Join(first.voices, " "); got != "aki-a narrator-a" {
+		t.Errorf("TTS got voices %q, want the cast", got)
+	}
+	res, _ := run(domain.VoiceCast{Narrator: "narrator-a", Characters: map[string]string{"char-1": "aki-b"}})
+	var paid []string
+	for _, e := range res.Ledger.Entries {
+		if !e.Cached {
+			paid = append(paid, e.Step)
+		}
+	}
+	// Only Аки's line is new; the narrator line, keyframe and clip are cached.
+	if got := strings.Join(paid, " "); got != "speech" || res.Ledger.CacheHits() != 3 {
+		t.Errorf("recast paid for %q with %d cache hits, want only one speech and 3 hits", got, res.Ledger.CacheHits())
+	}
+}
+
+// recordingSpeech is the fake TTS, remembering the voices it was asked for.
+type recordingSpeech struct {
+	fake.Speech
+	voices []string
+}
+
+func (r *recordingSpeech) Speak(ctx context.Context, req ports.SpeechRequest) (ports.Generated, error) {
+	r.voices = append(r.voices, req.Voice)
+	return r.Speech.Speak(ctx, req)
+}
+
+// Line timings are saved with the scenes, for subtitles and assembly.
+func TestLineTimingsAreSaved(t *testing.T) {
+	root := t.TempDir()
+	p := newPipeline(t, root)
+	p.Writer = shotsWriter{[]domain.Shot{{ID: "sh", DurationSec: 4, Tier: domain.TierStillMotion, Dialogue: narrated(lineFourSec, lineShort)}}}
+	if _, err := p.RunChapter(context.Background(), project(), 1); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "projects", "demo", "chapter-001.scenes.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scenes []domain.Scene
+	if err := json.Unmarshal(raw, &scenes); err != nil {
+		t.Fatal(err)
+	}
+	lines := scenes[0].Shots[0].Dialogue
+	if lines[0].StartSec != 0.25 || lines[0].DurationSec != 4 || lines[0].AudioKey == "" {
+		t.Errorf("first line saved as %+v", lines[0])
+	}
+	if want := 0.25 + 4 + domain.LineGapSec; math.Abs(lines[1].StartSec-want) > 1e-9 || lines[1].DurationSec != fake.SpeechSec(lineShort) {
+		t.Errorf("second line saved as %+v, want start %v", lines[1], want)
+	}
+	if _, err := p.Store.Get(context.Background(), lines[1].AudioKey); err != nil {
+		t.Errorf("audio key %q does not open: %v", lines[1].AudioKey, err)
+	}
+}
+
+// A chapter that runs over its target stops after the cheap speech, before
+// any keyframe or clip is paid for.
+func TestChapterOverTargetStopsBeforeKeyframes(t *testing.T) {
+	tests := []struct {
+		name      string
+		target    float64
+		wantOver  bool
+		wantCalls int
+	}{
+		// Both shots share one narrator line, so it is voiced once.
+		{"no target", 0, false, 4},
+		{"fits the target", 60, false, 4},
+		{"over the target", 8, true, 2}, // 4.5s + 7.1s = 11.6s > 8.8s: speech only
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, m := meteredPipeline(t, t.TempDir(), 10)
+			p.Writer = shotsWriter{[]domain.Shot{
+				{ID: "a", DurationSec: 4, Tier: domain.TierStillMotion, Dialogue: narrated(lineFourSec)},
+				{ID: "b", DurationSec: 4, Tier: domain.TierStillMotion, Dialogue: narrated(lineShort, lineFourSec)},
+			}}
+			proj := project()
+			proj.TargetSec = tc.target
+			res, err := p.RunChapter(context.Background(), proj, 1)
+			if got := errors.Is(err, domain.ErrOverTarget); got != tc.wantOver {
+				t.Fatalf("ErrOverTarget: want %v, got %v", tc.wantOver, err)
+			}
+			if !tc.wantOver && err != nil {
+				t.Fatal(err)
+			}
+			if m.calls != tc.wantCalls {
+				t.Errorf("provider calls = %d, want %d", m.calls, tc.wantCalls)
+			}
+			if math.Abs(res.Runtime.TotalSec-11.6) > 1e-9 || res.Runtime.TargetSec != tc.target {
+				t.Errorf("runtime = %+v, want 11.6s against %v", res.Runtime, tc.target)
 			}
 		})
 	}

@@ -63,7 +63,7 @@ func (Analyzer) ExtractBible(_ context.Context, chapters []domain.Chapter, prev 
 		}
 		id := fmt.Sprintf("char-%d", len(out.Characters)+1)
 		out.Characters = append(out.Characters, domain.Character{
-			ID: id, Name: n, Appearance: "TBD: describe " + n, VoiceID: "voice-" + id,
+			ID: id, Name: n, Appearance: "TBD: describe " + n,
 		})
 		known[n] = true
 	}
@@ -202,7 +202,11 @@ func (Speech) EstimateSpeak(_ context.Context, req ports.SpeechRequest) (float64
 
 func (Speech) Speak(_ context.Context, req ports.SpeechRequest) (ports.Generated, error) {
 	sec := SpeechSec(req.Text)
-	data := fmt.Sprintf("%s%s\n%s: %s", speechHeader, strconv.FormatFloat(sec, 'f', 3, 64), req.VoiceID, req.Text)
+	voice := req.Voice
+	if voice == "" {
+		voice = "default:" + req.Speaker
+	}
+	data := fmt.Sprintf("%s%s\n%s: %s", speechHeader, strconv.FormatFloat(sec, 'f', 3, 64), voice, req.Text)
 	return ports.Generated{
 		Data: []byte(data), ContentType: "audio/wav",
 		Provider: "fake-tts", CostUSD: speechCost(req),

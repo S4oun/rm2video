@@ -1,4 +1,5 @@
 {
+  "model": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
   "text": "Рен ждал у ворот, пока фонари не погасли один за другим.",
   "language": "ru",
   "speaker": "Ryan",

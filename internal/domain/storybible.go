@@ -22,14 +22,15 @@ type AssetRef struct {
 	Key  string    `json:"key"`
 }
 
-// Character is a canonical description used by every generation step.
+// Character is a canonical description used by every generation step. Its
+// voice is not here: voices are cast in Project.Voices, so a recast does not
+// change any image or clip cache key.
 type Character struct {
 	ID          string     `json:"id"`
 	Name        string     `json:"name"`
 	Aliases     []string   `json:"aliases,omitempty"`
 	Appearance  string     `json:"appearance"`
 	Personality string     `json:"personality,omitempty"`
-	VoiceID     string     `json:"voice_id,omitempty"`
 	RefImages   []AssetRef `json:"ref_images,omitempty"`
 }
 

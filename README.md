@@ -20,15 +20,19 @@ make demo    # второй прогон: spent_usd = 0, всё из кэша
 
 ```bash
 # локально, Qwen3-TTS на NVIDIA GPU
-pip install -e "workers/ml[tts]"
-python -m rm2v_ml.tts_server --device cuda:0 --port 8090   # из workers/ml
-go run ./cmd/rm2v -in chapter.txt -rights own -tts qwen
+# torch с CUDA ставится до остального, на Windows обычный PyPI даёт сборку только для CPU:
+# https://pytorch.org/get-started/locally/ (например, --index-url https://download.pytorch.org/whl/cu128)
+pip install -e "workers/ml[tts]"     # именно -e: воркер читает схему контракта из рабочей копии
+python -m rm2v_ml.tts_server --device cuda:0 --port 8090
+go run ./cmd/rm2v -in chapter.txt -rights own -tts qwen -voices voices.json
 
-# опционально, ElevenLabs: ключ из окружения, голоса своего аккаунта в файле
-ELEVENLABS_API_KEY=... go run ./cmd/rm2v -in chapter.txt -rights own -tts elevenlabs -tts-voices voices.json
+# опционально, ElevenLabs: ключ из окружения, голос каждому говорящему в voices.json
+ELEVENLABS_API_KEY=... go run ./cmd/rm2v -in chapter.txt -rights own -tts elevenlabs -voices voices.json
 ```
 
-Файл голосов: `{"named": {"narrator": "<voice>", "voice-char-1": "<voice>"}, "pool": ["<voice>", ...]}`. Персонаж без явного голоса получает голос из `pool` по хэшу своего id, одинаковый от запуска к запуску.
+Голоса назначает владелец проекта в `voices.json`: `{"narrator": "<голос>", "characters": {"char-1": "<голос>"}}`. Id персонажей берутся из `story_bible` в `out/projects/<id>/project.json` после первого запуска. Qwen озвучивает неназначенных своими голосами по умолчанию, ElevenLabs требует голос для каждого.
+
+Флаг `-target-sec` (по умолчанию 60) задаёт целевую длину ролика. Если озвученная глава длиннее больше чем на 10%, запуск останавливается до картинок.
 
 ## Структура
 
@@ -42,7 +46,9 @@ internal/
   adapters/
     fake/              офлайн-реализации всех генеративных портов
     fsstore/           хранилище ассетов и проектов на диске
-    tts/               озвучка: локальный Qwen3-TTS-воркер и ElevenLabs
+    qwentts/           озвучка через локальный Qwen3-TTS-воркер
+    elevenlabs/        озвучка через ElevenLabs (опционально)
+    ttskit/            общее для TTS: длина WAV, голоса, ретраи
   archtest/            тест правила зависимостей между слоями
 contracts/             JSON Schema + примеры (Go ⇄ Python ⇄ LLM)
 workers/ml/            Python: TTS-воркер, порядок чтения панелей, валидация контрактов
