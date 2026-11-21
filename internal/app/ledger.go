@@ -1,12 +1,24 @@
 package app
 
-// LedgerEntry records one generation step of one shot.
+// LedgerEntry records one billed provider response, or one cache hit, of a
+// generation step. A step belongs to a shot, or to a whole chapter or
+// project for steps that run before shots exist (LLM calls, character
+// sheets); exactly one of ShotID, ChapterID and ProjectID is set.
 type LedgerEntry struct {
-	ShotID   string  `json:"shot_id"`
-	Step     string  `json:"step"`
-	Provider string  `json:"provider,omitempty"`
-	CostUSD  float64 `json:"cost_usd"`
-	Cached   bool    `json:"cached"`
+	ShotID    string  `json:"shot_id"`
+	ChapterID string  `json:"chapter_id,omitempty"`
+	ProjectID string  `json:"project_id,omitempty"`
+	Step      string  `json:"step"`
+	Provider  string  `json:"provider,omitempty"`
+	CostUSD   float64 `json:"cost_usd"`
+	Cached    bool    `json:"cached"`
+	// Attempt numbers the billed responses of one generation from 1. A
+	// provider that retries internally, like an LLM asked again after an
+	// invalid answer, gets one entry per attempt. 0 on cache hits.
+	Attempt int `json:"attempt,omitempty"`
+	// Rejected marks a response that was paid for but not used: it failed
+	// validation, was refused, or the call failed after it.
+	Rejected bool `json:"rejected,omitempty"`
 }
 
 // Ledger is the per-run cost record. Unit economics are only knowable if
@@ -25,6 +37,32 @@ func (l Ledger) Total() float64 {
 		t += e.CostUSD
 	}
 	return t
+}
+
+// FirstTry counts the generations of the given steps that were made in
+// this run (calls) and those whose first billed response was used (first).
+// For LLM steps that is the share of answers that passed the contract
+// schema on the first try (docs/roadmap.md, phase 0).
+func (l Ledger) FirstTry(steps ...string) (first, calls int) {
+	for _, e := range l.Entries {
+		if e.Cached || e.Attempt != 1 || !contains(steps, e.Step) {
+			continue
+		}
+		calls++
+		if !e.Rejected {
+			first++
+		}
+	}
+	return first, calls
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }
 
 // CacheHits counts steps served from the asset store.
