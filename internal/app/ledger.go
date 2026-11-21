@@ -19,6 +19,9 @@ type LedgerEntry struct {
 	// Rejected marks a response that was paid for but not used: it failed
 	// validation, was refused, or the call failed after it.
 	Rejected bool `json:"rejected,omitempty"`
+	// Estimated marks a cost the provider did not report, e.g. a paid
+	// response that could not be read; CostUSD is then its upper bound.
+	Estimated bool `json:"estimated,omitempty"`
 }
 
 // Ledger is the per-run cost record. Unit economics are only knowable if

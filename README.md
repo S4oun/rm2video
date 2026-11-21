@@ -14,6 +14,24 @@ make demo    # второй прогон: spent_usd = 0, всё из кэша
 
 Нужны Go 1.24+, Python 3.11+, `golangci-lint` v2, `ruff`. Для Python-тестов: `pip install -e "workers/ml[dev]"`.
 
+### Настоящий LLM
+
+По умолчанию Story Bible и сценарий пишут фейки. Claude API включается только флагом, ключ берётся из окружения:
+
+```bash
+export ANTHROPIC_API_KEY=...   # только из окружения, в логи и файлы не попадает
+go run ./cmd/rm2v -in testdata/demo.txt -rights own -llm anthropic -max-usd 3
+```
+
+| Флаг / переменная | Что делает |
+|---|---|
+| `-llm fake\|anthropic` | Кто пишет Bible и сценарий. По умолчанию `fake`: ключ в окружении сам по себе ничего не включает |
+| `-llm-model` | Модель Claude, по умолчанию `claude-opus-5-5`. Модель без цены в адаптере не запустится |
+| `-target-sec` | Целевая длительность ролика по главе в секундах, по умолчанию 60. Уходит сценаристу |
+| `ANTHROPIC_API_KEY` | Ключ Claude API, нужен для `-llm anthropic` |
+
+Главы на русском и английском; ролик получается на языке главы, перевода нет. `-max-usd` резервирует под каждый LLM-вызов худший случай (все попытки, полный `max_tokens`), поэтому нужен запас: около 3 на главу. Списывается реальная сумма, она видна в `spent_usd`. `llm_calls` и `llm_first_try` в итоге запуска показывают, сколько вызовов LLM приняты с первой попытки ([ADR-0008](docs/adr/0008-llm-adapters.md)).
+
 ## Структура
 
 ```
@@ -26,8 +44,9 @@ internal/
   adapters/
     fake/              офлайн-реализации всех генеративных портов
     fsstore/           хранилище ассетов и проектов на диске
+    anthropic/         StoryAnalyzer и Screenwriter на Claude API
   archtest/            тест правила зависимостей между слоями
-contracts/             JSON Schema + примеры (Go ⇄ Python ⇄ LLM)
+contracts/             JSON Schema + примеры (Go ⇄ Python ⇄ LLM), go:embed для Go
 workers/ml/            Python: порядок чтения панелей, валидация контрактов
 docs/
   architecture.md      слои, пайплайн, статусы кадра

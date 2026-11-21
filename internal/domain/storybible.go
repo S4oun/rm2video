@@ -109,3 +109,32 @@ func (b StoryBible) MarshalJSON() ([]byte, error) {
 	}
 	return out, nil
 }
+
+// ValidateExtends checks that b is a valid next version of prev: the
+// version is prev's plus one, and every character and location of prev is
+// still there under the same id, characters under the same name. Ids are
+// referenced by saved scenes and voices, so they must never be dropped or
+// reused for someone else. Aliases and descriptions may change.
+func (b StoryBible) ValidateExtends(prev StoryBible) error {
+	if err := b.Validate(); err != nil {
+		return err
+	}
+	if b.Version != prev.Version+1 {
+		return invalidf("story bible version %d does not follow %d", b.Version, prev.Version)
+	}
+	for _, old := range prev.Characters {
+		c, ok := b.Character(old.ID)
+		if !ok {
+			return invalidf("character %q (%s) from version %d is missing", old.ID, old.Name, prev.Version)
+		}
+		if c.Name != old.Name {
+			return invalidf("character %q was %q, now %q: keep the name, add an alias instead", old.ID, old.Name, c.Name)
+		}
+	}
+	for _, old := range prev.Locations {
+		if !b.HasLocation(old.ID) {
+			return invalidf("location %q (%s) from version %d is missing", old.ID, old.Name, prev.Version)
+		}
+	}
+	return nil
+}

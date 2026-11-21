@@ -5,6 +5,10 @@
 //
 // -rights is required and has no default: the owner of the text states on
 // what basis it may be adapted (docs/adr/0007-project-rights.md).
+//
+// The LLM steps use fakes unless -llm anthropic is given; then the Claude
+// API key is read from the ANTHROPIC_API_KEY environment variable and
+// nowhere else (docs/adr/0008-llm-adapters.md).
 package main
 
 import (
@@ -18,11 +22,13 @@ import (
 	"path/filepath"
 	"strings"
 
+	"rm2video/internal/adapters/anthropic"
 	"rm2video/internal/adapters/fake"
 	"rm2video/internal/adapters/fsstore"
 	"rm2video/internal/app"
 	"rm2video/internal/domain"
 	"rm2video/internal/ingest"
+	"rm2video/internal/ports"
 )
 
 func main() {
@@ -40,6 +46,9 @@ func run() error {
 	style := flag.String("style", "modern seinen anime, clean line art", "visual style prompt")
 	rights := flag.String("rights", "", "required: basis for adapting the source: own | licensed | public_domain")
 	maxUSD := flag.Float64("max-usd", 1, "spending limit for this run in USD; cache hits are free")
+	targetSec := flag.Float64("target-sec", 60, "intended video length of the chapter in seconds, given to the screenwriter")
+	llmProvider := flag.String("llm", "fake", "LLM for the story bible and scenes: fake | anthropic (key from $ANTHROPIC_API_KEY)")
+	llmModel := flag.String("llm-model", anthropic.DefaultModel, "Claude model for -llm anthropic")
 	flag.Parse()
 
 	if *in == "" {
@@ -64,10 +73,14 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
+	analyzer, writer, err := llmSteps(*llmProvider, *llmModel)
+	if err != nil {
+		return err
+	}
 	// Phase 0 wiring: fake providers. Real adapters replace these one by one.
 	p := &app.Pipeline{
-		Analyzer: fake.Analyzer{},
-		Writer:   fake.Screenwriter{},
+		Analyzer: analyzer,
+		Writer:   writer,
 		Images:   fake.Images{},
 		Video:    app.NewVideoRouter(fake.Video{}),
 		Speech:   fake.Speech{},
@@ -75,6 +88,8 @@ func run() error {
 		Repo:     store,
 		Style:    *style,
 		MaxUSD:   *maxUSD,
+
+		TargetSec: *targetSec,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -91,9 +106,13 @@ func run() error {
 		if errors.Is(err, domain.ErrRightsRequired) {
 			fmt.Fprintln(os.Stderr, "rm2v: pass -rights own | licensed | public_domain; nothing was sent to providers")
 		}
+		if errors.Is(err, ports.ErrContentPolicy) {
+			fmt.Fprintln(os.Stderr, "rm2v: the provider declined the content; retrying the same input will not help")
+		}
 		return fmt.Errorf("run chapter %d: %w", *chapter, err)
 	}
 
+	llmFirstTry, llmCalls := res.Ledger.FirstTry(app.StepBible, app.StepScenes)
 	summary := map[string]any{
 		"project":    res.Project.ID,
 		"chapter":    *chapter,
@@ -103,6 +122,11 @@ func run() error {
 		"limit_usd":  *maxUSD,
 		"cache_hits": res.Ledger.CacheHits(),
 		"steps":      len(res.Ledger.Entries),
+		"llm":        *llmProvider,
+		// LLM calls made in this run and how many were accepted on the
+		// first attempt (phase 0 criterion; the ledger has every attempt).
+		"llm_calls":     llmCalls,
+		"llm_first_try": llmFirstTry,
 	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
@@ -110,4 +134,33 @@ func run() error {
 		return fmt.Errorf("write summary: %w", err)
 	}
 	return nil
+}
+
+// llmSteps picks the StoryAnalyzer and Screenwriter. Real LLM calls cost
+// money, so they are opt-in by flag: a key in the environment alone never
+// switches them on.
+func llmSteps(provider, model string) (ports.StoryAnalyzer, ports.Screenwriter, error) {
+	switch provider {
+	case "fake":
+		return fake.Analyzer{}, fake.Screenwriter{}, nil
+	case "anthropic":
+		key := os.Getenv("ANTHROPIC_API_KEY")
+		if key == "" {
+			return nil, nil, errors.New("-llm anthropic needs the ANTHROPIC_API_KEY environment variable")
+		}
+		api, err := anthropic.New(anthropic.Config{APIKey: key, Model: model})
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure Claude API: %w", err)
+		}
+		analyzer, err := anthropic.NewAnalyzer(api)
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure story analyzer: %w", err)
+		}
+		writer, err := anthropic.NewScreenwriter(api)
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure screenwriter: %w", err)
+		}
+		return analyzer, writer, nil
+	}
+	return nil, nil, fmt.Errorf("unknown -llm %q: want fake or anthropic", provider)
 }

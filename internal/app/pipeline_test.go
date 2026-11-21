@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -54,7 +55,7 @@ type spyAnalyzer struct {
 	called *bool
 }
 
-func (a spyAnalyzer) ExtractBible(ctx context.Context, chs []domain.Chapter, prev domain.StoryBible) (domain.StoryBible, error) {
+func (a spyAnalyzer) ExtractBible(ctx context.Context, chs []domain.Chapter, prev domain.StoryBible) (domain.StoryBible, ports.LLMCall, error) {
 	*a.called = true
 	return a.Analyzer.ExtractBible(ctx, chs, prev)
 }
@@ -141,6 +142,24 @@ func TestRunChapterIsIdempotent(t *testing.T) {
 	if res.Ledger.CacheHits() != len(res.Ledger.Entries) {
 		t.Fatalf("want every step cached, got %d of %d", res.Ledger.CacheHits(), len(res.Ledger.Entries))
 	}
+	// The LLM steps are generations too: a rerun must not pay for them.
+	for _, step := range []string{app.StepBible, app.StepScenes} {
+		if !hasChapterStep(res.Ledger, step, "demo-ch001") {
+			t.Errorf("rerun ledger has no %s entry for the chapter: %+v", step, res.Ledger.Entries)
+		}
+	}
+	if _, calls := res.Ledger.FirstTry(app.StepBible, app.StepScenes); calls != 0 {
+		t.Errorf("rerun made %d LLM calls, want 0", calls)
+	}
+}
+
+func hasChapterStep(l app.Ledger, step, chapterID string) bool {
+	for _, e := range l.Entries {
+		if e.Step == step && e.ChapterID == chapterID && e.ShotID == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // The declared basis is stored with the project: a finished run keeps a
@@ -185,12 +204,14 @@ func TestRunChapterFailsWithoutVideoProvider(t *testing.T) {
 	}
 }
 
-type panelWriter struct{}
+type panelWriter struct{ fake.Screenwriter }
 
-func (panelWriter) WriteScenes(_ context.Context, ch domain.Chapter, _ domain.StoryBible, _ domain.AdaptationMode) ([]domain.Scene, error) {
-	return []domain.Scene{{ID: "sc", ChapterID: ch.ID, Shots: []domain.Shot{{
+func (panelWriter) Name() string { return "panel-writer" }
+
+func (panelWriter) WriteScenes(_ context.Context, req ports.ScenesRequest) ([]domain.Scene, ports.LLMCall, error) {
+	return []domain.Scene{{ID: "sc", ChapterID: req.Chapter.ID, Shots: []domain.Shot{{
 		ID: "sh", SceneID: "sc", DurationSec: 3, Tier: domain.TierMotionComic, Status: domain.ShotPlanned,
-	}}}}, nil
+	}}}}, ports.LLMCall{Provider: "panel-writer"}, nil
 }
 
 func TestMotionComicShotNeedsPanel(t *testing.T) {
@@ -202,13 +223,20 @@ func TestMotionComicShotNeedsPanel(t *testing.T) {
 	}
 }
 
-type takeWriter struct{ take int }
+type takeWriter struct {
+	fake.Screenwriter
+	take int
+}
 
-func (w takeWriter) WriteScenes(_ context.Context, ch domain.Chapter, _ domain.StoryBible, _ domain.AdaptationMode) ([]domain.Scene, error) {
-	return []domain.Scene{{ID: "sc", ChapterID: ch.ID, Shots: []domain.Shot{{
+// Name includes the take: the writer's output depends on it, and the name
+// is part of the scenes cache key.
+func (w takeWriter) Name() string { return fmt.Sprintf("take-writer-%d", w.take) }
+
+func (w takeWriter) WriteScenes(_ context.Context, req ports.ScenesRequest) ([]domain.Scene, ports.LLMCall, error) {
+	return []domain.Scene{{ID: "sc", ChapterID: req.Chapter.ID, Shots: []domain.Shot{{
 		ID: "sh", SceneID: "sc", DurationSec: 3, Tier: domain.TierStillMotion,
 		Status: domain.ShotPlanned, Take: w.take,
-	}}}}, nil
+	}}}}, ports.LLMCall{Provider: w.Name()}, nil
 }
 
 // A reviewer rejecting a shot must get a new generation, not the cached one.

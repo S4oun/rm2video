@@ -8,7 +8,8 @@
 flowchart LR
   cmd["cmd/*<br/>composition root"] --> adapters
   cmd --> app
-  adapters["internal/adapters/*<br/>fake, fsstore, (seedance, kling, s3, postgres…)"] --> ports
+  adapters["internal/adapters/*<br/>fake, fsstore, anthropic, (seedance, kling, s3, postgres…)"] --> ports
+  adapters --> contracts["contracts<br/>JSON Schema, go:embed"]
   app["internal/app<br/>use cases, кэш, учёт стоимости, роутинг"] --> ports
   ports["internal/ports<br/>интерфейсы"] --> domain
   app --> domain
@@ -23,7 +24,8 @@ flowchart LR
 | `ports` | Интерфейсы: StoryAnalyzer, Screenwriter, ImageGenerator, VideoProvider, SpeechSynth, AssetStore, ProjectRepository | `domain` |
 | `app` | Pipeline, кэш генераций, Ledger, VideoRouter | `domain`, `ports` |
 | `ingest` | Нарезка ранобе на главы (позже — CBZ/PDF манги) | `domain` |
-| `adapters` | Реализации портов | `domain`, `ports` |
+| `adapters` | Реализации портов | `domain`, `ports`, `contracts` |
+| `contracts` | JSON Schema контрактов, встроенные в Go через `go:embed` ([ADR-0008](adr/0008-llm-adapters.md)) | ничего внутреннего |
 | `cmd` | Сборка зависимостей, CLI/API | всё |
 
 Правило проверяет `internal/archtest`: нарушение ломает `make check`.
@@ -61,6 +63,10 @@ flowchart TD
 - если нет — спрашиваем у провайдера оценку (`Estimate*`) и резервируем её в бюджете запуска. Если резерв не помещается в `Pipeline.MaxUSD`, провайдер не вызывается и запуск останавливается с `ErrBudgetExceeded` ([ADR-0006](adr/0006-run-budget.md));
 - если помещается — генерируем, записываем фактическую стоимость, атомарно сохраняем.
 
+Стоимость записывается на то, к чему относится шаг: на кадр (`shot_id`), на главу (`chapter_id`, шаги LLM `bible` и `scenes`) или на проект (`project_id`, например character sheet). Если провайдер ретраит внутри вызова, каждая оплаченная попытка — отдельная запись Ledger с номером `attempt`. Неиспользованная попытка помечена `rejected`, а попытка, чья стоимость неизвестна и записана по худшему случаю, — `estimated`. Вызов, который упал после оплаченных попыток, всё равно попадает в Ledger и в бюджет ([ADR-0008](adr/0008-llm-adapters.md)).
+
+Шаги LLM проходят через `Pipeline.cached`, как и остальные генерации. В ключ входит `Name()` анализатора или сценариста (провайдер, модель, effort, хеш промпта со схемой), поэтому смена модели или промпта не отдаёт старую Bible. Адаптер проверяет ответ по схеме из `contracts/` и по доменным инвариантам (`StoryBible.ValidateExtends`, `domain.ValidatePlan`) и при ошибке переспрашивает модель с текстом проблемы. Пайплайн повторяет те же доменные проверки после шага. Долю ответов, принятых с первой попытки, считает `Ledger.FirstTry(app.StepBible, app.StepScenes)`.
+
 Лимит действует на один запуск, режима «без лимита» нет. Попадания в кэш бесплатны. Поэтому запуск, остановленный по лимиту, можно повторить с большим лимитом: заплатим только за то, что ещё не сгенерировано.
 
 Отсюда два свойства, на которые опирается продукт: повторный запуск ничего не стоит (тест `TestRunChapterIsIdempotent`), а у каждого цента есть привязка к кадру.
@@ -89,7 +95,7 @@ stateDiagram-v2
 
 | Фаза | Что добавляется | Куда |
 |---|---|---|
-| 0 | Реальные LLM, image и TTS вместо фейков | `internal/adapters/<provider>` |
+| 0 | Реальные image и TTS вместо фейков (LLM уже в `internal/adapters/anthropic`) | `internal/adapters/<provider>` |
 | 0 | Сборка видео через ffmpeg | новый порт `Assembler` + `internal/adapters/ffmpeg` |
 | 1 | Манга: панели, OCR, T0 | `workers/ml` + порт `PanelExtractor` |
 | 2 | I2V-провайдеры, проверка консистентности | `internal/adapters/{seedance,kling,…}`, `workers/ml` |

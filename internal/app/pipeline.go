@@ -4,6 +4,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -36,6 +37,10 @@ type Pipeline struct {
 	Store    ports.AssetStore
 	Repo     ports.ProjectRepository
 	Style    string
+
+	// TargetSec is the intended video length of one chapter in seconds,
+	// passed to the screenwriter (60 in phase 0). Zero means no target.
+	TargetSec float64
 
 	// MaxUSD caps what one RunChapter call may spend on providers. It must
 	// be positive: there is no unlimited mode. Cache hits cost nothing and
@@ -74,8 +79,9 @@ type outcome struct {
 
 // attempt is one billed provider response within a call.
 type attempt struct {
-	costUSD  float64
-	rejected bool // paid for but not used
+	costUSD   float64
+	rejected  bool // paid for but not used
+	estimated bool // the real bill is unknown; costUSD is an upper bound
 }
 
 // single wraps a provider that answers with one response per call.
@@ -83,7 +89,8 @@ func single(out ports.Generated, err error) (outcome, error) { return outcome{Ge
 
 // RunChapter extracts the bible, writes scenes and renders every shot.
 // Running it twice with the same inputs and store generates nothing new:
-// every generation is cached by a content-addressed key.
+// every generation, the LLM steps included, is cached by a
+// content-addressed key.
 //
 // A provider call whose estimate would take the run past MaxUSD is not
 // made; RunChapter returns an error matching ErrBudgetExceeded. If rendering
@@ -113,23 +120,26 @@ func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index in
 		return Result{}, err
 	}
 
-	bible, err := p.Analyzer.ExtractBible(ctx, []domain.Chapter{ch}, proj.Bible)
+	bible, err := p.extractBible(ctx, run, ch, proj.Bible)
 	if err != nil {
-		return Result{}, fmt.Errorf("extract story bible: %w", err)
+		return Result{Ledger: run.ledger}, fmt.Errorf("extract story bible: %w", err)
+	}
+	if err := bible.ValidateExtends(proj.Bible); err != nil {
+		return Result{Ledger: run.ledger}, fmt.Errorf("story analyzer output: %w", err)
 	}
 	proj.Bible = bible
 	if err := proj.Validate(); err != nil {
-		return Result{}, err
+		return Result{Ledger: run.ledger}, err
 	}
 
-	scenes, err := p.Writer.WriteScenes(ctx, ch, proj.Bible, proj.Mode)
+	scenes, err := p.writeScenes(ctx, run, ports.ScenesRequest{
+		Chapter: ch, Bible: proj.Bible, Mode: proj.Mode, TargetSec: p.TargetSec,
+	})
 	if err != nil {
-		return Result{}, fmt.Errorf("write scenes: %w", err)
+		return Result{Ledger: run.ledger}, fmt.Errorf("write scenes: %w", err)
 	}
-	for _, sc := range scenes {
-		if err := sc.Validate(proj.Bible); err != nil {
-			return Result{}, fmt.Errorf("screenwriter output: %w", err)
-		}
+	if err := domain.ValidatePlan(scenes, proj.Bible); err != nil {
+		return Result{Ledger: run.ledger}, fmt.Errorf("screenwriter output: %w", err)
 	}
 
 	for i := range scenes {
@@ -147,6 +157,92 @@ func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index in
 		return Result{Ledger: run.ledger}, fmt.Errorf("save scenes: %w", err)
 	}
 	return Result{Project: proj, Scenes: scenes, Ledger: run.ledger}, nil
+}
+
+// LLM steps of a chapter, as they appear in the ledger.
+const (
+	StepBible  = "bible"
+	StepScenes = "scenes"
+)
+
+// extractBible runs the story analyzer through the cache and the budget.
+// The analyzer's name is part of the key: switching from the fake to a real
+// LLM, or to another model or prompt, must not reuse the old bible.
+func (p *Pipeline) extractBible(ctx context.Context, run *runState, ch domain.Chapter, prev domain.StoryBible) (domain.StoryBible, error) {
+	chapters := []domain.Chapter{ch}
+	keyMaterial := struct {
+		Analyzer string
+		Chapters []domain.Chapter
+		Prev     domain.StoryBible
+	}{p.Analyzer.Name(), chapters, prev}
+	data, _, err := p.cached(ctx, run, forChapter(ch.ID), StepBible, keyMaterial, generation{
+		estimate: func() (float64, error) { return p.Analyzer.EstimateBible(ctx, chapters, prev) },
+		call: func() (outcome, error) {
+			bible, call, err := p.Analyzer.ExtractBible(ctx, chapters, prev)
+			return llmOutcome(bible, call, err)
+		},
+	})
+	if err != nil {
+		return domain.StoryBible{}, err
+	}
+	var bible domain.StoryBible
+	if err := decodeStrict(data, &bible); err != nil {
+		return domain.StoryBible{}, fmt.Errorf("%s: %w", StepBible, err)
+	}
+	return bible, nil
+}
+
+// writeScenes runs the screenwriter through the cache and the budget. The
+// whole request is part of the key: an edited bible or another target
+// length gets a new shot list.
+func (p *Pipeline) writeScenes(ctx context.Context, run *runState, req ports.ScenesRequest) ([]domain.Scene, error) {
+	keyMaterial := struct {
+		Writer  string
+		Request ports.ScenesRequest
+	}{p.Writer.Name(), req}
+	data, _, err := p.cached(ctx, run, forChapter(req.Chapter.ID), StepScenes, keyMaterial, generation{
+		estimate: func() (float64, error) { return p.Writer.EstimateScenes(ctx, req) },
+		call: func() (outcome, error) {
+			scenes, call, err := p.Writer.WriteScenes(ctx, req)
+			return llmOutcome(scenes, call, err)
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	var scenes []domain.Scene
+	if err := decodeStrict(data, &scenes); err != nil {
+		return nil, fmt.Errorf("%s: %w", StepScenes, err)
+	}
+	return scenes, nil
+}
+
+// llmOutcome turns a structured LLM result into a cacheable blob plus its
+// billed attempts. The pipeline decodes the blob on a cache miss too, so a
+// first run and a cached rerun see exactly the same bible and scenes.
+func llmOutcome(v any, call ports.LLMCall, callErr error) (outcome, error) {
+	out := outcome{Generated: ports.Generated{ContentType: "application/json", Provider: call.Provider}}
+	for _, a := range call.Attempts {
+		out.attempts = append(out.attempts, attempt{costUSD: a.CostUSD, rejected: a.Rejected, estimated: a.Estimated})
+	}
+	if callErr != nil {
+		return out, callErr
+	}
+	data, err := json.Marshal(v)
+	if err != nil {
+		return out, fmt.Errorf("encode result: %w", err)
+	}
+	out.Data = data
+	return out, nil
+}
+
+func decodeStrict(data []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("decode cached result: %w", err)
+	}
+	return nil
 }
 
 func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.StoryBible, s *domain.Shot) error {
@@ -243,6 +339,16 @@ func forChapter(id string) costTarget { return costTarget{chapterID: id} }
 // forProject books a project step, such as a character sheet.
 func forProject(id string) costTarget { return costTarget{projectID: id} }
 
+func (t costTarget) String() string {
+	switch {
+	case t.chapterID != "":
+		return "chapter " + t.chapterID
+	case t.projectID != "":
+		return "project " + t.projectID
+	}
+	return "shot " + t.shotID
+}
+
 func (t costTarget) entry(step string) LedgerEntry {
 	return LedgerEntry{ShotID: t.shotID, ChapterID: t.chapterID, ProjectID: t.projectID, Step: step}
 }
@@ -303,7 +409,7 @@ func (p *Pipeline) cached(
 	}
 	if callErr != nil && valid && total == 0 {
 		run.budget.cancel(estimate)
-		return nil, "", fmt.Errorf("%s: generate: %w", step, callErr)
+		return nil, "", fmt.Errorf("%s %s: generate: %w", step, t, callErr)
 	}
 	// The money is spent once the provider answered, so it is recorded
 	// before the store write that may still fail. A bogus reported cost is
@@ -320,11 +426,11 @@ func (p *Pipeline) cached(
 	}
 	for i, a := range attempts {
 		e := t.entry(step)
-		e.Provider, e.CostUSD, e.Attempt, e.Rejected = out.Provider, a.costUSD, i+1, a.rejected
+		e.Provider, e.CostUSD, e.Attempt, e.Rejected, e.Estimated = out.Provider, a.costUSD, i+1, a.rejected, a.estimated
 		run.ledger.Add(e)
 	}
 	if callErr != nil {
-		return nil, "", errors.Join(fmt.Errorf("%s: generate (billed $%.4f): %w", step, total, callErr), costErr)
+		return nil, "", errors.Join(fmt.Errorf("%s %s: generate (billed $%.4f): %w", step, t, total, callErr), costErr)
 	}
 	if costErr != nil {
 		return nil, "", costErr

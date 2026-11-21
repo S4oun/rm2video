@@ -175,3 +175,29 @@ func (s Shot) MarshalJSON() ([]byte, error) {
 	}
 	return b, nil
 }
+
+// ValidatePlan checks a chapter's shot list: at least one scene, every
+// scene valid against the bible, scene and shot ids unique. Ids address
+// shots in the ledger and in review, so a duplicate is ambiguous.
+func ValidatePlan(scenes []Scene, b StoryBible) error {
+	if len(scenes) == 0 {
+		return invalidf("the chapter has no scenes")
+	}
+	seen := map[string]bool{}
+	for _, sc := range scenes {
+		if err := sc.Validate(b); err != nil {
+			return err
+		}
+		if seen[sc.ID] {
+			return invalidf("duplicate id %q in the shot list", sc.ID)
+		}
+		seen[sc.ID] = true
+		for _, s := range sc.Shots {
+			if seen[s.ID] {
+				return invalidf("duplicate id %q in the shot list", s.ID)
+			}
+			seen[s.ID] = true
+		}
+	}
+	return nil
+}
