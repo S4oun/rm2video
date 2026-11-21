@@ -143,7 +143,7 @@ func TestCachedBooksEveryAttempt(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			store := memStore{}
-			p := &Pipeline{Store: store}
+			p := &Pipeline{Store: store, Runs: &memJournal{}}
 			run := newRun(t, 1)
 			shot := &domain.Shot{ID: "sh1"}
 			target := tc.target(shot)
@@ -211,7 +211,7 @@ func TestCachedRefusalNamesTheTarget(t *testing.T) {
 		{forProject("p1"), func(be *BudgetError) bool { return be.ProjectID == "p1" && be.ShotID == "" }, "project p1 step scenes"},
 	}
 	for _, tc := range tests {
-		p := &Pipeline{Store: memStore{}}
+		p := &Pipeline{Store: memStore{}, Runs: &memJournal{}}
 		called := false
 		g := generation{
 			estimate: func() (float64, error) { return 0.5, nil },
@@ -232,7 +232,7 @@ func TestCachedRefusalNamesTheTarget(t *testing.T) {
 // adapter breaks that, the real spend is booked and the next reservation
 // is refused, as for any underestimate (ADR-0006, ADR-0008).
 func TestRetriesBeyondTheEstimateStopTheNextCall(t *testing.T) {
-	p := &Pipeline{Store: memStore{}}
+	p := &Pipeline{Store: memStore{}, Runs: &memJournal{}}
 	run := newRun(t, 0.05)
 	ctx := context.Background()
 	over := generation{
@@ -255,7 +255,7 @@ func TestRetriesBeyondTheEstimateStopTheNextCall(t *testing.T) {
 }
 
 func TestCachedChapterStepIsFreeOnRerun(t *testing.T) {
-	p := &Pipeline{Store: memStore{}}
+	p := &Pipeline{Store: memStore{}, Runs: &memJournal{}}
 	ctx := context.Background()
 	if _, _, err := p.cached(ctx, newRun(t, 1), forChapter("ch1"), "bible", "key", gen(tries(0.02), nil)); err != nil {
 		t.Fatal(err)
