@@ -86,6 +86,11 @@ type runState struct {
 type generation struct {
 	estimate func() (float64, error)
 	call     func() (outcome, error)
+	// check, if set, validates a successful result before it is stored. A
+	// result it rejects is booked like any paid call, all its attempts
+	// rejected, and never cached: a rerun asks the provider again instead
+	// of failing on the same blob forever.
+	check func(data []byte) error
 }
 
 // outcome is what a provider call returned.
@@ -152,6 +157,9 @@ func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index in
 	ch, err := proj.Chapter(index)
 	if err != nil {
 		return Result{}, err
+	}
+	if err := ch.Validate(); err != nil {
+		return Result{}, err // an empty chapter would be billed for nothing
 	}
 	if !(p.TargetSec >= 0) || math.IsInf(p.TargetSec, 1) { // also rejects NaN
 		return Result{}, fmt.Errorf("%w (got %v)", ErrInvalidTarget, p.TargetSec)
@@ -232,6 +240,13 @@ func (p *Pipeline) extractBible(ctx context.Context, run *runState, ch domain.Ch
 			bible, call, err := p.Analyzer.ExtractBible(ctx, chapters, prev)
 			return llmOutcome(bible, call, err)
 		},
+		check: func(data []byte) error {
+			var b domain.StoryBible
+			if err := decodeStrict(data, &b); err != nil {
+				return err
+			}
+			return b.ValidateExtends(prev)
+		},
 	})
 	if err != nil {
 		return domain.StoryBible{}, err
@@ -256,6 +271,13 @@ func (p *Pipeline) writeScenes(ctx context.Context, run *runState, req ports.Sce
 		call: func() (outcome, error) {
 			scenes, call, err := p.Writer.WriteScenes(ctx, req)
 			return llmOutcome(scenes, call, err)
+		},
+		check: func(data []byte) error {
+			var scenes []domain.Scene
+			if err := decodeStrict(data, &scenes); err != nil {
+				return err
+			}
+			return domain.ValidatePlan(scenes, req.Bible)
 		},
 	})
 	if err != nil {
@@ -475,7 +497,13 @@ func (p *Pipeline) cached(
 		}
 		total += a.costUSD
 	}
-	if used := callErr == nil && costErr == nil; used {
+	var checkErr error
+	if callErr == nil && costErr == nil && gen.check != nil {
+		if err := gen.check(out.Data); err != nil {
+			checkErr = fmt.Errorf("%s %s: result rejected, not cached: %w", step, t, err)
+		}
+	}
+	if used := callErr == nil && costErr == nil && checkErr == nil; used {
 		attempts[len(attempts)-1].rejected = false
 	} else {
 		for i := range attempts {
@@ -503,6 +531,9 @@ func (p *Pipeline) cached(
 	}
 	if costErr != nil {
 		return nil, "", errors.Join(costErr, recErr)
+	}
+	if checkErr != nil {
+		return nil, "", errors.Join(checkErr, recErr)
 	}
 	if err := p.Store.Put(ctx, key, out.Data, out.ContentType); err != nil {
 		return nil, "", errors.Join(fmt.Errorf("%s: store: %w", step, err), recErr)

@@ -272,3 +272,44 @@ func TestCachedChapterStepIsFreeOnRerun(t *testing.T) {
 		t.Errorf("a cache hit is not a call, got %d calls", calls)
 	}
 }
+
+// A result that fails the step's check is paid for, booked and on record,
+// but not cached: the next run asks the provider again.
+func TestRejectedResultIsBookedButNotCached(t *testing.T) {
+	errDup := errors.New("duplicate shot id")
+	store, journal := memStore{}, &memJournal{}
+	p := &Pipeline{Store: store, Runs: journal}
+	calls := 0
+	g := gen(tries(0.01, 0.02), nil)
+	call := g.call
+	g.call = func() (outcome, error) { calls++; return call() }
+	g.check = func([]byte) error { return errDup }
+	ctx := context.Background()
+
+	run := newRun(t, 1)
+	_, _, err := p.cached(ctx, run, forChapter("ch1"), "scenes", "key", g)
+	if !errors.Is(err, errDup) || !strings.Contains(err.Error(), "not cached") {
+		t.Fatalf("want the check error, got %v", err)
+	}
+	if len(store) != 0 {
+		t.Fatal("a rejected result reached the store")
+	}
+	if got := run.ledger.Total(); math.Abs(got-0.03) > 1e-12 || math.Abs(run.budget.spent-0.03) > 1e-12 {
+		t.Errorf("booked $%v, spent $%v, want the paid $0.03", got, run.budget.spent)
+	}
+	for _, e := range run.ledger.Entries {
+		if !e.Rejected {
+			t.Errorf("attempt of a rejected result not marked rejected: %+v", e)
+		}
+	}
+	if math.Abs(journal.last.SpentUSD-0.03) > 1e-12 {
+		t.Errorf("journal has $%v, want the paid $0.03 on record before the error", journal.last.SpentUSD)
+	}
+
+	if _, _, err := p.cached(ctx, newRun(t, 1), forChapter("ch1"), "scenes", "key", g); !errors.Is(err, errDup) {
+		t.Fatalf("want the check error again, got %v", err)
+	}
+	if calls != 2 {
+		t.Errorf("provider calls = %d, want 2: a rejected result must not be served from the cache", calls)
+	}
+}
