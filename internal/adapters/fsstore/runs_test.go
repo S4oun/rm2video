@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -162,5 +163,36 @@ func TestRunJournalStaysInsideRoot(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(root), "escape")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a run escaped the store root: %v", err)
+	}
+}
+
+// Runs that start at the same moment get distinct records; none is lost.
+func TestConcurrentStartRunsGetDistinctRecords(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newStore(t)
+	const n = 16
+	ids := make([]string, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ids[i], errs[i] = s.StartRun(ctx, started("demo"))
+		}(i)
+	}
+	wg.Wait()
+	seen := map[string]bool{}
+	for i, id := range ids {
+		if errs[i] != nil {
+			t.Fatalf("start %d: %v", i, errs[i])
+		}
+		if seen[id] {
+			t.Errorf("run id %s given twice", id)
+		}
+		seen[id] = true
+	}
+	if runs := assertRuns(t, s, "demo", nil); len(runs) != n {
+		t.Errorf("want %d records, got %d", n, len(runs))
 	}
 }

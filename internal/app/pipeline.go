@@ -291,11 +291,16 @@ func (p *Pipeline) cached(
 	if costErr != nil {
 		return nil, "", costErr
 	}
+	// The payment reaches the journal before the asset reaches the store.
+	// The other order lets a process killed in between leave a paid asset
+	// that every later run takes from the cache as free. The asset is
+	// stored even if the journal write failed: it is paid for.
+	recErr := p.checkpoint(ctx, run)
 	if err := p.Store.Put(ctx, key, out.Data, out.ContentType); err != nil {
-		return nil, "", fmt.Errorf("%s: store: %w", step, err)
+		return nil, "", errors.Join(fmt.Errorf("%s: store: %w", step, err), recErr)
 	}
-	if err := p.checkpoint(ctx, run); err != nil {
-		return nil, "", fmt.Errorf("%s: %w", step, err)
+	if recErr != nil {
+		return nil, "", fmt.Errorf("%s: %w", step, recErr)
 	}
 	return out.Data, key, nil
 }

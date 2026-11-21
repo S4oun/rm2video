@@ -351,3 +351,102 @@ func TestRunStopsWhenJournalFails(t *testing.T) {
 		})
 	}
 }
+
+// crashingPut is a store that dies while writing an asset.
+type crashingPut struct{ ports.AssetStore }
+
+func (crashingPut) Put(context.Context, string, []byte, string) error { panic("killed while storing") }
+
+// The payment is on disk before the asset: a process killed while storing
+// it must not leave a paid asset that later runs treat as free.
+func TestPaymentIsRecordedBeforeAssetIsStored(t *testing.T) {
+	p, m := meteredPipeline(t, t.TempDir(), 1)
+	p.Store = crashingPut{p.Store}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("want the store panic to propagate")
+			}
+		}()
+		_, _ = p.RunChapter(context.Background(), project(), 1)
+	}()
+	if m.calls != 1 {
+		t.Fatalf("provider calls = %d, want 1", m.calls)
+	}
+	recs := records(t, p)
+	if len(recs) != 1 || recs[0].SpentUSD != fake.KeyframeUSD {
+		t.Fatalf("want the paid keyframe on record, got %+v", recs)
+	}
+	if l := ledgerOf(t, recs[0]); len(l.Entries) != 1 || l.Entries[0].Key == "" {
+		t.Errorf("want one paid entry with its asset key, got %+v", l.Entries)
+	}
+}
+
+// ctxJournal fails writes once ctx is canceled, like a database client.
+type ctxJournal struct{ ports.RunJournal }
+
+func (j ctxJournal) UpdateRun(ctx context.Context, rec ports.RunRecord) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return j.RunJournal.UpdateRun(ctx, rec)
+}
+
+// cancelingImages cancels the run, like Ctrl-C during a provider call.
+type cancelingImages struct {
+	fake.Images
+	m      *meter
+	cancel context.CancelFunc
+}
+
+func (i cancelingImages) Keyframe(ctx context.Context, _ ports.KeyframeRequest) (ports.Generated, error) {
+	i.m.calls++
+	i.cancel()
+	return ports.Generated{}, ctx.Err()
+}
+
+// A run stopped with Ctrl-C still records how it ended, even with a
+// journal that honors the canceled context.
+func TestCanceledRunRecordsOutcome(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p, m := meteredPipeline(t, t.TempDir(), 1)
+	p.Images = cancelingImages{m: m, cancel: cancel}
+	p.Runs = ctxJournal{p.Runs}
+
+	_, err := p.RunChapter(ctx, project(), 1)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("want context.Canceled, got %v", err)
+	}
+	recs := records(t, p)
+	if len(recs) != 1 || recs[0].Outcome != ports.RunCanceled || recs[0].FinishedAt.IsZero() {
+		t.Fatalf("want a finished canceled record, got %+v", recs)
+	}
+}
+
+// A journal record whose ledger cannot be read stops the run before any
+// provider: shot costs computed without it would be wrong.
+func TestUnreadableLedgerStopsTheRun(t *testing.T) {
+	p, m := meteredPipeline(t, t.TempDir(), 1)
+	analyzed := false
+	p.Analyzer = spyAnalyzer{called: &analyzed}
+	bad := ports.RunRecord{
+		ProjectID: project().ID, Chapter: 1, Rights: domain.RightsOwn, MaxUSD: 1,
+		Outcome: ports.RunFailed, Ledger: json.RawMessage(`{"entries":"not a list"}`),
+	}
+	if _, err := p.Runs.StartRun(context.Background(), bad); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := p.RunChapter(context.Background(), project(), 1)
+	var typeErr *json.UnmarshalTypeError
+	if !errors.As(err, &typeErr) {
+		t.Fatalf("want a ledger decode error, got %v", err)
+	}
+	if analyzed || m.calls != 0 {
+		t.Errorf("analyzer called = %v, provider calls = %d", analyzed, m.calls)
+	}
+	if recs := records(t, p); len(recs) != 1 {
+		t.Errorf("want no new record, got %d records", len(recs))
+	}
+}
