@@ -1,10 +1,16 @@
 package fake_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"fmt"
+	"image/png"
+	"math"
 	"testing"
 
 	"rm2video/internal/adapters/fake"
+	"rm2video/internal/domain"
 	"rm2video/internal/ports"
 )
 
@@ -37,4 +43,140 @@ func TestSpeechDurationRejectsForeignAudio(t *testing.T) {
 			t.Errorf("%q: want an error", audio)
 		}
 	}
+}
+
+// TestFakeKeyframeIsPNG decodes the keyframe with the standard library.
+// 1080x1920 is the helper's vertical Full HD frame (9:16).
+func TestFakeKeyframeIsPNG(t *testing.T) {
+	ctx := context.Background()
+	gen := func(id string) ports.Generated {
+		t.Helper()
+		out, err := (fake.Images{}).Keyframe(ctx, ports.KeyframeRequest{Shot: domain.Shot{ID: id}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	out := gen("sc1-sh1")
+	if out.ContentType != "image/png" {
+		t.Errorf("content type %q, want image/png", out.ContentType)
+	}
+	img, err := png.Decode(bytes.NewReader(out.Data))
+	if err != nil {
+		t.Fatalf("decode png: %v", err)
+	}
+	if w, h := img.Bounds().Dx(), img.Bounds().Dy(); w != 1080 || h != 1920 {
+		t.Errorf("frame is %dx%d, want 1080x1920", w, h)
+	}
+	if !bytes.Equal(out.Data, gen("sc1-sh1").Data) {
+		t.Error("same shot id produced different PNG bytes")
+	}
+	if bytes.Equal(out.Data, gen("sc1-sh2").Data) {
+		t.Error("different shot ids produced the same PNG")
+	}
+}
+
+// TestFakeCharacterSheetIsPNG decodes the sheet with the same PNG helper
+// keyframes use, so the dimensions are the helper's 1080x1920 frame.
+func TestFakeCharacterSheetIsPNG(t *testing.T) {
+	out, err := (fake.Images{}).CharacterSheet(context.Background(), ports.CharacterSheetRequest{
+		Appearance: "short dark hair, grey coat",
+		Style:      "anime",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ContentType != "image/png" {
+		t.Errorf("content type %q, want image/png", out.ContentType)
+	}
+	img, err := png.Decode(bytes.NewReader(out.Data))
+	if err != nil {
+		t.Fatalf("decode png: %v", err)
+	}
+	if w, h := img.Bounds().Dx(), img.Bounds().Dy(); w != 1080 || h != 1920 {
+		t.Errorf("frame is %dx%d, want 1080x1920", w, h)
+	}
+}
+
+// TestFakeSpeechIsWAV parses the RIFF/WAVE header and checks that the PCM
+// length matches what Speech.Duration and SpeechSec report, within a sample.
+func TestFakeSpeechIsWAV(t *testing.T) {
+	ctx := context.Background()
+	for _, text := range []string{
+		"Рен ждал у ворот, пока фонари не погасли один за другим.",
+		"Да.",
+	} {
+		t.Run(text, func(t *testing.T) {
+			req := ports.SpeechRequest{Voice: "v", Text: text}
+			out, err := (fake.Speech{}).Speak(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.ContentType != "audio/wav" {
+				t.Errorf("content type %q, want audio/wav", out.ContentType)
+			}
+			parsed, rate, err := pcmWAV(out.Data)
+			if err != nil {
+				t.Fatalf("parse wav: %v", err)
+			}
+			reported, err := (fake.Speech{}).Duration(out.Data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			frame := 1 / float64(rate)
+			if math.Abs(parsed-reported) > frame {
+				t.Errorf("wav length %v, Duration %v, differ by more than one sample (%v)", parsed, reported, frame)
+			}
+			if want := fake.SpeechSec(text); math.Abs(parsed-want) > frame {
+				t.Errorf("wav length %v, SpeechSec %v, differ by more than one sample (%v)", parsed, want, frame)
+			}
+			again, err := (fake.Speech{}).Speak(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(out.Data, again.Data) {
+				t.Error("same request produced different WAV bytes")
+			}
+		})
+	}
+}
+
+// pcmWAV reads a PCM WAVE file and returns its length in seconds and sample rate.
+func pcmWAV(b []byte) (sec float64, sampleRate int, err error) {
+	if len(b) < 12 || string(b[0:4]) != "RIFF" || string(b[8:12]) != "WAVE" {
+		return 0, 0, fmt.Errorf("not a RIFF/WAVE file (%d bytes)", len(b))
+	}
+	var rate uint32
+	var blockAlign, format, bits uint16
+	var sawFmt bool
+	for pos := 12; pos+8 <= len(b); {
+		id := string(b[pos : pos+4])
+		size := int(binary.LittleEndian.Uint32(b[pos+4 : pos+8]))
+		body := pos + 8
+		if body+size > len(b) {
+			return 0, 0, fmt.Errorf("%s chunk overruns the file", id)
+		}
+		switch id {
+		case "fmt ":
+			if size < 16 {
+				return 0, 0, fmt.Errorf("short fmt chunk")
+			}
+			format = binary.LittleEndian.Uint16(b[body:])
+			rate = binary.LittleEndian.Uint32(b[body+4:])
+			blockAlign = binary.LittleEndian.Uint16(b[body+12:])
+			bits = binary.LittleEndian.Uint16(b[body+14:])
+			sawFmt = true
+		case "data":
+			if !sawFmt || format != 1 || bits != 16 || rate == 0 || blockAlign == 0 {
+				return 0, 0, fmt.Errorf("data chunk without 16-bit PCM fmt")
+			}
+			if size == 0 || size%int(blockAlign) != 0 {
+				return 0, 0, fmt.Errorf("data size %d is not a whole number of frames", size)
+			}
+			return float64(size) / float64(uint32(blockAlign)*rate), int(rate), nil
+		}
+		pos = body + size + size%2
+	}
+	return 0, 0, fmt.Errorf("no data chunk")
 }

@@ -4,11 +4,16 @@
 package fake
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"hash/fnv"
+	"image"
+	"image/color"
+	"image/png"
 	"math"
 	"sort"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -196,7 +201,7 @@ func clip(s string, n int) string {
 	return string([]rune(s)[:n]) + "…"
 }
 
-// Images returns placeholder keyframes and character sheets.
+// Images returns deterministic PNG keyframes and character sheets.
 type Images struct{}
 
 func (Images) Name() string { return "fake-image" }
@@ -206,9 +211,18 @@ func (Images) EstimateKeyframe(context.Context, ports.KeyframeRequest) (float64,
 	return KeyframeUSD, nil
 }
 
+// Keyframe writes a deterministic PNG, 1080 by 1920. That is vertical Full
+// HD, 9:16. The project stores the aspect, not a pixel size; 1080x1920 is
+// the vertical master ffmpeg can consume without a resize. The same shot id
+// always yields the same bytes, so a later step that hashes the keyframe
+// stays cached.
 func (Images) Keyframe(_ context.Context, req ports.KeyframeRequest) (ports.Generated, error) {
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, keyframeImage(req.Shot.ID)); err != nil {
+		return ports.Generated{}, fmt.Errorf("fake-image: encode keyframe: %w", err)
+	}
 	return ports.Generated{
-		Data: []byte("FAKE-KEYFRAME " + req.Shot.ID), ContentType: "image/png",
+		Data: buf.Bytes(), ContentType: "image/png",
 		Provider: "fake-image", CostUSD: KeyframeUSD,
 	}, nil
 }
@@ -219,10 +233,37 @@ func (Images) EstimateCharacterSheet(context.Context, ports.CharacterSheetReques
 }
 
 func (Images) CharacterSheet(_ context.Context, req ports.CharacterSheetRequest) (ports.Generated, error) {
+	var buf bytes.Buffer
+	// Style and appearance are the fields the port says change the picture.
+	if err := png.Encode(&buf, keyframeImage(req.Style+"\n"+req.Appearance)); err != nil {
+		return ports.Generated{}, fmt.Errorf("fake-image: encode character sheet: %w", err)
+	}
 	return ports.Generated{
-		Data: []byte("FAKE-SHEET " + req.Appearance), ContentType: "image/png",
+		Data: buf.Bytes(), ContentType: "image/png",
 		Provider: "fake-image", CostUSD: CharacterSheetUSD,
 	}, nil
+}
+
+// keyframeWidth and keyframeHeight are the vertical 9:16 frame.
+const (
+	keyframeWidth  = 1080
+	keyframeHeight = 1920
+)
+
+// keyframeImage is one flat color chosen from shotID. A paletted image keeps
+// the two million pixels at index 0, so the PNG stays small and encoding
+// does not recolor them. The same id is the same color, hence the same bytes.
+func keyframeImage(shotID string) *image.Paletted {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(shotID))
+	sum := h.Sum64()
+	c := color.NRGBA{
+		R: uint8(sum),
+		G: uint8(sum >> 8),
+		B: uint8(sum >> 16),
+		A: 0xff,
+	}
+	return image.NewPaletted(image.Rect(0, 0, keyframeWidth, keyframeHeight), color.Palette{c})
 }
 
 // Video is a fake image-to-video provider for T2 and T3.
@@ -250,15 +291,20 @@ func videoCost(req ports.AnimateRequest) float64 { return VideoUSDPerSec * req.S
 // Russian narration.
 const SpeechCharsPerSec = 14.0
 
-// speechHeader starts every fake audio blob; the length in seconds follows.
-const speechHeader = "FAKE-SPEECH "
+// speechSampleRate is 24 kHz, the same rate the cloud TTS adapters wrap
+// (elevenlabs pcm_24000). It divides a millisecond into 24 frames, so a
+// duration rounded to a millisecond is an exact frame count.
+const speechSampleRate = 24000
 
-// Speech is a fake TTS. Its "audio" is text that carries a plausible length
-// derived from the line, so the pipeline's timing math runs on real
-// numbers.
+// speechProvider is part of the speech cache key. v2 is 16-bit PCM WAV;
+// v1 was a text blob, which no longer decodes, and must not be served.
+const speechProvider = "fake-tts/v2"
+
+// Speech is a fake TTS. It writes silent PCM WAV whose length is SpeechSec,
+// so the pipeline's timing math runs on audio a later ffmpeg step can read.
 type Speech struct{}
 
-func (Speech) Name() string { return "fake-tts" }
+func (Speech) Name() string { return speechProvider }
 
 // EstimateSpeak is exact: the fake bills per character of the line.
 func (Speech) EstimateSpeak(_ context.Context, req ports.SpeechRequest) (float64, error) {
@@ -266,30 +312,90 @@ func (Speech) EstimateSpeak(_ context.Context, req ports.SpeechRequest) (float64
 }
 
 func (Speech) Speak(_ context.Context, req ports.SpeechRequest) (ports.Generated, error) {
-	sec := SpeechSec(req.Text)
-	voice := req.Voice
-	if voice == "" {
-		voice = "default:" + req.Speaker
-	}
-	data := fmt.Sprintf("%s%s\n%s: %s", speechHeader, strconv.FormatFloat(sec, 'f', 3, 64), voice, req.Text)
+	frames := speechFrames(SpeechSec(req.Text))
+	pcm := make([]byte, frames*2) // 16-bit mono silence
 	return ports.Generated{
-		Data: []byte(data), ContentType: "audio/wav",
-		Provider: "fake-tts", CostUSD: speechCost(req),
+		Data: encodePCM(pcm, speechSampleRate), ContentType: "audio/wav",
+		Provider: speechProvider, CostUSD: speechCost(req),
 	}, nil
 }
 
-// Duration reads the length back from the blob Speak made.
+// Duration reads the length back from the WAV Speak made.
 func (Speech) Duration(audio []byte) (float64, error) {
-	head, _, ok := strings.Cut(string(audio), "\n")
-	num, found := strings.CutPrefix(head, speechHeader)
-	if !ok || !found {
-		return 0, fmt.Errorf("fake-tts: not fake speech audio (%d bytes)", len(audio))
-	}
-	sec, err := strconv.ParseFloat(num, 64)
+	sec, err := wavDuration(audio)
 	if err != nil {
-		return 0, fmt.Errorf("fake-tts: audio length: %w", err)
+		return 0, fmt.Errorf("%s: %w", speechProvider, err)
 	}
 	return sec, nil
+}
+
+// speechFrames is the number of PCM frames in sec. SpeechSec is already
+// rounded to a millisecond, and speechSampleRate is a multiple of 1000, so
+// this is exact.
+func speechFrames(sec float64) int {
+	ms := int(math.Round(sec * 1000))
+	return ms * speechSampleRate / 1000
+}
+
+// encodePCM wraps little-endian 16-bit mono PCM in a canonical WAV header.
+func encodePCM(pcm []byte, sampleRate int) []byte {
+	const channels, bits = 1, 16
+	blockAlign := channels * bits / 8
+	out := make([]byte, 44+len(pcm))
+	copy(out, "RIFF")
+	binary.LittleEndian.PutUint32(out[4:], uint32(36+len(pcm)))
+	copy(out[8:], "WAVEfmt ")
+	binary.LittleEndian.PutUint32(out[16:], 16) // fmt chunk size
+	binary.LittleEndian.PutUint16(out[20:], 1)  // PCM
+	binary.LittleEndian.PutUint16(out[22:], channels)
+	binary.LittleEndian.PutUint32(out[24:], uint32(sampleRate))
+	binary.LittleEndian.PutUint32(out[28:], uint32(sampleRate*blockAlign))
+	binary.LittleEndian.PutUint16(out[32:], uint16(blockAlign))
+	binary.LittleEndian.PutUint16(out[34:], bits)
+	copy(out[36:], "data")
+	binary.LittleEndian.PutUint32(out[40:], uint32(len(pcm)))
+	copy(out[44:], pcm)
+	return out
+}
+
+// wavDuration returns the length in seconds of a PCM WAV file.
+func wavDuration(audio []byte) (float64, error) {
+	if len(audio) < 12 || string(audio[0:4]) != "RIFF" || string(audio[8:12]) != "WAVE" {
+		return 0, fmt.Errorf("not a PCM WAV file (%d bytes)", len(audio))
+	}
+	var rate uint32
+	var blockAlign uint16
+	var sawFmt bool
+	for pos := 12; pos+8 <= len(audio); {
+		id := string(audio[pos : pos+4])
+		size := int(binary.LittleEndian.Uint32(audio[pos+4 : pos+8]))
+		body := pos + 8
+		if body+size > len(audio) {
+			return 0, fmt.Errorf("%s chunk overruns the file", id)
+		}
+		switch id {
+		case "fmt ":
+			if size < 16 {
+				return 0, fmt.Errorf("short fmt chunk")
+			}
+			if format := binary.LittleEndian.Uint16(audio[body:]); format != 1 {
+				return 0, fmt.Errorf("audio format %d is not PCM", format)
+			}
+			rate = binary.LittleEndian.Uint32(audio[body+4:])
+			blockAlign = binary.LittleEndian.Uint16(audio[body+12:])
+			sawFmt = true
+		case "data":
+			if !sawFmt || rate == 0 || blockAlign == 0 {
+				return 0, fmt.Errorf("data chunk before a valid fmt chunk")
+			}
+			if size == 0 || size%int(blockAlign) != 0 {
+				return 0, fmt.Errorf("%d data bytes is not a whole number of %d-byte frames", size, blockAlign)
+			}
+			return float64(size) / float64(rate*uint32(blockAlign)), nil
+		}
+		pos = body + size + size%2 // chunks are word-aligned
+	}
+	return 0, fmt.Errorf("no data chunk")
 }
 
 // SpeechSec is how long the fake TTS speaks text, to the millisecond.
