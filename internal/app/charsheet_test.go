@@ -131,8 +131,14 @@ func TestKeyframeGetsReferencesOfItsCharacters(t *testing.T) {
 		}
 		for i, ref := range req.References {
 			id := req.Shot.Characters[i]
-			if ref.CharacterID != id || !bytes.Equal(ref.Data, []byte("FAKE-SHEET "+appearance[id])) {
-				t.Errorf("shot %s reference %d = %s %q, want the sheet of %s", req.Shot.ID, i, ref.CharacterID, ref.Data, id)
+			sheet, err := (fake.Images{}).CharacterSheet(context.Background(), ports.CharacterSheetRequest{
+				Appearance: appearance[id], Style: p.Style,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ref.CharacterID != id || !bytes.Equal(ref.Data, sheet.Data) {
+				t.Errorf("shot %s reference %d = %s, want the sheet of %s", req.Shot.ID, i, ref.CharacterID, id)
 			}
 			if len(req.Characters[i].RefImages) != 1 {
 				t.Errorf("shot %s: character %s carries no ref image", req.Shot.ID, id)

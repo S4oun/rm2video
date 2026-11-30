@@ -201,7 +201,7 @@ func clip(s string, n int) string {
 	return string([]rune(s)[:n]) + "…"
 }
 
-// Images returns a deterministic PNG keyframe and a character sheet.
+// Images returns deterministic PNG keyframes and character sheets.
 type Images struct{}
 
 func (Images) Name() string { return "fake-image" }
@@ -233,8 +233,13 @@ func (Images) EstimateCharacterSheet(context.Context, ports.CharacterSheetReques
 }
 
 func (Images) CharacterSheet(_ context.Context, req ports.CharacterSheetRequest) (ports.Generated, error) {
+	var buf bytes.Buffer
+	// Style and appearance are the fields the port says change the picture.
+	if err := png.Encode(&buf, keyframeImage(req.Style+"\n"+req.Appearance)); err != nil {
+		return ports.Generated{}, fmt.Errorf("fake-image: encode character sheet: %w", err)
+	}
 	return ports.Generated{
-		Data: []byte("FAKE-SHEET " + req.Appearance), ContentType: "image/png",
+		Data: buf.Bytes(), ContentType: "image/png",
 		Provider: "fake-image", CostUSD: CharacterSheetUSD,
 	}, nil
 }

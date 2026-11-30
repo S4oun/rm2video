@@ -45,8 +45,8 @@ func TestSpeechDurationRejectsForeignAudio(t *testing.T) {
 	}
 }
 
-// TestFakeKeyframeIsPNG decodes the placeholder with the standard library.
-// 1080x1920 is vertical Full HD (9:16); the repo has no frame-size field yet.
+// TestFakeKeyframeIsPNG decodes the keyframe with the standard library.
+// 1080x1920 is the helper's vertical Full HD frame (9:16).
 func TestFakeKeyframeIsPNG(t *testing.T) {
 	ctx := context.Background()
 	gen := func(id string) ports.Generated {
@@ -74,6 +74,28 @@ func TestFakeKeyframeIsPNG(t *testing.T) {
 	}
 	if bytes.Equal(out.Data, gen("sc1-sh2").Data) {
 		t.Error("different shot ids produced the same PNG")
+	}
+}
+
+// TestFakeCharacterSheetIsPNG decodes the sheet with the same PNG helper
+// keyframes use, so the dimensions are the helper's 1080x1920 frame.
+func TestFakeCharacterSheetIsPNG(t *testing.T) {
+	out, err := (fake.Images{}).CharacterSheet(context.Background(), ports.CharacterSheetRequest{
+		Appearance: "short dark hair, grey coat",
+		Style:      "anime",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ContentType != "image/png" {
+		t.Errorf("content type %q, want image/png", out.ContentType)
+	}
+	img, err := png.Decode(bytes.NewReader(out.Data))
+	if err != nil {
+		t.Fatalf("decode png: %v", err)
+	}
+	if w, h := img.Bounds().Dx(), img.Bounds().Dy(); w != 1080 || h != 1920 {
+		t.Errorf("frame is %dx%d, want 1080x1920", w, h)
 	}
 }
 
