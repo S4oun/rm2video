@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 
 	"rm2video/internal/domain"
 	"rm2video/internal/ports"
@@ -82,6 +83,9 @@ type runState struct {
 	record ports.RunRecord // as written when the run started
 	// paidBefore is what earlier runs of the chapter paid, by asset key.
 	paidBefore map[string]float64
+	// refs holds reference images by asset key, loaded once per run.
+	refs   map[string][]byte
+	aspect domain.AspectRatio // the project's frame format
 }
 
 // generation is one provider call: what it is expected to cost and how to
@@ -194,20 +198,23 @@ func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index in
 func (p *Pipeline) runChapter(
 	ctx context.Context, run *runState, proj domain.Project, ch domain.Chapter, index int,
 ) (Result, error) {
-	bible, err := p.extractBible(ctx, run, ch, proj.Bible)
+	run.refs, run.aspect = map[string][]byte{}, proj.Aspect
+	// The LLM steps never see reference images: a redrawn sheet must not
+	// invalidate the bible and scenes of the next chapter (ADR-0014).
+	bible, err := p.extractBible(ctx, run, ch, proj.Bible.WithoutRefImages())
 	if err != nil {
 		return Result{Ledger: run.ledger}, fmt.Errorf("extract story bible: %w", err)
 	}
 	if err := bible.ValidateExtends(proj.Bible); err != nil {
 		return Result{Ledger: run.ledger}, fmt.Errorf("story analyzer output: %w", err)
 	}
-	proj.Bible = bible
+	proj.Bible = bible.KeepRefImages(proj.Bible)
 	if err := proj.Validate(); err != nil {
 		return Result{Ledger: run.ledger}, err
 	}
 
 	scenes, err := p.writeScenes(ctx, run, ports.ScenesRequest{
-		Chapter: ch, Bible: proj.Bible, Mode: proj.Mode, TargetSec: p.TargetSec,
+		Chapter: ch, Bible: proj.Bible.WithoutRefImages(), Mode: proj.Mode, TargetSec: p.TargetSec,
 	})
 	if err != nil {
 		return Result{Ledger: run.ledger}, fmt.Errorf("write scenes: %w", err)
@@ -231,6 +238,11 @@ func (p *Pipeline) runChapter(
 		// Like any stopped run, nothing is saved (docs/adr/0013-run-journal.md);
 		// the script and the speech stay in the cache for a rerun with
 		// AcceptLength.
+		return Result{Ledger: run.ledger, Runtime: runtime}, err
+	}
+	// Sheets are a project step: after the chapter passed the length check,
+	// before the first keyframe that uses them (docs/adr/0014-character-sheets-local-images.md).
+	if err := p.characterSheets(ctx, run, proj.ID, &proj.Bible, scenes); err != nil {
 		return Result{Ledger: run.ledger, Runtime: runtime}, err
 	}
 	for i := range scenes {
@@ -371,12 +383,34 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 		keyframe = data
 	} else {
 		chars := make([]domain.Character, 0, len(s.Characters))
+		var refs []ports.RefImage
+		var refSums []string
 		for _, id := range s.Characters {
 			c, _ := bible.Character(id) // existence checked by Shot.Validate
 			chars = append(chars, c)
+			for _, ref := range c.RefImages {
+				data, err := p.refImage(ctx, run, ref.Key)
+				if err != nil {
+					return fmt.Errorf("reference image %s of character %s: %w", ref.Key, c.ID, err)
+				}
+				refs = append(refs, ports.RefImage{CharacterID: c.ID, Data: data})
+				refSums = append(refSums, sum(data))
+			}
 		}
-		req := ports.KeyframeRequest{Shot: keyframeFingerprint(fp), Characters: chars, Style: p.Style}
-		data, key, err := p.cached(ctx, run, forShot(s), "keyframe", req, generation{
+		req := ports.KeyframeRequest{
+			Shot: keyframeFingerprint(fp), Characters: chars, Style: p.Style, Aspect: run.aspect, References: refs,
+		}
+		// The reference bytes are keyed by their hash: a sheet or a user
+		// reference that changes must change the keyframe.
+		keyMaterial := struct {
+			Provider   string
+			Shot       domain.Shot
+			Characters []domain.Character
+			Style      string
+			Aspect     domain.AspectRatio
+			References []string
+		}{p.Images.Name(), req.Shot, chars, p.Style, run.aspect, refSums}
+		data, key, err := p.cached(ctx, run, forShot(s), StepKeyframe, keyMaterial, generation{
 			estimate: func() (float64, error) { return p.Images.EstimateKeyframe(ctx, req) },
 			call:     func() (outcome, error) { return single(p.Images.Keyframe(ctx, req)) },
 		})
@@ -412,6 +446,91 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 	}
 	s.Assets = append(s.Assets, domain.AssetRef{Kind: domain.AssetClip, Key: key})
 	return s.Transition(domain.ShotAnimated)
+}
+
+// Image steps, as they appear in the ledger.
+const (
+	StepCharacterSheet = "charsheet"
+	StepKeyframe       = "keyframe"
+)
+
+// characterSheets gives every character that appears in a keyframe of this
+// chapter a generated reference sheet, so its looks hold from shot to shot.
+// The sheet is drawn from Appearance and the project style, stored as a
+// ref_image asset and listed in Character.RefImages; renderShot then passes
+// it to every keyframe of that character. A sheet belongs to the project,
+// not to a shot: it is booked with forProject and never in Shot.CostUSD.
+//
+// A sheet the pipeline generated earlier is replaced by the one for the
+// current appearance and style (a cache hit if neither changed). A character
+// with reference images the user supplied gets no sheet: those references
+// win. A character without an appearance gets none either: there is nothing
+// to draw from.
+func (p *Pipeline) characterSheets(
+	ctx context.Context, run *runState, projectID string, bible *domain.StoryBible, scenes []domain.Scene,
+) error {
+	needed := map[string]bool{}
+	for _, sc := range scenes {
+		for _, s := range sc.Shots {
+			if !s.Tier.NeedsKeyframe() {
+				continue
+			}
+			for _, id := range s.Characters {
+				needed[id] = true
+			}
+		}
+	}
+	for i := range bible.Characters {
+		c := &bible.Characters[i]
+		if !needed[c.ID] {
+			continue
+		}
+		var supplied []domain.AssetRef
+		for _, ref := range c.RefImages {
+			if !isGeneratedSheet(ref) {
+				supplied = append(supplied, ref)
+			}
+		}
+		if len(supplied) > 0 || strings.TrimSpace(c.Appearance) == "" {
+			c.RefImages = supplied
+			continue
+		}
+		req := ports.CharacterSheetRequest{Appearance: c.Appearance, Style: p.Style}
+		keyMaterial := struct {
+			Provider string
+			Request  ports.CharacterSheetRequest
+		}{p.Images.Name(), req}
+		data, key, err := p.cached(ctx, run, forProject(projectID), StepCharacterSheet, keyMaterial, generation{
+			estimate: func() (float64, error) { return p.Images.EstimateCharacterSheet(ctx, req) },
+			call:     func() (outcome, error) { return single(p.Images.CharacterSheet(ctx, req)) },
+		})
+		if err != nil {
+			return fmt.Errorf("character sheet for %s: %w", c.ID, err)
+		}
+		run.refs[key] = data
+		c.RefImages = []domain.AssetRef{{Kind: domain.AssetRefImage, Key: key}}
+	}
+	return nil
+}
+
+// isGeneratedSheet reports whether ref is a sheet made by characterSheets
+// rather than a reference the user supplied.
+func isGeneratedSheet(ref domain.AssetRef) bool {
+	return ref.Kind == domain.AssetRefImage && strings.HasPrefix(ref.Key, StepCharacterSheet+"/")
+}
+
+// refImage returns the bytes of a reference image, reading the store at
+// most once per key and run.
+func (p *Pipeline) refImage(ctx context.Context, run *runState, key string) ([]byte, error) {
+	if data, ok := run.refs[key]; ok {
+		return data, nil
+	}
+	data, err := p.Store.Get(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("load: %w", err)
+	}
+	run.refs[key] = data
+	return data, nil
 }
 
 // voice speaks every line of the shot in the voice the project cast and

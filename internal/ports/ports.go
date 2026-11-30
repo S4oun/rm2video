@@ -80,6 +80,13 @@ type Screenwriter interface {
 	WriteScenes(ctx context.Context, req ScenesRequest) ([]domain.Scene, LLMCall, error)
 }
 
+// RefImage is the content of one reference picture. The pipeline loads it
+// from the asset store, so adapters never read the store themselves.
+type RefImage struct {
+	CharacterID string
+	Data        []byte
+}
+
 // KeyframeRequest asks for one still image of a shot. Shot.DurationSec and
 // the line timings are zero: a still does not depend on them, and keeping
 // them out of the request keeps them out of the keyframe cache key.
@@ -87,17 +94,37 @@ type KeyframeRequest struct {
 	Shot       domain.Shot
 	Characters []domain.Character // resolved from the bible, with ref images
 	Style      string
+	Aspect     domain.AspectRatio // frame format of the project
+	// References holds the bytes of every Characters[i].RefImages, in the
+	// order of Characters and then of RefImages.
+	References []RefImage
+}
+
+// CharacterSheetRequest asks for a reference sheet of one character: the
+// same person from several angles on a plain background, used later as a
+// reference for every keyframe the character appears in. Only fields that
+// change the picture belong here: they form the cache key.
+type CharacterSheetRequest struct {
+	Appearance string
+	Style      string
 }
 
 // ImageGenerator produces keyframes and character sheets.
 //
+// Name identifies the provider and model; it is part of every image cache
+// key, so switching models never serves another model's picture.
+//
 // Every generative port pairs a call with an Estimate* method. The pipeline
 // asks for the estimate before the call and refuses to spend past the run
 // budget (docs/adr/0006-run-budget.md). An estimate must not be lower than
-// what the call will be billed: an underestimate lets a run overspend.
+// what the call will be billed, every internal retry included: an
+// underestimate lets a run overspend.
 type ImageGenerator interface {
+	Name() string
 	EstimateKeyframe(ctx context.Context, req KeyframeRequest) (float64, error)
 	Keyframe(ctx context.Context, req KeyframeRequest) (Generated, error)
+	EstimateCharacterSheet(ctx context.Context, req CharacterSheetRequest) (float64, error)
+	CharacterSheet(ctx context.Context, req CharacterSheetRequest) (Generated, error)
 }
 
 // AnimateRequest asks an image-to-video model to animate a keyframe.

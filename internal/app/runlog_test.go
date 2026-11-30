@@ -202,12 +202,16 @@ func TestCrashedRunKeepsWhatItPaid(t *testing.T) {
 	}
 	l := ledgerOf(t, rec)
 	// The free fake LLM steps come first and are on record too; the paid
-	// render calls are the speech of the chapter (ADR-0009) and the two
-	// keyframes before the crash.
+	// render calls are the speech of the chapter (ADR-0009), the two
+	// character sheets, a project step (ADR-0014), and the two keyframes
+	// before the crash.
 	if paid := paidShotEntries(l); paid != 3 {
 		t.Errorf("want the speech and 2 keyframes paid before the crash on disk, got %d paid shot entries", paid)
 	}
-	if want := 2*fake.KeyframeUSD + stepSpend(l, "speech"); math.Abs(rec.SpentUSD-want) > 1e-9 || math.Abs(l.Total()-want) > 1e-9 {
+	if got := stepSpend(l, "charsheet"); got != 2*fake.CharacterSheetUSD {
+		t.Errorf("want both character sheets on record, got $%.4f", got)
+	}
+	if want := 2*fake.KeyframeUSD + 2*fake.CharacterSheetUSD + stepSpend(l, "speech"); math.Abs(rec.SpentUSD-want) > 1e-9 || math.Abs(l.Total()-want) > 1e-9 {
 		t.Errorf("record spent $%.4f, ledger $%.4f, want $%.4f", rec.SpentUSD, l.Total(), want)
 	}
 }
@@ -272,8 +276,9 @@ func TestShotCostsSurviveReruns(t *testing.T) {
 	for _, c := range want {
 		total += c
 	}
-	if math.Abs(total-full.Ledger.Total()) > 1e-9 {
-		t.Fatalf("shot costs add up to $%.6f, the run paid $%.6f", total, full.Ledger.Total())
+	// Character sheets are a project step and belong to no shot (ADR-0014).
+	if shots := full.Ledger.Total() - stepSpend(full.Ledger, "charsheet"); math.Abs(total-shots) > 1e-9 {
+		t.Fatalf("shot costs add up to $%.6f, the run paid $%.6f for shots", total, shots)
 	}
 
 	tests := []struct {
@@ -386,17 +391,18 @@ func TestPaymentIsRecordedBeforeAssetIsStored(t *testing.T) {
 		}()
 		_, _ = p.RunChapter(context.Background(), project(), 1)
 	}()
-	if images.calls != 1 {
-		t.Fatalf("image calls = %d, want 1", images.calls)
+	if images.calls != 3 {
+		t.Fatalf("image calls = %d, want 3 (two character sheets, then the keyframe)", images.calls)
 	}
 	recs := records(t, p)
 	if len(recs) != 1 {
 		t.Fatalf("want one run record, got %+v", recs)
 	}
 	l := ledgerOf(t, recs[0])
-	// The speech of the chapter is paid and stored first (ADR-0009).
-	if want := fake.KeyframeUSD + stepSpend(l, "speech"); math.Abs(recs[0].SpentUSD-want) > 1e-12 {
-		t.Fatalf("record spent $%.6f, want the paid keyframe and speech $%.6f", recs[0].SpentUSD, want)
+	// The speech of the chapter (ADR-0009) and the character sheets
+	// (ADR-0014) are paid and stored first.
+	if want := fake.KeyframeUSD + 2*fake.CharacterSheetUSD + stepSpend(l, "speech"); math.Abs(recs[0].SpentUSD-want) > 1e-12 {
+		t.Fatalf("record spent $%.6f, want the paid keyframe, sheets and speech $%.6f", recs[0].SpentUSD, want)
 	}
 	var keyframes []app.LedgerEntry
 	for _, e := range l.Entries {

@@ -111,6 +111,42 @@ func (b StoryBible) MarshalJSON() ([]byte, error) {
 	return out, nil
 }
 
+// WithoutRefImages returns b with no reference images, as the LLM steps
+// see it. References are pictures, not story: a redrawn sheet must not
+// change what the analyzer and the screenwriter are asked, nor their cache
+// keys. KeepRefImages puts them back after the analyzer.
+func (b StoryBible) WithoutRefImages() StoryBible {
+	out := b
+	out.Characters = make([]Character, len(b.Characters))
+	for i, c := range b.Characters {
+		c.RefImages = nil
+		out.Characters[i] = c
+	}
+	if b.Characters == nil {
+		out.Characters = nil
+	}
+	return out
+}
+
+// KeepRefImages returns b with the reference images of prev: the user and
+// the pipeline own them, the story analyzer does not. A character keeps
+// the references it had in prev, a new one starts without any, whatever the
+// analyzer wrote. An invented key would fail every keyframe of the
+// character; a dropped one would lose a reference the user supplied
+// (docs/adr/0014-character-sheets-local-images.md).
+func (b StoryBible) KeepRefImages(prev StoryBible) StoryBible {
+	out := b
+	out.Characters = make([]Character, len(b.Characters))
+	for i, c := range b.Characters {
+		c.RefImages = nil
+		if old, ok := prev.Character(c.ID); ok && len(old.RefImages) > 0 {
+			c.RefImages = append([]AssetRef(nil), old.RefImages...)
+		}
+		out.Characters[i] = c
+	}
+	return out
+}
+
 // ValidateExtends checks that b is a valid next version of prev: the
 // version is prev's plus one, and every character and location of prev is
 // still there under the same id, characters under the same name. Ids are

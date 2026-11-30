@@ -19,6 +19,10 @@
 //
 // -target-sec is given to the screenwriter, and a chapter that voices more
 // than 10% longer is not drawn or animated (docs/adr/0009-voice-first.md).
+//
+// Providers are fakes unless chosen explicitly, so the command runs offline
+// by default. -image comfyui draws keyframes and character sheets on a local
+// ComfyUI server (docs/comfyui.md).
 package main
 
 import (
@@ -33,8 +37,10 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"rm2video/internal/adapters/anthropic"
+	"rm2video/internal/adapters/comfyui"
 	"rm2video/internal/adapters/elevenlabs"
 	"rm2video/internal/adapters/fake"
 	"rm2video/internal/adapters/fsstore"
@@ -61,7 +67,14 @@ func run() error {
 	mode := flag.String("mode", string(domain.ModeDramatization), "recap | dramatization")
 	style := flag.String("style", "modern seinen anime, clean line art", "visual style prompt")
 	rights := flag.String("rights", "", "required: basis for adapting the source: own | licensed | public_domain")
+	aspect := flag.String("aspect", string(domain.AspectVertical), "frame format: 9:16 | 16:9 | 1:1")
 	maxUSD := flag.Float64("max-usd", 1, "spending limit for this run in USD; cache hits are free")
+	imageProvider := flag.String("image", "fake", "image generator: fake | comfyui")
+	var comfy comfyui.Config
+	flag.StringVar(&comfy.URL, "comfyui-url", "http://127.0.0.1:8188", "ComfyUI server for -image comfyui")
+	flag.StringVar(&comfy.Checkpoint, "comfyui-checkpoint", "", "checkpoint file in ComfyUI models/checkpoints; required for -image comfyui")
+	flag.StringVar(&comfy.WorkflowDir, "comfyui-workflows", "", "directory with charsheet.json, keyframe.json, keyframe_ref.json replacing the built-in workflows")
+	flag.DurationVar(&comfy.Timeout, "comfyui-timeout", 10*time.Minute, "longest wait for one picture, queue included")
 	targetSec := flag.Float64("target-sec", 60,
 		"intended video length of the chapter in seconds: given to the screenwriter, and a chapter that voices longer than it by over 10% is not drawn; 0 disables both")
 	acceptLength := flag.Bool("accept-length", false,
@@ -77,6 +90,10 @@ func run() error {
 		"price per 1000 characters for the budget; qwen: your GPU cost (default 0); elevenlabs: required, what your plan bills, at least the list price")
 	flag.Parse()
 
+	images, err := newImages(*imageProvider, comfy)
+	if err != nil {
+		return err
+	}
 	speech, err := tf.build()
 	if err != nil {
 		return err
@@ -101,6 +118,7 @@ func run() error {
 		Source:   domain.SourceRanobe,
 		Mode:     domain.AdaptationMode(*mode),
 		Rights:   domain.RightsBasis(*rights),
+		Aspect:   domain.AspectRatio(*aspect),
 		Chapters: ingest.SplitChapters(id, string(text)),
 		Voices:   cast,
 	}
@@ -113,11 +131,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	// Phase 0 wiring: fake providers. Real adapters replace these one by one.
+	// Phase 0 wiring: fake providers unless a real one was chosen by flag.
 	p := &app.Pipeline{
 		Analyzer: analyzer,
 		Writer:   writer,
-		Images:   fake.Images{},
+		Images:   images,
 		Video:    app.NewVideoRouter(fake.Video{}),
 		Speech:   speech,
 		Store:    store,
@@ -193,6 +211,23 @@ func run() error {
 		return fmt.Errorf("write summary: %w", err)
 	}
 	return nil
+}
+
+// newImages picks the image generator. The fake is the default so that
+// make demo and CI need no GPU and no server.
+func newImages(name string, comfy comfyui.Config) (ports.ImageGenerator, error) {
+	switch name {
+	case "fake":
+		return fake.Images{}, nil
+	case "comfyui":
+		c, err := comfyui.New(comfy)
+		if err != nil {
+			return nil, fmt.Errorf("-image comfyui: %w", err)
+		}
+		return c, nil
+	default:
+		return nil, fmt.Errorf("-image: unknown generator %q (want fake or comfyui)", name)
+	}
 }
 
 // llmSteps picks the StoryAnalyzer and Screenwriter. Real LLM calls cost

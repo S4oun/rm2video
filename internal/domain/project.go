@@ -52,6 +52,24 @@ func (r RightsBasis) Valid() bool {
 	return r == RightsOwn || r == RightsLicensed || r == RightsPublicDomain
 }
 
+// AspectRatio is the frame format of the video, width:height. Every
+// keyframe is drawn in it and the assembled video is cut to it, so it is
+// part of the keyframe cache key.
+type AspectRatio string
+
+const (
+	// AspectVertical is the Shorts, Reels and TikTok format.
+	AspectVertical   AspectRatio = "9:16"
+	AspectHorizontal AspectRatio = "16:9"
+	AspectSquare     AspectRatio = "1:1"
+)
+
+// Valid reports whether a is a known format. The empty value is not valid:
+// the frame format is set by the project, not guessed by a step.
+func (a AspectRatio) Valid() bool {
+	return a == AspectVertical || a == AspectHorizontal || a == AspectSquare
+}
+
 // Chapter is one unit of source material.
 type Chapter struct {
 	ID    string `json:"id"`
@@ -80,6 +98,7 @@ type Project struct {
 	Source   SourceKind     `json:"source"`
 	Mode     AdaptationMode `json:"mode"`
 	Rights   RightsBasis    `json:"rights"`
+	Aspect   AspectRatio    `json:"aspect_ratio"`
 	Chapters []Chapter      `json:"chapters"`
 	Bible    StoryBible     `json:"story_bible"`
 	// Voices is cast by the project owner, not by the story analyzer: an
@@ -138,6 +157,10 @@ func (p Project) Validate() error {
 	if !p.Rights.Valid() {
 		return invalidf("project %s: unknown rights basis %q (want %s, %s or %s)",
 			p.ID, p.Rights, RightsOwn, RightsLicensed, RightsPublicDomain)
+	}
+	if !p.Aspect.Valid() {
+		return invalidf("project %s: unknown frame format %q (want %s, %s or %s)",
+			p.ID, p.Aspect, AspectVertical, AspectHorizontal, AspectSquare)
 	}
 	if !p.Mode.Valid() {
 		return invalidf("unknown adaptation mode %q", p.Mode)

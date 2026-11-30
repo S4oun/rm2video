@@ -19,7 +19,7 @@ func bible() StoryBible {
 
 func TestProjectRequiresDeclaredRights(t *testing.T) {
 	base := Project{
-		ID: "p1", Source: SourceRanobe, Mode: ModeRecap,
+		ID: "p1", Source: SourceRanobe, Mode: ModeRecap, Aspect: AspectVertical,
 		Chapters: []Chapter{{ID: "p1-ch001", Index: 1, Text: "..."}},
 	}
 	tests := []struct {
@@ -47,6 +47,24 @@ func TestProjectRequiresDeclaredRights(t *testing.T) {
 				t.Fatalf("ErrRightsRequired: want %v, got error %v", tc.wantRequired, err)
 			}
 		})
+	}
+}
+
+func TestProjectRequiresFrameFormat(t *testing.T) {
+	for _, tc := range []struct {
+		aspect AspectRatio
+		valid  bool
+	}{
+		{AspectVertical, true}, {AspectHorizontal, true}, {AspectSquare, true},
+		{"", false}, {"9x16", false}, {"4:3", false},
+	} {
+		p := Project{
+			ID: "p1", Source: SourceRanobe, Mode: ModeRecap, Rights: RightsOwn, Aspect: tc.aspect,
+			Chapters: []Chapter{{ID: "p1-ch001", Index: 1, Text: "..."}},
+		}
+		if err := p.Validate(); (err == nil) != tc.valid || (err != nil && !errors.Is(err, ErrInvalid)) {
+			t.Errorf("aspect %q: valid=%v, got error %v", tc.aspect, tc.valid, err)
+		}
 	}
 }
 
@@ -307,7 +325,7 @@ func TestVoiceCast(t *testing.T) {
 
 func TestProjectValidatesCast(t *testing.T) {
 	base := Project{
-		ID: "p1", Source: SourceRanobe, Mode: ModeRecap, Rights: RightsOwn,
+		ID: "p1", Source: SourceRanobe, Mode: ModeRecap, Rights: RightsOwn, Aspect: AspectVertical,
 		Chapters: []Chapter{{ID: "p1-ch001", Index: 1, Text: "..."}},
 	}
 	tests := []struct {
@@ -382,5 +400,42 @@ func TestRejectedShotStartsNewTake(t *testing.T) {
 	}
 	if l := s.Dialogue[0]; l.AudioKey != "" || l.StartSec != 0 || l.DurationSec != 0 || l.Text != "..." {
 		t.Fatalf("retake must drop line timings and keep the text, got %+v", l)
+	}
+}
+
+// The analyzer cannot add, change or drop reference images.
+func TestKeepRefImages(t *testing.T) {
+	user := []AssetRef{{Kind: AssetRefImage, Key: "user/aki.png"}}
+	prev := StoryBible{Version: 1, Characters: []Character{{ID: "c1", Name: "Аки", RefImages: user}, {ID: "c2", Name: "Рен"}}}
+	fromLLM := StoryBible{Version: 2, Characters: []Character{
+		{ID: "c1", Name: "Аки"}, // dropped the user's reference
+		{ID: "c2", Name: "Рен", RefImages: []AssetRef{{Kind: AssetRefImage, Key: "invented.png"}}},
+		{ID: "c3", Name: "Мия", RefImages: []AssetRef{{Kind: AssetRefImage, Key: "charsheet/x"}}},
+	}}
+	got := fromLLM.KeepRefImages(prev)
+	want := map[string]int{"c1": 1, "c2": 0, "c3": 0}
+	for _, c := range got.Characters {
+		if len(c.RefImages) != want[c.ID] {
+			t.Errorf("%s: refs %+v", c.ID, c.RefImages)
+		}
+	}
+	if got.Characters[0].RefImages[0] != user[0] {
+		t.Errorf("c1 lost the user reference: %+v", got.Characters[0].RefImages)
+	}
+	if len(fromLLM.Characters[1].RefImages) != 1 {
+		t.Error("KeepRefImages must not modify its receiver")
+	}
+}
+
+func TestWithoutRefImages(t *testing.T) {
+	b := StoryBible{Version: 1, Characters: []Character{
+		{ID: "c1", Name: "Аки", Appearance: "red scarf", RefImages: []AssetRef{{Kind: AssetRefImage, Key: "charsheet/a"}}},
+	}}
+	got := b.WithoutRefImages()
+	if len(got.Characters) != 1 || got.Characters[0].RefImages != nil || got.Characters[0].Appearance != "red scarf" {
+		t.Fatalf("want the bible without references only, got %+v", got)
+	}
+	if len(b.Characters[0].RefImages) != 1 {
+		t.Error("WithoutRefImages must not modify its receiver")
 	}
 }

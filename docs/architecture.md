@@ -8,7 +8,7 @@
 flowchart LR
   cmd["cmd/*<br/>composition root"] --> adapters
   cmd --> app
-  adapters["internal/adapters/*<br/>fake, fsstore, anthropic, qwentts, elevenlabs, (seedance, kling, s3, postgres…)"] --> ports
+  adapters["internal/adapters/*<br/>fake, fsstore, anthropic, qwentts, elevenlabs, comfyui, (seedance, kling, s3, postgres…)"] --> ports
   adapters --> contracts["contracts<br/>JSON Schema, go:embed"]
   app["internal/app<br/>use cases, кэш, учёт стоимости, роутинг"] --> ports
   ports["internal/ports<br/>интерфейсы"] --> domain
@@ -46,10 +46,11 @@ flowchart TD
   E -- да --> L[TTS по репликам всех кадров]
   L --> T{Каждый кадр ≤ 20 с,<br/>глава ≤ цели + 10%?}
   T -- нет --> X
-  T -- да --> F[Для каждого кадра]
+  T -- да --> S[Лист для каждого персонажа<br/>из кадров T1–T3, шаг проекта]
+  S --> F[Для каждого кадра]
   F --> G{Уровень}
   G -- T0 --> H[Панель манги]
-  G -- T1–T3 --> I[Keyframe через ImageGenerator]
+  G -- T1–T3 --> I[Keyframe через ImageGenerator<br/>с листами персонажей]
   H --> J{T2/T3?}
   I --> J
   J -- да --> K[VideoRouter → VideoProvider<br/>на длительность из озвучки]
@@ -78,11 +79,19 @@ flowchart TD
 
 Шаги LLM проходят через `Pipeline.cached`, как и остальные генерации. В ключ входит `Name()` анализатора или сценариста (провайдер, модель, effort, хеш промпта со схемой), поэтому смена модели или промпта не отдаёт старую Bible. Адаптер проверяет ответ по схеме из `contracts/` и по доменным инвариантам (`StoryBible.ValidateExtends`, `domain.ValidatePlan`) и при ошибке переспрашивает модель с текстом проблемы. Пайплайн повторяет те же доменные проверки после шага. Долю ответов, принятых с первой попытки, считает `Ledger.FirstTry(app.StepBible, app.StepScenes)`.
 
+Генерация, которая не относится к кадру, учитывается на свою цель: вызов LLM по главе — на главу (`chapter_id`), лист персонажа — на проект (`project_id`). Связь листа с персонажем даёт ключ ассета (`key`), который лежит в `Character.RefImages`.
+
 Лимит действует на один запуск, режима «без лимита» нет. Попадания в кэш бесплатны. Поэтому запуск, остановленный по лимиту, можно повторить с большим лимитом: заплатим только за то, что ещё не сгенерировано.
 
 Отсюда два свойства, на которые опирается продукт: повторный запуск ничего не стоит (тест `TestRunChapterIsIdempotent`), а у каждого цента есть привязка к кадру, главе или проекту.
 
 Каждая запись Ledger, включая каждую оплаченную попытку, хранит ключ ассета. `Shot.CostUSD` перед сохранением сцен пересчитывается из Ledger этого и прошлых запусков главы: это цена ассетов, на которые кадр ссылается, вместе с отклонёнными попытками того же вызова. Шаги главы и проекта к кадрам не относятся. Поэтому повторный запуск из кэша бесплатен для запуска, но не обнуляет стоимость кадров. Общий ассет относится к первому кадру, который его использует.
+
+### Листы персонажей
+
+После озвучки и сверки длины главы, перед первым keyframe, пайплайн рисует лист для каждого персонажа, который встречается хотя бы в одном кадре T1–T3. Лист рисуется по `Appearance` и стилю проекта, сохраняется как ассет `ref_image` и записывается в `Character.RefImages`. Это шаг проекта (`forProject`): в Ledger у записи заполнен `project_id`, а ключ ассета связывает её с персонажем; в `Shot.CostUSD` лист не входит. Каждый keyframe рисуется в формате проекта (`Project.Aspect`, по умолчанию 9:16; формат входит в ключ) и получает байты листов своих персонажей в `KeyframeRequest.References`, и их хэши входят в ключ keyframe. Поэтому новая внешность перерисовывает ровно кадры этого персонажа. Референсы, загруженные пользователем, приоритетнее, и лист для такого персонажа не рисуется. LLM-шаги референсов не видят: анализатор и сценарист получают Story Bible без `ref_images`, а после анализатора они возвращаются из прошлой версии. Перерисованный лист не выбивает из кэша Story Bible и сценарий следующей главы ([ADR-0014](adr/0014-character-sheets-local-images.md)).
+
+Имя image-провайдера (`ImageGenerator.Name()`) входит в ключи листа и keyframe, как имя видеопровайдера в ключ анимации. По умолчанию работает фейк. `-image comfyui` рисует на локальном ComfyUI бесплатно ([настройка](comfyui.md)).
 
 ### Озвучка: локальный воркер
 
@@ -127,7 +136,7 @@ stateDiagram-v2
 
 | Фаза | Что добавляется | Куда |
 |---|---|---|
-| 0 | Реальный image вместо фейка (LLM уже в `internal/adapters/anthropic`, TTS — в `internal/adapters/{qwentts,elevenlabs}` + воркер `workers/ml`, [ADR-0010](adr/0010-local-tts.md)) | `internal/adapters/<provider>` |
+| 0 | Image — локальный ComfyUI (`internal/adapters/comfyui`, [ADR-0014](adr/0014-character-sheets-local-images.md)), облачный позже (LLM уже в `internal/adapters/anthropic`, TTS — в `internal/adapters/{qwentts,elevenlabs}` + воркер `workers/ml`, [ADR-0010](adr/0010-local-tts.md)) | `internal/adapters/<provider>` |
 | 0 | Сборка видео через ffmpeg | новый порт `Assembler` + `internal/adapters/ffmpeg` |
 | 1 | Манга: панели, OCR, T0 | `workers/ml` + порт `PanelExtractor` |
 | 2 | I2V-провайдеры, проверка консистентности | `internal/adapters/{seedance,kling,…}`, `workers/ml` |
