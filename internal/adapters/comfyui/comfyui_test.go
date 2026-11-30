@@ -23,10 +23,12 @@ import (
 	"rm2video/internal/ports"
 )
 
-// reply is one scripted answer: a status and a recorded body from testdata.
+// reply is one scripted answer: a status and a body, either a recorded
+// file in testdata or an inline body.
 type reply struct {
 	status int
 	file   string
+	body   string // used when file is empty
 }
 
 // comfy is a scripted ComfyUI. Each route answers with its replies in
@@ -40,7 +42,9 @@ type comfy struct {
 	upload  [][]byte
 	deleted []string                 // prompt ids removed from the queue
 	image   []byte                   // served by /view; nil means a PNG of the requested size / 64
+	images  map[string][]byte        // when set, /view serves these bytes by filename
 	served  []byte                   // what /view last served
+	views   []string                 // filenames requested from /view, in order
 	delay   map[string]time.Duration // per route, before answering
 	// onHistory runs on every /history poll, after /prompt has answered,
 	// so a test can cancel at a known point instead of racing a deadline.
@@ -100,7 +104,14 @@ func (c *comfy) serve(w http.ResponseWriter, r *http.Request) {
 			c.t.Error("upload must overwrite: names are content-addressed")
 		}
 	case "/view":
-		if r.URL.Query().Get("filename") != "rm2v_keyframe_00001_.png" || r.URL.Query().Get("type") != "output" {
+		name := r.URL.Query().Get("filename")
+		c.views = append(c.views, name)
+		switch {
+		case c.images != nil:
+			if _, ok := c.images[name]; !ok || r.URL.Query().Get("type") != "output" {
+				c.t.Errorf("view of unexpected image %s", r.URL.RawQuery)
+			}
+		case name != "rm2v_keyframe_00001_.png" || r.URL.Query().Get("type") != "output":
 			c.t.Errorf("view of unexpected image %s", r.URL.RawQuery)
 		}
 	}
@@ -116,9 +127,18 @@ func (c *comfy) serve(w http.ResponseWriter, r *http.Request) {
 		rep.status = http.StatusOK
 	}
 	if route == "/view" && rep.status == http.StatusOK {
-		c.served = c.image
-		if c.served == nil {
-			c.served = c.latentPNG()
+		if c.images != nil {
+			data, ok := c.images[r.URL.Query().Get("filename")]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			c.served = data
+		} else {
+			c.served = c.image
+			if c.served == nil {
+				c.served = c.latentPNG()
+			}
 		}
 		w.Header().Set("Content-Type", "image/png")
 		_, _ = w.Write(c.served)
@@ -132,6 +152,8 @@ func (c *comfy) serve(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+	} else if rep.body != "" {
+		body = []byte(rep.body)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(rep.status)
@@ -191,9 +213,14 @@ func newClient(t *testing.T, url string, mod ...func(*Config)) *Client {
 
 func pngBytes(t *testing.T, w, h int) []byte {
 	t.Helper()
+	return coloredPNG(t, w, h, 0x80)
+}
+
+func coloredPNG(t *testing.T, w, h int, px byte) []byte {
+	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for i := range img.Pix {
-		img.Pix[i] = 0x80
+		img.Pix[i] = px
 	}
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
@@ -454,6 +481,89 @@ func TestRequestTimeoutIsNotWorkflowTimeout(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrTimeout) || !strings.Contains(err.Error(), "download image") {
 		t.Fatalf("want the download's own timeout, not ErrTimeout, got %v", err)
 	}
+}
+
+// historyOutputs is a finished /history body whose prompt id matches
+// testdata/prompt_queued.json. Every listed node carries one image of
+// type "output"; the filename is what /view will be asked for.
+func historyOutputs(t *testing.T, files map[string]string) string {
+	t.Helper()
+	outputs := make(map[string]any, len(files))
+	for id, name := range files {
+		outputs[id] = map[string]any{
+			"images": []any{map[string]string{
+				"filename": name, "subfolder": "", "type": "output",
+			}},
+		}
+	}
+	body, err := json.Marshal(map[string]any{
+		"5d2c7f0e-9a41-4c8e-b3a2-1f0e6d9c4b17": map[string]any{
+			"outputs": outputs,
+			"status": map[string]any{
+				"status_str": "success", "completed": true, "messages": []any{},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+// The built-in sheet workflow's SaveImage node is "9". A history that also
+// returns an output image from node "10" must not win just because "10"
+// sorts before "9" as a string. The picture is the SaveImage node's bytes.
+func TestSaveImageNodeIsTheResult(t *testing.T) {
+	// 24×16 is 1536×1024, the sheet size, scaled down; the ratio must pass.
+	const (
+		saveName  = "rm2v_sheet_00001_.png"   // node 9, class_type SaveImage
+		otherName = "other_output_00001_.png" // node 10, some other output
+	)
+	save := coloredPNG(t, 24, 16, 0x11)
+	other := coloredPNG(t, 24, 16, 0xee)
+	if bytes.Equal(save, other) {
+		t.Fatal("the two output images must differ")
+	}
+
+	t.Run("node 9 SaveImage beats node 10", func(t *testing.T) {
+		s := happy()
+		s["/history"] = []reply{{body: historyOutputs(t, map[string]string{
+			"9": saveName, "10": otherName,
+		})}}
+		fc, srv := newComfy(t, s)
+		fc.images = map[string][]byte{saveName: save, otherName: other}
+		out, err := newClient(t, srv.URL).CharacterSheet(context.Background(), ports.CharacterSheetRequest{Appearance: "a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		n9, _ := fc.graphs[0]["9"].(map[string]any)
+		if n9["class_type"] != "SaveImage" {
+			t.Fatalf("built-in sheet workflow node 9 is %v, want SaveImage", n9["class_type"])
+		}
+		if n10, ok := fc.graphs[0]["10"]; ok {
+			t.Fatalf("node 10 is an extra history output, not a node the adapter submitted: %v", n10)
+		}
+		if len(fc.views) != 1 || fc.views[0] != saveName || !bytes.Equal(out.Data, save) {
+			t.Fatalf("got view %v and %d bytes; want SaveImage node 9 file %s (%d bytes), not node 10 file %s (%d bytes)",
+				fc.views, len(out.Data), saveName, len(save), otherName, len(other))
+		}
+	})
+
+	t.Run("no SaveImage output is an error", func(t *testing.T) {
+		s := happy()
+		s["/history"] = []reply{{body: historyOutputs(t, map[string]string{
+			"10": otherName,
+		})}}
+		fc, srv := newComfy(t, s)
+		fc.images = map[string][]byte{otherName: other}
+		_, err := newClient(t, srv.URL).CharacterSheet(context.Background(), ports.CharacterSheetRequest{Appearance: "a"})
+		if !errors.Is(err, ErrGeneration) || err == nil || !strings.Contains(err.Error(), "SaveImage") {
+			t.Fatalf("want an error that no SaveImage output exists, got %v", err)
+		}
+		if len(fc.views) != 0 {
+			t.Fatalf("must not download another node's image, viewed %v", fc.views)
+		}
+	})
 }
 
 func TestOnlySavedImagesAreResults(t *testing.T) {

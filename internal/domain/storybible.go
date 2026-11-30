@@ -111,11 +111,6 @@ func (b StoryBible) MarshalJSON() ([]byte, error) {
 	return out, nil
 }
 
-// ValidateExtends checks that b is a valid next version of prev: the
-// version is prev's plus one, and every character and location of prev is
-// still there under the same id, characters under the same name. Ids are
-// referenced by saved scenes and voices, so they must never be dropped or
-// reused for someone else. Aliases and descriptions may change.
 // WithoutRefImages returns b with no reference images, as the LLM steps
 // see it. References are pictures, not story: a redrawn sheet must not
 // change what the analyzer and the screenwriter are asked, nor their cache
@@ -152,6 +147,11 @@ func (b StoryBible) KeepRefImages(prev StoryBible) StoryBible {
 	return out
 }
 
+// ValidateExtends checks that b is a valid next version of prev: the
+// version is prev's plus one, and every character and location of prev is
+// still there under the same id, characters under the same name. Ids are
+// referenced by saved scenes and voices, so they must never be dropped or
+// reused for someone else. Aliases and descriptions may change.
 func (b StoryBible) ValidateExtends(prev StoryBible) error {
 	if err := b.Validate(); err != nil {
 		return err

@@ -306,7 +306,7 @@ func (c *Client) generate(ctx context.Context, graph map[string]any) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
-	img, err := c.wait(ctx, id)
+	img, err := c.wait(ctx, id, saveImageNodes(graph))
 	if err != nil {
 		if ctx.Err() != nil {
 			c.abandon(ctx, id)
@@ -386,9 +386,28 @@ type historyEntry struct {
 	} `json:"status"`
 }
 
-// wait polls the history until the prompt finished and returns its first
-// output image. Output nodes are visited in id order for determinism.
-func (c *Client) wait(ctx context.Context, id string) (imageRef, error) {
+// saveImageNodes are the ids of SaveImage nodes in the workflow that was
+// submitted. History is accepted only from these nodes: class_type is what
+// marks a SaveImage, not the order of the output ids.
+func saveImageNodes(graph map[string]any) map[string]struct{} {
+	nodes := make(map[string]struct{})
+	for id, raw := range graph {
+		node, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if node["class_type"] == "SaveImage" {
+			nodes[id] = struct{}{}
+		}
+	}
+	return nodes
+}
+
+// wait polls the history until the prompt finished and returns the image
+// written by its SaveImage node. Another node's output is not a result,
+// even when that node also wrote an image of type "output". No SaveImage
+// output, or more than one, is an error: the adapter does not guess.
+func (c *Client) wait(ctx context.Context, id string, saveNodes map[string]struct{}) (imageRef, error) {
 	for {
 		resp, err := c.do(ctx, "poll history", func() (*http.Request, error) {
 			return http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("history/"+url.PathEscape(id), nil), nil)
@@ -405,19 +424,29 @@ func (c *Client) wait(ctx context.Context, id string) (imageRef, error) {
 				return imageRef{}, fmt.Errorf("%w: prompt %s: %s", ErrGeneration, id, describeExecutionError(e.Status.Messages))
 			}
 			if e.Status.Completed {
-				nodes := make([]string, 0, len(e.Outputs))
-				for n := range e.Outputs {
-					nodes = append(nodes, n)
+				if len(saveNodes) == 0 {
+					return imageRef{}, fmt.Errorf("%w: prompt %s: workflow has no SaveImage node", ErrGeneration, id)
 				}
-				sort.Strings(nodes)
-				for _, n := range nodes {
-					for _, img := range e.Outputs[n].Images {
+				var found []imageRef
+				for n, out := range e.Outputs {
+					if _, ok := saveNodes[n]; !ok {
+						continue
+					}
+					for _, img := range out.Images {
 						if img.Type == "output" { // SaveImage; PreviewImage writes "temp"
-							return img, nil
+							found = append(found, img)
+							break
 						}
 					}
 				}
-				return imageRef{}, fmt.Errorf("%w: prompt %s finished without a saved image (no SaveImage output)", ErrGeneration, id)
+				switch len(found) {
+				case 0:
+					return imageRef{}, fmt.Errorf("%w: prompt %s finished without a saved image (no SaveImage output)", ErrGeneration, id)
+				case 1:
+					return found[0], nil
+				default:
+					return imageRef{}, fmt.Errorf("%w: prompt %s finished with more than one SaveImage output", ErrGeneration, id)
+				}
 			}
 		}
 		if err := sleep(ctx, c.cfg.PollInterval); err != nil {
