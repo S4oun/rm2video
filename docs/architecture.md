@@ -8,7 +8,7 @@
 flowchart LR
   cmd["cmd/*<br/>composition root"] --> adapters
   cmd --> app
-  adapters["internal/adapters/*<br/>fake, fsstore, anthropic, qwentts, elevenlabs, comfyui, (seedance, kling, s3, postgres…)"] --> ports
+  adapters["internal/adapters/*<br/>fake, fsstore, ffmpeg, anthropic, qwentts, elevenlabs, comfyui, (seedance, kling, s3, postgres…)"] --> ports
   adapters --> contracts["contracts<br/>JSON Schema, go:embed"]
   app["internal/app<br/>use cases, кэш, учёт стоимости, роутинг"] --> ports
   ports["internal/ports<br/>интерфейсы"] --> domain
@@ -21,7 +21,7 @@ flowchart LR
 | Слой | Что лежит | Может импортировать |
 |---|---|---|
 | `domain` | Project, права на исходник, StoryBible, Scene, Shot, статусы, уровни рендера, валидация | только stdlib |
-| `ports` | Интерфейсы: StoryAnalyzer, Screenwriter, ImageGenerator, VideoProvider, SpeechSynth, AssetStore, ProjectRepository, RunJournal, Clock | `domain` |
+| `ports` | Интерфейсы: StoryAnalyzer, Screenwriter, ImageGenerator, VideoProvider, SpeechSynth, Assembler, AssetStore, ProjectRepository, RunJournal, Clock | `domain` |
 | `app` | Pipeline, кэш генераций, Ledger, журнал запусков, VideoRouter | `domain`, `ports` |
 | `ingest` | Нарезка ранобе на главы (позже — CBZ/PDF манги) | `domain` |
 | `adapters` | Реализации портов | `domain`, `ports`, `contracts` |
@@ -54,10 +54,13 @@ flowchart TD
   H --> J{T2/T3?}
   I --> J
   J -- да --> K[VideoRouter → VideoProvider<br/>на длительность из озвучки]
-  J -- нет --> M[Стоимость кадров из Ledger,<br/>сохранить проект и сцены]
-  K --> M
+  J -- нет --> Q[Assembler: кадры и речь → mp4]
+  K --> Q
+  Q --> M[Стоимость кадров из Ledger,<br/>сохранить проект и сцены]
   M --> N[Исход и Ledger в запись о запуске]
 ```
+
+Когда все кадры главы отрендерены, `Assembler` собирает один mp4: картинка кадра держится его длительность, реплики ложатся на свои тайминги. Шаг `assemble` идёт через `Pipeline.cached` и пишется на главу, не на кадр. Локальный ffmpeg ничего не стоит. CLI кладёт файл в `<out>/<id проекта>.mp4`. Нет ffmpeg в `PATH` — запуск останавливается с ошибкой, до провайдеров ([ADR-0015](adr/0015-ffmpeg-assembler.md)).
 
 Озвучка идёт первой, потому что длина аудио задаёт длительность кадра, а keyframe и клип делаются уже под неё ([ADR-0009](adr/0009-voice-first.md)). Сначала озвучиваются все кадры главы, и сумма длительностей сверяется с целью `Pipeline.TargetSec` (флаг `-target-sec`, 60 с по умолчанию; ту же цель получает сценарист). Глава длиннее цели больше чем на 10% останавливается с `ErrOverTarget`, пока потрачено только на LLM и озвучку; повтор с `-accept-length` (не входит в ключи кэша) рендерит её как есть, не платя за LLM и озвучку снова. Кадр с репликами длиннее 250 символов отклоняется ещё в плане, до озвучки. Длительность озвученного кадра = сумма реплик + 0,3 с между репликами + 0,5 с запаса, с округлением вверх до 0,1 с, не меньше 1,5 с. Кадр без реплик сохраняет длительность из сценария. Тайминги каждой реплики (`audio_key`, `start_sec`, `duration_sec` в `Line`) сохраняются в сценах для сборки и субтитров. Длину аудио считает адаптер TTS (`SpeechSynth.Duration`) по байтам, одинаково для свежего и закэшированного аудио, поэтому повторный запуск получает ту же длительность и попадает в кэш клипа.
 
@@ -137,7 +140,7 @@ stateDiagram-v2
 | Фаза | Что добавляется | Куда |
 |---|---|---|
 | 0 | Image — локальный ComfyUI (`internal/adapters/comfyui`, [ADR-0014](adr/0014-character-sheets-local-images.md)), облачный позже (LLM уже в `internal/adapters/anthropic`, TTS — в `internal/adapters/{qwentts,elevenlabs}` + воркер `workers/ml`, [ADR-0010](adr/0010-local-tts.md)) | `internal/adapters/<provider>` |
-| 0 | Сборка видео через ffmpeg | новый порт `Assembler` + `internal/adapters/ffmpeg` |
+| 0 | Сборка видео через системный ffmpeg ([ADR-0015](adr/0015-ffmpeg-assembler.md)): H.264/AAC, длительность по таймингам кадров. Движение T1 и субтитры — тот же порт, следующим рецептом | `internal/adapters/ffmpeg`, порт `Assembler` |
 | 1 | Манга: панели, OCR, T0 | `workers/ml` + порт `PanelExtractor` |
 | 2 | I2V-провайдеры, проверка консистентности | `internal/adapters/{seedance,kling,…}`, `workers/ml` |
 | 2 | Temporal вместо in-process пайплайна | см. [ADR-0002](adr/0002-in-process-pipeline-first.md) |

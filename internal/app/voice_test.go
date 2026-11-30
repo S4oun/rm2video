@@ -490,10 +490,23 @@ func TestAcceptLengthRendersStoppedChapterFromCache(t *testing.T) {
 	if writer.calls != 1 {
 		t.Errorf("the screenwriter was paid again: %d calls", writer.calls)
 	}
+	var assembled bool
 	for _, e := range res.Ledger.Entries {
+		// Assembly is new on this rerun (the stopped run never reached it)
+		// and bills nothing. Everything else new is a keyframe.
+		if e.Step == app.StepAssemble {
+			assembled = true
+			if e.Cached || e.CostUSD != 0 {
+				t.Errorf("assemble entry %+v, want a new free cut", e)
+			}
+			continue
+		}
 		if !e.Cached && e.Step != "keyframe" {
 			t.Errorf("rerun paid for %s; only the keyframes are new", e.Step)
 		}
+	}
+	if !assembled {
+		t.Error("AcceptLength rendered the chapter but did not assemble it")
 	}
 	if math.Abs(res.Runtime.TotalSec-11.6) > 1e-9 || len(res.Scenes) != 1 {
 		t.Errorf("rendered %+v, runtime %+v", res.Scenes, res.Runtime)
