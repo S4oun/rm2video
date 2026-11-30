@@ -71,13 +71,19 @@ func checkTemplate(name string, raw []byte) error {
 		vars["$ref_image"] = "r.png"
 	}
 	used := map[string]bool{}
-	if _, err := fillUsed(raw, vars, used); err != nil {
+	graph, err := fillUsed(raw, vars, used)
+	if err != nil {
 		return fmt.Errorf("comfyui: workflow %s: %w", name, err)
 	}
 	for _, p := range required[name] {
 		if !used[p] {
 			return fmt.Errorf("comfyui: workflow %s does not use %s", name, p)
 		}
+	}
+	// The result is this one node's image. Another saver (SaveImageWebsocket,
+	// WAS Image Save, …) does not count: class_type must be exactly SaveImage.
+	if n := len(saveImageNodes(graph)); n != 1 {
+		return fmt.Errorf("comfyui: workflow %s must contain exactly one SaveImage node, found %d", name, n)
 	}
 	return nil
 }

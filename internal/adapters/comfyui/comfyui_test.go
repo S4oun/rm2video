@@ -676,8 +676,15 @@ func TestNewValidates(t *testing.T) {
 		{"typo in placeholder", func(t *testing.T) Config {
 			return Config{URL: "http://h", Checkpoint: "c", WorkflowDir: writeDir(t, `{"1":{"inputs":{"text":"$promt","image":"$ref_image"}}}`)}
 		}, "unknown placeholder $promt"},
+		{"no SaveImage node", func(t *testing.T) Config {
+			// SaveImageWebsocket is a different class; only the exact name counts.
+			return Config{URL: "http://h", Checkpoint: "c", WorkflowDir: writeDir(t, `{"1":{"class_type":"SaveImageWebsocket","inputs":{"text":"$prompt","image":"$ref_image"}}}`)}
+		}, "exactly one SaveImage node, found 0"},
+		{"two SaveImage nodes", func(t *testing.T) Config {
+			return Config{URL: "http://h", Checkpoint: "c", WorkflowDir: writeDir(t, `{"1":{"class_type":"SaveImage","inputs":{"text":"$prompt","image":"$ref_image"}},"2":{"class_type":"SaveImage","inputs":{}}}`)}
+		}, "exactly one SaveImage node, found 2"},
 		{"own workflows load", func(t *testing.T) Config {
-			return Config{URL: "http://h", Checkpoint: "c", WorkflowDir: writeDir(t, `{"1":{"inputs":{"text":"$prompt","image":"$ref_image"}}}`)}
+			return Config{URL: "http://h", Checkpoint: "c", WorkflowDir: writeDir(t, `{"1":{"class_type":"SaveImage","inputs":{"text":"$prompt","image":"$ref_image"}}}`)}
 		}, ""},
 	}
 	for _, tc := range tests {
