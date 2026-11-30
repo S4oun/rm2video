@@ -64,9 +64,6 @@ func (c *comfy) serve(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(route, "/history/") {
 		route = "/history"
 	}
-	if d := c.delay[route]; d > 0 {
-		time.Sleep(d) // outside the lock: other requests go on
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	n := c.calls[route]
@@ -113,6 +110,26 @@ func (c *comfy) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		case name != "rm2v_keyframe_00001_.png" || r.URL.Query().Get("type") != "output":
 			c.t.Errorf("view of unexpected image %s", r.URL.RawQuery)
+		}
+	}
+
+	// The body is finished first: the server only notices a client that
+	// gave up once the request body has been read to EOF. The wait then
+	// ends with that disconnect, so cleanup does not sit out the delay.
+	if d := c.delay[route]; d > 0 {
+		_, _ = io.Copy(io.Discard, r.Body)
+		c.mu.Unlock()
+		timer := time.NewTimer(d)
+		canceled := false
+		select {
+		case <-timer.C:
+		case <-r.Context().Done():
+			timer.Stop()
+			canceled = true
+		}
+		c.mu.Lock()
+		if canceled {
+			return
 		}
 	}
 
@@ -825,5 +842,61 @@ func TestServerErrorTextIsBounded(t *testing.T) {
 	exec := [][]json.RawMessage{{json.RawMessage(`"execution_error"`), json.RawMessage(fmt.Sprintf(`{"exception_message":"%s"}`, long))}}
 	if got := describeExecutionError(exec); len(got) > 400 {
 		t.Errorf("execution error: %d bytes", len(got))
+	}
+}
+
+// Uploading a reference is one HTTP call of the picture, so Config.Timeout
+// bounds it the same way the queued workflow is bounded. The HTTP client
+// timeout is deliberately longer than the server delay: only Config.Timeout
+// can fail the call before the slow server answers.
+func TestUploadReferenceIsBoundedByTimeout(t *testing.T) {
+	const (
+		timeout = 150 * time.Millisecond
+		delay   = time.Second
+	)
+	fc, srv := newComfy(t, happy())
+	fc.delay = map[string]time.Duration{"/upload/image": delay}
+	c := newClient(t, srv.URL, func(cfg *Config) {
+		cfg.Timeout = timeout
+		cfg.Attempts = 1
+		cfg.HTTP = &http.Client{Timeout: 30 * time.Second}
+	})
+	start := time.Now()
+	_, err := c.Keyframe(context.Background(), ports.KeyframeRequest{
+		Shot:       shot(0),
+		Style:      "anime",
+		Aspect:     domain.AspectVertical,
+		References: []ports.RefImage{{CharacterID: "char-1", Data: pngBytes(t, 2, 2)}},
+	})
+	elapsed := time.Since(start)
+	t.Logf("upload returned after %s: %v", elapsed, err)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "upload reference") {
+		t.Fatalf("slow upload must fail with the timeout, got %v after %s", err, elapsed)
+	}
+	if elapsed+25*time.Millisecond < timeout {
+		t.Fatalf("upload returned in %s, before the %s timeout", elapsed, timeout)
+	}
+	if elapsed >= delay {
+		t.Fatalf("upload waited %s for a server that answers in %s; Config.Timeout is %s", elapsed, delay, timeout)
+	}
+	if fc.count("/prompt") != 0 {
+		t.Errorf("a timed-out upload must not queue a prompt, /prompt called %d times", fc.count("/prompt"))
+	}
+}
+
+// A wait that fails for a reason other than the caller's context still
+// leaves the prompt queued. The adapter has to drop it.
+func TestWaitErrorAbandonsQueuedPrompt(t *testing.T) {
+	s := happy()
+	s["/history"] = []reply{{status: http.StatusBadRequest, body: "bad history"}}
+	fc, srv := newComfy(t, s)
+	c := newClient(t, srv.URL)
+	_, err := c.CharacterSheet(context.Background(), ports.CharacterSheetRequest{Appearance: "a"})
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want a non-context wait error, got %v", err)
+	}
+	t.Logf("wait error %v; queue delete %v", err, fc.deleted)
+	if len(fc.deleted) != 1 || fc.deleted[0] != "5d2c7f0e-9a41-4c8e-b3a2-1f0e6d9c4b17" {
+		t.Errorf("a failed wait must abandon the queued prompt, deleted %v", fc.deleted)
 	}
 }

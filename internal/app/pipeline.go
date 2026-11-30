@@ -507,7 +507,7 @@ func (p *Pipeline) characterSheets(
 		if err != nil {
 			return fmt.Errorf("character sheet for %s: %w", c.ID, err)
 		}
-		run.refs[key] = data
+		putRef(run, key, data)
 		c.RefImages = []domain.AssetRef{{Kind: domain.AssetRefImage, Key: key}}
 	}
 	return nil
@@ -529,8 +529,18 @@ func (p *Pipeline) refImage(ctx context.Context, run *runState, key string) ([]b
 	if err != nil {
 		return nil, fmt.Errorf("load: %w", err)
 	}
-	run.refs[key] = data
+	putRef(run, key, data)
 	return data, nil
+}
+
+// putRef remembers a reference image for this run. run.refs is nil when
+// renderShot or characterSheets is called without runChapter, which is
+// what normally allocates the map.
+func putRef(run *runState, key string, data []byte) {
+	if run.refs == nil {
+		run.refs = map[string][]byte{}
+	}
+	run.refs[key] = data
 }
 
 // voice speaks every line of the shot in the voice the project cast and

@@ -201,10 +201,15 @@ func clip(s string, n int) string {
 	return string([]rune(s)[:n]) + "…"
 }
 
+// imageProvider is part of every image cache key. v2 is a PNG; v1 was the
+// text blobs FAKE-KEYFRAME and FAKE-SHEET, which no longer decode, and
+// must not be served from an old out/ cache.
+const imageProvider = "fake-image/v2"
+
 // Images returns deterministic PNG keyframes and character sheets.
 type Images struct{}
 
-func (Images) Name() string { return "fake-image" }
+func (Images) Name() string { return imageProvider }
 
 // EstimateKeyframe is exact: the fake bills a flat price per keyframe.
 func (Images) EstimateKeyframe(context.Context, ports.KeyframeRequest) (float64, error) {
@@ -219,11 +224,11 @@ func (Images) EstimateKeyframe(context.Context, ports.KeyframeRequest) (float64,
 func (Images) Keyframe(_ context.Context, req ports.KeyframeRequest) (ports.Generated, error) {
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, keyframeImage(req.Shot.ID)); err != nil {
-		return ports.Generated{}, fmt.Errorf("fake-image: encode keyframe: %w", err)
+		return ports.Generated{}, fmt.Errorf("%s: encode keyframe: %w", imageProvider, err)
 	}
 	return ports.Generated{
 		Data: buf.Bytes(), ContentType: "image/png",
-		Provider: "fake-image", CostUSD: KeyframeUSD,
+		Provider: imageProvider, CostUSD: KeyframeUSD,
 	}, nil
 }
 
@@ -235,13 +240,23 @@ func (Images) EstimateCharacterSheet(context.Context, ports.CharacterSheetReques
 func (Images) CharacterSheet(_ context.Context, req ports.CharacterSheetRequest) (ports.Generated, error) {
 	var buf bytes.Buffer
 	// Style and appearance are the fields the port says change the picture.
-	if err := png.Encode(&buf, keyframeImage(req.Style+"\n"+req.Appearance)); err != nil {
-		return ports.Generated{}, fmt.Errorf("fake-image: encode character sheet: %w", err)
+	// Length-prefix each one: joining with a newline collides, because
+	// style "a\nb" + appearance "c" and style "a" + appearance "b\nc"
+	// are both the string "a\nb\nc".
+	if err := png.Encode(&buf, keyframeImage(sheetSeed(req.Style, req.Appearance))); err != nil {
+		return ports.Generated{}, fmt.Errorf("%s: encode character sheet: %w", imageProvider, err)
 	}
 	return ports.Generated{
 		Data: buf.Bytes(), ContentType: "image/png",
-		Provider: "fake-image", CostUSD: CharacterSheetUSD,
+		Provider: imageProvider, CostUSD: CharacterSheetUSD,
 	}, nil
+}
+
+// sheetSeed encodes style and appearance so two different pairs never share
+// a seed. The decimal length is the byte count, which makes the encoding
+// unambiguous: the first number says exactly where the style ends.
+func sheetSeed(style, appearance string) string {
+	return fmt.Sprintf("%d\n%s%d\n%s", len(style), style, len(appearance), appearance)
 }
 
 // keyframeWidth and keyframeHeight are the vertical 9:16 frame.

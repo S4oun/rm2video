@@ -78,24 +78,47 @@ func TestFakeKeyframeIsPNG(t *testing.T) {
 }
 
 // TestFakeCharacterSheetIsPNG decodes the sheet with the same PNG helper
-// keyframes use, so the dimensions are the helper's 1080x1920 frame.
+// keyframes use, so the dimensions are the helper's 1080x1920 frame. The
+// bytes are a pure function of style and appearance: the same pair repeats,
+// and changing either field changes the picture.
 func TestFakeCharacterSheetIsPNG(t *testing.T) {
-	out, err := (fake.Images{}).CharacterSheet(context.Background(), ports.CharacterSheetRequest{
-		Appearance: "short dark hair, grey coat",
-		Style:      "anime",
-	})
-	if err != nil {
-		t.Fatal(err)
+	ctx := context.Background()
+	sheet := func(appearance, style string) []byte {
+		t.Helper()
+		out, err := (fake.Images{}).CharacterSheet(ctx, ports.CharacterSheetRequest{
+			Appearance: appearance, Style: style,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.ContentType != "image/png" {
+			t.Errorf("content type %q, want image/png", out.ContentType)
+		}
+		img, err := png.Decode(bytes.NewReader(out.Data))
+		if err != nil {
+			t.Fatalf("decode png: %v", err)
+		}
+		if w, h := img.Bounds().Dx(), img.Bounds().Dy(); w != 1080 || h != 1920 {
+			t.Errorf("frame is %dx%d, want 1080x1920", w, h)
+		}
+		return out.Data
 	}
-	if out.ContentType != "image/png" {
-		t.Errorf("content type %q, want image/png", out.ContentType)
+
+	base := sheet("short dark hair, grey coat", "anime")
+	if !bytes.Equal(base, sheet("short dark hair, grey coat", "anime")) {
+		t.Error("same appearance and style produced different PNG bytes")
 	}
-	img, err := png.Decode(bytes.NewReader(out.Data))
-	if err != nil {
-		t.Fatalf("decode png: %v", err)
+	if bytes.Equal(base, sheet("short dark hair, grey coat", "watercolor")) {
+		t.Error("a different style produced the same PNG")
 	}
-	if w, h := img.Bounds().Dx(), img.Bounds().Dy(); w != 1080 || h != 1920 {
-		t.Errorf("frame is %dx%d, want 1080x1920", w, h)
+	if bytes.Equal(base, sheet("long red hair, white coat", "anime")) {
+		t.Error("a different appearance produced the same PNG")
+	}
+
+	// style+"\n"+appearance collides: "a\nb"+"\n"+"c" and "a"+"\n"+"b\nc"
+	// are both "a\nb\nc". The seed must keep those pairs apart.
+	if bytes.Equal(sheet("c", "a\nb"), sheet("b\nc", "a")) {
+		t.Error(`style "a\nb" + appearance "c" collided with style "a" + appearance "b\nc"`)
 	}
 }
 
