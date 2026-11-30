@@ -56,8 +56,8 @@ func TestNilRefsDoNotPanicOutsideRunChapter(t *testing.T) {
 			t.Fatalf("refs = %#v, want the generated sheet", run.refs)
 		}
 		for key, data := range run.refs {
-			if !strings.HasPrefix(key, StepCharacterSheet+"/") || !bytes.Contains(data, []byte("red scarf")) {
-				t.Fatalf("stored sheet %s = %q", key, data)
+			if !strings.HasPrefix(key, StepCharacterSheet+"/") || !bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n")) {
+				t.Fatalf("stored sheet %s is not a PNG (%d bytes)", key, len(data))
 			}
 		}
 	})
