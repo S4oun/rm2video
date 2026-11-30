@@ -213,7 +213,14 @@ func (c *Client) Keyframe(ctx context.Context, req ports.KeyframeRequest) (ports
 		if err != nil {
 			return ports.Generated{}, fmt.Errorf("comfyui: shot %s: %w", req.Shot.ID, err)
 		}
-		name, err := c.upload(ctx, ref)
+		// run bounds its own HTTP calls; the upload happens before that, so it
+		// takes the same limit on a context of its own.
+		var name string
+		{
+			upCtx, upCancel := context.WithTimeout(ctx, c.cfg.Timeout)
+			defer upCancel()
+			name, err = c.upload(upCtx, ref)
+		}
 		if err != nil {
 			return ports.Generated{}, fmt.Errorf("comfyui: shot %s: %w", req.Shot.ID, err)
 		}
@@ -308,19 +315,21 @@ func (c *Client) generate(ctx context.Context, graph map[string]any) ([]byte, er
 	}
 	img, err := c.wait(ctx, id, saveImageNodes(graph))
 	if err != nil {
-		if ctx.Err() != nil {
-			c.abandon(ctx, id)
-		}
+		// The caller will not collect this prompt, so drop it from the queue
+		// whether the context is done or the history itself failed. view
+		// runs only after a finished prompt, so a download error has
+		// nothing left to abandon.
+		c.abandon(ctx, id)
 		return nil, err
 	}
 	return c.view(ctx, img)
 }
 
-// abandon removes a prompt the caller gave up on from ComfyUI's queue, so
-// the GPU does not draw a picture nobody will collect. It is best effort
-// and runs on a short context of its own, since ctx is already done. A
-// prompt that is already running finishes: /interrupt would stop whatever
-// runs, possibly someone else's job.
+// abandon removes a prompt the caller will not collect from ComfyUI's
+// queue, so the GPU does not draw a picture nobody waits for. It is best
+// effort. The delete runs on a short context of its own, so it still goes
+// out when ctx is already done. A prompt that is already running finishes:
+// /interrupt would stop whatever runs, possibly someone else's job.
 func (c *Client) abandon(ctx context.Context, id string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
