@@ -302,6 +302,29 @@ func (Video) Animate(_ context.Context, req ports.AnimateRequest) (ports.Generat
 
 func videoCost(req ports.AnimateRequest) float64 { return VideoUSDPerSec * req.Shot.DurationSec }
 
+// Assembler is the offline stand-in for the ffmpeg cutter. It does not
+// produce a playable file; the CLI wires adapters/ffmpeg instead, and tests
+// that do not care about the bytes use this so they need no ffmpeg binary.
+type Assembler struct{}
+
+func (Assembler) Name() string { return "fake-assemble" }
+
+// EstimateAssemble is exact: the stand-in bills nothing.
+func (Assembler) EstimateAssemble(context.Context, ports.AssembleRequest) (float64, error) {
+	return 0, nil
+}
+
+func (Assembler) Assemble(_ context.Context, req ports.AssembleRequest) (ports.Generated, error) {
+	var b strings.Builder
+	b.WriteString("FAKE-MP4")
+	for _, s := range req.Shots {
+		fmt.Fprintf(&b, "\n%s %.3f %d", s.ID, s.DurationSec, len(s.Image))
+	}
+	return ports.Generated{
+		Data: []byte(b.String()), ContentType: "video/mp4", Provider: "fake-assemble",
+	}, nil
+}
+
 // SpeechCharsPerSec is the speaking rate of the fake TTS, close to calm
 // Russian narration.
 const SpeechCharsPerSec = 14.0

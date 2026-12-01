@@ -173,6 +173,41 @@ type SpeechSynth interface {
 	Duration(audio []byte) (float64, error)
 }
 
+// AssembleLine is one voice-over placed StartSec seconds into its shot.
+type AssembleLine struct {
+	StartSec float64
+	Audio    []byte // WAV, as SpeechSynth.Speak returned it
+}
+
+// AssembleShot is one rendered still held for DurationSec, with the shot's
+// voice lines. Shots are played in the order they appear in AssembleRequest.
+type AssembleShot struct {
+	ID          string
+	DurationSec float64
+	Image       []byte // the keyframe (or the source panel for T0)
+	Lines       []AssembleLine
+}
+
+// AssembleRequest is one chapter ready to be cut into a single video.
+// Aspect is the project's frame format. Only fields that change the file
+// belong here: the pipeline hashes them into the cache key.
+type AssembleRequest struct {
+	Aspect domain.AspectRatio
+	Shots  []AssembleShot
+}
+
+// Assembler cuts rendered stills and voice-over into one video file.
+//
+// Name identifies the recipe (tool, codecs, frame size). It is part of the
+// cache key, so a different recipe never serves an older file.
+// EstimateAssemble must not be lower than what Assemble will be billed. A
+// local encoder bills nothing. See docs/adr/0015-ffmpeg-assembler.md.
+type Assembler interface {
+	Name() string
+	EstimateAssemble(ctx context.Context, req AssembleRequest) (float64, error)
+	Assemble(ctx context.Context, req AssembleRequest) (Generated, error)
+}
+
 // AssetStore keeps binaries by content-addressed key.
 type AssetStore interface {
 	Exists(ctx context.Context, key string) (bool, error)

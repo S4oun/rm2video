@@ -515,10 +515,10 @@ func TestLLMAttemptsReachTheSavedRunRecord(t *testing.T) {
 	want := []row{{app.StepBible, 1, 0.01, true}, {app.StepBible, 2, 0.02, false}, {app.StepScenes, 1, 0.03, false}}
 	var got []row
 	for _, e := range ledgerOf(t, recs[0]).Entries {
-		if e.ChapterID == "" {
+		if e.Step != app.StepBible && e.Step != app.StepScenes {
 			continue
 		}
-		if e.ShotID != "" || e.Key == "" || e.Cached {
+		if e.ChapterID == "" || e.ShotID != "" || e.Key == "" || e.Cached {
 			t.Errorf("LLM entry on record %+v, want a paid chapter entry with its asset key", e)
 		}
 		got = append(got, row{e.Step, e.Attempt, e.CostUSD, e.Rejected})

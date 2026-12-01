@@ -26,8 +26,10 @@ jobs:
       - uses: golangci/golangci-lint-action@v8
         with:
           version: v2.5.0
+      - name: install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: tests (includes archtest and contract examples)
-        run: go test -race ./...
+        run: go test -race -v ./...
       - name: demo run is idempotent
         run: |
           go run ./cmd/rm2v -in testdata/demo.txt -rights own -out out > first.json
@@ -64,6 +66,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: make contracts
       - name: examples match the code
         run: git diff --exit-code contracts/examples || (echo "Run 'make contracts' and commit the result" && exit 1)

@@ -30,14 +30,15 @@ var (
 // Pipeline runs one chapter through every stage. Fields are ports, so any
 // stage can be swapped for a real provider or a fake without touching logic.
 type Pipeline struct {
-	Analyzer ports.StoryAnalyzer
-	Writer   ports.Screenwriter
-	Images   ports.ImageGenerator
-	Video    *VideoRouter
-	Speech   ports.SpeechSynth
-	Store    ports.AssetStore
-	Repo     ports.ProjectRepository
-	Style    string
+	Analyzer  ports.StoryAnalyzer
+	Writer    ports.Screenwriter
+	Images    ports.ImageGenerator
+	Video     *VideoRouter
+	Speech    ports.SpeechSynth
+	Assembler ports.Assembler
+	Store     ports.AssetStore
+	Repo      ports.ProjectRepository
+	Style     string
 
 	// TargetSec is the intended video length of one chapter in seconds,
 	// passed to the screenwriter (60 in phase 0). Zero means no target.
@@ -72,8 +73,11 @@ type Result struct {
 	Ledger  Ledger
 	RunID   string // the run's record in Pipeline.Runs; empty if none was made
 	// Runtime is the chapter's length against TargetSec, known once every
-	// shot is voiced.
+	// shot is voiced. The assembled file lasts this long.
 	Runtime domain.Runtime
+	// VideoKey is the assembled mp4 in the asset store. Empty when the run
+	// stopped before assembly.
+	VideoKey string
 }
 
 // runState is what one RunChapter call accumulates while rendering.
@@ -254,13 +258,20 @@ func (p *Pipeline) runChapter(
 	}
 	run.chargeShots(scenes)
 
+	// The video is a chapter step: it costs nothing local, and it is not
+	// part of any shot's CostUSD. A rerun takes the same file from the cache.
+	videoKey, err := p.assemble(ctx, run, ch.ID, scenes)
+	if err != nil {
+		return Result{Ledger: run.ledger, Runtime: runtime}, fmt.Errorf("assemble chapter: %w", err)
+	}
+
 	if err := p.Repo.SaveProject(ctx, proj); err != nil {
-		return Result{Ledger: run.ledger, Runtime: runtime}, fmt.Errorf("save project: %w", err)
+		return Result{Ledger: run.ledger, Runtime: runtime, VideoKey: videoKey}, fmt.Errorf("save project: %w", err)
 	}
 	if err := p.Repo.SaveScenes(ctx, proj.ID, index, scenes); err != nil {
-		return Result{Ledger: run.ledger, Runtime: runtime}, fmt.Errorf("save scenes: %w", err)
+		return Result{Ledger: run.ledger, Runtime: runtime, VideoKey: videoKey}, fmt.Errorf("save scenes: %w", err)
 	}
-	return Result{Project: proj, Scenes: scenes, Ledger: run.ledger, Runtime: runtime}, nil
+	return Result{Project: proj, Scenes: scenes, Ledger: run.ledger, Runtime: runtime, VideoKey: videoKey}, nil
 }
 
 // LLM steps of a chapter, as they appear in the ledger.
@@ -448,11 +459,105 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 	return s.Transition(domain.ShotAnimated)
 }
 
-// Image steps, as they appear in the ledger.
+// Image steps, as they appear in the ledger. StepAssemble is the chapter
+// step that cuts the stills and the voice into one file.
 const (
 	StepCharacterSheet = "charsheet"
 	StepKeyframe       = "keyframe"
+	StepAssemble       = "assemble"
 )
+
+// assemble loads each shot's picture and voice and cuts them into one file
+// through the cache. T0 uses the source panel; every other tier uses the
+// keyframe, held for the duration speech fixed. T2/T3 clips are not the
+// picture: phase 0's cutter lays stills, and a fake clip is not a video.
+func (p *Pipeline) assemble(ctx context.Context, run *runState, chapterID string, scenes []domain.Scene) (string, error) {
+	if p.Assembler == nil {
+		return "", errors.New("assembler is not configured")
+	}
+	req, err := p.assembleRequest(ctx, run.aspect, scenes)
+	if err != nil {
+		return "", err
+	}
+	_, key, err := p.cached(ctx, run, forChapter(chapterID), StepAssemble, assembleKey(p.Assembler.Name(), req), generation{
+		estimate: func() (float64, error) { return p.Assembler.EstimateAssemble(ctx, req) },
+		call:     func() (outcome, error) { return single(p.Assembler.Assemble(ctx, req)) },
+	})
+	if err != nil {
+		return "", err
+	}
+	return key, nil
+}
+
+func (p *Pipeline) assembleRequest(ctx context.Context, aspect domain.AspectRatio, scenes []domain.Scene) (ports.AssembleRequest, error) {
+	req := ports.AssembleRequest{Aspect: aspect}
+	for _, sc := range scenes {
+		for _, s := range sc.Shots {
+			shot, err := p.assembleShot(ctx, s)
+			if err != nil {
+				return ports.AssembleRequest{}, fmt.Errorf("shot %s: %w", s.ID, err)
+			}
+			req.Shots = append(req.Shots, shot)
+		}
+	}
+	return req, nil
+}
+
+func (p *Pipeline) assembleShot(ctx context.Context, s domain.Shot) (ports.AssembleShot, error) {
+	kind := domain.AssetKeyframe
+	if s.Tier == domain.TierMotionComic {
+		kind = domain.AssetPanel
+	}
+	ref, ok := firstAsset(s, kind)
+	if !ok {
+		return ports.AssembleShot{}, fmt.Errorf("no %s asset", kind)
+	}
+	img, err := p.Store.Get(ctx, ref.Key)
+	if err != nil {
+		return ports.AssembleShot{}, fmt.Errorf("load %s: %w", kind, err)
+	}
+	lines := make([]ports.AssembleLine, len(s.Dialogue))
+	for i, l := range s.Dialogue {
+		if l.AudioKey == "" {
+			return ports.AssembleShot{}, fmt.Errorf("line %d: no audio", i+1)
+		}
+		audio, err := p.Store.Get(ctx, l.AudioKey)
+		if err != nil {
+			return ports.AssembleShot{}, fmt.Errorf("line %d: load audio: %w", i+1, err)
+		}
+		lines[i] = ports.AssembleLine{StartSec: l.StartSec, Audio: audio}
+	}
+	return ports.AssembleShot{ID: s.ID, DurationSec: s.DurationSec, Image: img, Lines: lines}, nil
+}
+
+// assembleKey is what changes the file. The bytes are hashed, not stored in
+// the key: a keyframe is large, and its hash already identifies it.
+func assembleKey(name string, req ports.AssembleRequest) any {
+	shots := make([]assembleKeyShot, len(req.Shots))
+	for i, s := range req.Shots {
+		lines := make([]assembleKeyLine, len(s.Lines))
+		for j, l := range s.Lines {
+			lines[j] = assembleKeyLine{StartSec: l.StartSec, Audio: sum(l.Audio)}
+		}
+		shots[i] = assembleKeyShot{DurationSec: s.DurationSec, Image: sum(s.Image), Lines: lines}
+	}
+	return struct {
+		Assembler string
+		Aspect    domain.AspectRatio
+		Shots     []assembleKeyShot
+	}{name, req.Aspect, shots}
+}
+
+type assembleKeyShot struct {
+	DurationSec float64
+	Image       string
+	Lines       []assembleKeyLine
+}
+
+type assembleKeyLine struct {
+	StartSec float64
+	Audio    string
+}
 
 // characterSheets gives every character that appears in a keyframe of this
 // chapter a generated reference sheet, so its looks hold from shot to shot.

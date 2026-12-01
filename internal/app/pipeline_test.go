@@ -31,17 +31,18 @@ func newPipeline(t *testing.T, root string) *app.Pipeline {
 		t.Fatal(err)
 	}
 	return &app.Pipeline{
-		Analyzer: fake.Analyzer{},
-		Writer:   fake.Screenwriter{},
-		Images:   fake.Images{},
-		Video:    app.NewVideoRouter(fake.Video{}),
-		Speech:   fake.Speech{},
-		Store:    store,
-		Repo:     store,
-		Style:    "modern seinen anime",
-		MaxUSD:   10, // far above a fake chapter; budget_test.go tests the limit
-		Runs:     store,
-		Clock:    &fake.Clock{Start: testStart, Step: time.Second},
+		Analyzer:  fake.Analyzer{},
+		Writer:    fake.Screenwriter{},
+		Images:    fake.Images{},
+		Video:     app.NewVideoRouter(fake.Video{}),
+		Speech:    fake.Speech{},
+		Assembler: fake.Assembler{},
+		Store:     store,
+		Repo:      store,
+		Style:     "modern seinen anime",
+		MaxUSD:    10, // far above a fake chapter; budget_test.go tests the limit
+		Runs:      store,
+		Clock:     &fake.Clock{Start: testStart, Step: time.Second},
 	}
 }
 

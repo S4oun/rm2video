@@ -22,7 +22,9 @@
 //
 // Providers are fakes unless chosen explicitly, so the command runs offline
 // by default. -image comfyui draws keyframes and character sheets on a local
-// ComfyUI server (docs/comfyui.md).
+// ComfyUI server (docs/comfyui.md). The finished chapter is an mp4 cut by
+// the ffmpeg on PATH from those stills and the voice-over
+// (docs/adr/0015-ffmpeg-assembler.md).
 package main
 
 import (
@@ -43,6 +45,7 @@ import (
 	"rm2video/internal/adapters/comfyui"
 	"rm2video/internal/adapters/elevenlabs"
 	"rm2video/internal/adapters/fake"
+	"rm2video/internal/adapters/ffmpeg"
 	"rm2video/internal/adapters/fsstore"
 	"rm2video/internal/adapters/qwentts"
 	"rm2video/internal/adapters/sysclock"
@@ -94,6 +97,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	assembler, err := ffmpeg.New()
+	if err != nil {
+		return err
+	}
 	speech, err := tf.build()
 	if err != nil {
 		return err
@@ -133,17 +140,18 @@ func run() error {
 	}
 	// Phase 0 wiring: fake providers unless a real one was chosen by flag.
 	p := &app.Pipeline{
-		Analyzer: analyzer,
-		Writer:   writer,
-		Images:   images,
-		Video:    app.NewVideoRouter(fake.Video{}),
-		Speech:   speech,
-		Store:    store,
-		Repo:     store,
-		Style:    *style,
-		MaxUSD:   *maxUSD,
-		Runs:     store,
-		Clock:    sysclock.Clock{},
+		Analyzer:  analyzer,
+		Writer:    writer,
+		Images:    images,
+		Video:     app.NewVideoRouter(fake.Video{}),
+		Speech:    speech,
+		Assembler: assembler,
+		Store:     store,
+		Repo:      store,
+		Style:     *style,
+		MaxUSD:    *maxUSD,
+		Runs:      store,
+		Clock:     sysclock.Clock{},
 
 		TargetSec:    *targetSec,
 		AcceptLength: *acceptLength,
@@ -186,6 +194,10 @@ func run() error {
 		return fmt.Errorf("run chapter %d: %w", *chapter, err)
 	}
 
+	videoPath, err := writeVideo(ctx, store, *out, proj.ID, res.VideoKey)
+	if err != nil {
+		return err
+	}
 	llmFirstTry, llmCalls := res.Ledger.FirstTry(app.StepBible, app.StepScenes)
 	summary := map[string]any{
 		"project":    res.Project.ID,
@@ -199,6 +211,7 @@ func run() error {
 		"limit_usd":  *maxUSD,
 		"cache_hits": res.Ledger.CacheHits(),
 		"steps":      len(res.Ledger.Entries),
+		"video":      videoPath,
 		"llm":        *llmProvider,
 		// LLM calls made in this run and how many were accepted on the
 		// first attempt (phase 0 criterion; the ledger has every attempt).
@@ -209,6 +222,47 @@ func run() error {
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(summary); err != nil {
 		return fmt.Errorf("write summary: %w", err)
+	}
+	return nil
+}
+
+// writeVideo copies the assembled mp4 out of the store to <dir>/<project>.mp4,
+// next to the run the user just asked for. The store copy stays the cache.
+func writeVideo(ctx context.Context, store ports.AssetStore, dir, projectID, key string) (string, error) {
+	if key == "" {
+		return "", fmt.Errorf("assemble: pipeline returned no video")
+	}
+	data, err := store.Get(ctx, key)
+	if err != nil {
+		return "", fmt.Errorf("read assembled video: %w", err)
+	}
+	path := filepath.Join(dir, projectID+".mp4")
+	if err := writeAtomic(path, data); err != nil {
+		return "", fmt.Errorf("write %s: %w", path, err)
+	}
+	return path, nil
+}
+
+// writeAtomic writes via a temp file and rename, so a crash never leaves a
+// half-written mp4 in the output directory.
+func writeAtomic(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("mkdir: %w", err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return fmt.Errorf("temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if _, err := tmp.Write(data); err != nil {
+		return fmt.Errorf("write: %w", errors.Join(err, tmp.Close()))
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("rename: %w", err)
 	}
 	return nil
 }

@@ -507,7 +507,7 @@ type refusingImages struct {
 
 func (r refusingImages) CharacterSheet(ctx context.Context, req ports.CharacterSheetRequest) (ports.Generated, error) {
 	if r.sheet {
-		return ports.Generated{}, fmt.Errorf("fake-image: sheet: %w", ports.ErrContentPolicy)
+		return ports.Generated{}, fmt.Errorf("fake-image/v2: sheet: %w", ports.ErrContentPolicy)
 	}
 	return r.Images.CharacterSheet(ctx, req)
 }
@@ -515,7 +515,7 @@ func (r refusingImages) CharacterSheet(ctx context.Context, req ports.CharacterS
 func (r refusingImages) Keyframe(ctx context.Context, req ports.KeyframeRequest) (ports.Generated, error) {
 	*r.keyframes++
 	if r.keyframe {
-		return ports.Generated{}, fmt.Errorf("fake-image: keyframe: %w", ports.ErrContentPolicy)
+		return ports.Generated{}, fmt.Errorf("fake-image/v2: keyframe: %w", ports.ErrContentPolicy)
 	}
 	return r.Images.Keyframe(ctx, req)
 }

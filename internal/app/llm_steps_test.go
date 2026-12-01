@@ -76,10 +76,10 @@ func TestLLMAttemptsAreBookedOneByOne(t *testing.T) {
 	want := []row{{app.StepBible, 1, 0.01, true}, {app.StepBible, 2, 0.02, false}, {app.StepScenes, 1, 0.03, false}}
 	var llm []row
 	for _, e := range res.Ledger.Entries {
-		if e.ChapterID == "" {
+		if e.Step != app.StepBible && e.Step != app.StepScenes {
 			continue
 		}
-		if e.ShotID != "" || e.Cached || e.Provider != fake.LLMProvider {
+		if e.ChapterID == "" || e.ShotID != "" || e.Cached || e.Provider != fake.LLMProvider {
 			t.Errorf("entry %+v, want a paid chapter-level entry by %s", e, fake.LLMProvider)
 		}
 		llm = append(llm, row{e.Step, e.Attempt, e.CostUSD, e.Rejected})
