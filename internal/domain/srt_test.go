@@ -131,6 +131,67 @@ func TestSRTClock(t *testing.T) {
 	}
 }
 
+// TestChapterSRTSkipsBlankCues is what a player parses. A blank line ends
+// an SRT block, so a line whose text has blank lines inside must stay one
+// block, and a line that is empty or only whitespace must not become a
+// block. Numbers stay 1, 2, 3… and the cues that remain keep their own
+// start and end, including after a mute shot.
+func TestChapterSRTSkipsBlankCues(t *testing.T) {
+	scenes := []Scene{
+		{ID: "sc1", Shots: []Shot{
+			{
+				ID: "s1", DurationSec: 5,
+				Dialogue: []Line{
+					{Text: "Первая строка.\r\n   \r\nВторая строка.", StartSec: 0.25, DurationSec: 1},
+					{Text: " \r\n\t ", StartSec: 1.4, DurationSec: 0.5},
+					{Text: "  Третья.  ", StartSec: 2.4, DurationSec: 1.1},
+				},
+			},
+			{ID: "s2", DurationSec: 3.25},
+		}},
+		{ID: "sc2", Shots: []Shot{{
+			ID: "s3", DurationSec: 4,
+			Dialogue: []Line{
+				{Text: "", StartSec: 0, DurationSec: 0.2},
+				{Text: "После  паузы.\r\n\rтишины.", StartSec: 0.8, DurationSec: 1.25},
+				{Text: "\n\n", StartSec: 2.2, DurationSec: 0.3},
+			},
+		}}},
+	}
+	cues, err := parseSRT(ChapterSRT(scenes))
+	if err != nil {
+		t.Fatalf("parse srt: %v\n%s", err, ChapterSRT(scenes))
+	}
+	// 5 + 3.25 + 0.8 = 9.05. Skipping a blank line does not pull this cue earlier.
+	want := []srtCue{
+		{1, 250, 1250, "Первая строка.\nВторая строка."},
+		{2, 2400, 3500, "Третья."},
+		{3, 9050, 10300, "После  паузы.\nтишины."},
+	}
+	if len(cues) != len(want) {
+		t.Fatalf("cues = %d, want %d\n%#v", len(cues), len(want), cues)
+	}
+	for i, w := range want {
+		g := cues[i]
+		if g.n != w.n || g.start != w.start || g.end != w.end || g.text != w.text {
+			t.Errorf("cue %d = {%d %d→%d %q}, want {%d %d→%d %q}",
+				i+1, g.n, g.start, g.end, g.text, w.n, w.start, w.end, w.text)
+		}
+	}
+
+	blank := []Scene{{Shots: []Shot{{
+		ID: "only-blank", DurationSec: 2,
+		Dialogue: []Line{{Text: "  "}, {Text: "\r\n"}, {Text: "\n \n"}},
+	}}}}
+	cues, err = parseSRT(ChapterSRT(blank))
+	if err != nil {
+		t.Fatalf("parse blank chapter: %v", err)
+	}
+	if len(cues) != 0 {
+		t.Fatalf("a chapter of blank lines wants no cues, got %#v", cues)
+	}
+}
+
 func TestChapterSRTEmpty(t *testing.T) {
 	scenes := []Scene{{Shots: []Shot{
 		{ID: "s1", DurationSec: 4},
@@ -142,6 +203,64 @@ func TestChapterSRTEmpty(t *testing.T) {
 	if got := ChapterSRT(nil); got != "" {
 		t.Fatalf("no scenes wants no cues, got %q", got)
 	}
+}
+
+type srtCue struct {
+	n          int
+	start, end int64
+	text       string
+}
+
+// parseSRT reads the file the way a player does: blocks split on a blank
+// line, then an index, a time span, and the cue text. A blank line inside
+// the text ends the block early, so the parse fails instead of gluing it
+// back together.
+func parseSRT(s string) ([]srtCue, error) {
+	if s == "" {
+		return nil, nil
+	}
+	if strings.Contains(s, "\r") {
+		return nil, fmt.Errorf("srt contains CR; cues must use LF")
+	}
+	if !strings.HasSuffix(s, "\n") {
+		return nil, fmt.Errorf("srt must end with a newline")
+	}
+	if strings.HasSuffix(s, "\n\n") {
+		return nil, fmt.Errorf("blank line after the last block")
+	}
+	lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	var cues []srtCue
+	for i := 0; i < len(lines); {
+		n, err := strconv.Atoi(lines[i])
+		if err != nil {
+			return nil, fmt.Errorf("line %d: cue index %q", i+1, lines[i])
+		}
+		i++
+		if i >= len(lines) {
+			return nil, fmt.Errorf("cue %d: missing time", n)
+		}
+		start, end, err := parseSRTSpan(lines[i])
+		if err != nil {
+			return nil, fmt.Errorf("cue %d: %w", n, err)
+		}
+		i++
+		var text []string
+		for i < len(lines) && lines[i] != "" {
+			text = append(text, lines[i])
+			i++
+		}
+		if len(text) == 0 {
+			return nil, fmt.Errorf("cue %d: empty text", n)
+		}
+		cues = append(cues, srtCue{n: n, start: start, end: end, text: strings.Join(text, "\n")})
+		if i < len(lines) {
+			i++ // the blank separator
+			if i >= len(lines) {
+				return nil, fmt.Errorf("blank line after the last block")
+			}
+		}
+	}
+	return cues, nil
 }
 
 func parseSRTSpan(s string) (int64, int64, error) {
