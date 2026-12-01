@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"testing"
 
 	"rm2video/internal/domain"
@@ -135,6 +137,124 @@ func TestAssembleSilentChapterHasAudio(t *testing.T) {
 	if math.Abs(dur-1) > 0.05 {
 		t.Errorf("duration %v, want 1s", dur)
 	}
+}
+
+// TestSRTCueStartsMatchAudioDelays checks the file a player reads against
+// the delays writeInputs hands to adelay. Same chapter: several shots, a
+// pause between two lines, and a mute shot. writeInputs only stores the
+// inputs, so the test does not run ffmpeg.
+func TestSRTCueStartsMatchAudioDelays(t *testing.T) {
+	first := domain.Shot{
+		ID: "a", Tier: domain.TierStillMotion, DurationSec: 4, Status: domain.ShotPlanned,
+		Dialogue: []domain.Line{
+			{CharacterID: "c1", Text: "Первая."},
+			{Text: "Вторая, после паузы."},
+		},
+	}
+	// 1.0006s is not a whole millisecond, so both sides have to round the same way.
+	if err := first.MarkVoiced([]domain.LineAudio{
+		{Key: "speech/0", DurationSec: 1.0006},
+		{Key: "speech/1", DurationSec: 0.8},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pause := first.Dialogue[1].StartSec - (first.Dialogue[0].StartSec + first.Dialogue[0].DurationSec)
+	if pause <= 0 {
+		t.Fatalf("fixture has no pause between lines: %v", pause)
+	}
+	mute := domain.Shot{
+		ID: "b", Tier: domain.TierStillMotion, DurationSec: 2.5, Status: domain.ShotPlanned,
+	}
+	if err := mute.MarkVoiced(nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(mute.Dialogue) != 0 {
+		t.Fatal("mute shot should have no lines")
+	}
+	last := domain.Shot{
+		ID: "c", Tier: domain.TierStillMotion, DurationSec: 4, Status: domain.ShotPlanned,
+		Dialogue: []domain.Line{{Text: "После немого кадра."}},
+	}
+	if err := last.MarkVoiced([]domain.LineAudio{{Key: "speech/2", DurationSec: 0.4}}); err != nil {
+		t.Fatal(err)
+	}
+	scenes := []domain.Scene{
+		{ID: "sc1", Shots: []domain.Shot{first, mute}},
+		{ID: "sc2", Shots: []domain.Shot{last}},
+	}
+
+	req := ports.AssembleRequest{Aspect: domain.AspectVertical}
+	for _, sc := range scenes {
+		for _, s := range sc.Shots {
+			shot := ports.AssembleShot{ID: s.ID, DurationSec: s.DurationSec, Image: []byte("png")}
+			for _, l := range s.Dialogue {
+				shot.Lines = append(shot.Lines, ports.AssembleLine{StartSec: l.StartSec, Audio: []byte("wav")})
+			}
+			req.Shots = append(req.Shots, shot)
+		}
+	}
+
+	_, lines, _, err := writeInputs(t.TempDir(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	starts, err := srtCueStartMS(domain.ChapterSRT(scenes))
+	if err != nil {
+		t.Fatalf("parse srt: %v", err)
+	}
+	if len(starts) != len(lines) || len(lines) < 3 {
+		t.Fatalf("srt cues = %d, audio delays = %d, want one cue per line and at least 3", len(starts), len(lines))
+	}
+	for i, l := range lines {
+		want := int64(delayMS(l.delay))
+		if starts[i] != want {
+			t.Errorf("cue %d starts at %d ms, ffmpeg adelay is %d ms (%.6fs)", i+1, starts[i], want, l.delay)
+		}
+	}
+	if lines[len(lines)-1].delay <= mute.DurationSec {
+		t.Fatalf("last delay %.6fs does not include the mute shot of %.3fs", lines[len(lines)-1].delay, mute.DurationSec)
+	}
+}
+
+// srtCueStartMS reads each block's start the way a player does, in milliseconds.
+func srtCueStartMS(srt string) ([]int64, error) {
+	if srt == "" || !strings.HasSuffix(srt, "\n") || strings.HasSuffix(srt, "\n\n") {
+		return nil, fmt.Errorf("srt block framing is wrong")
+	}
+	var starts []int64
+	for i, block := range strings.Split(strings.TrimSuffix(srt, "\n"), "\n\n") {
+		blockLines := strings.Split(block, "\n")
+		if len(blockLines) < 2 {
+			return nil, fmt.Errorf("block %d: %q", i+1, block)
+		}
+		span := strings.Split(blockLines[1], " --> ")
+		if len(span) != 2 {
+			return nil, fmt.Errorf("block %d time %q", i+1, blockLines[1])
+		}
+		ms, err := srtClockMS(span[0])
+		if err != nil {
+			return nil, fmt.Errorf("block %d: %w", i+1, err)
+		}
+		starts = append(starts, ms)
+	}
+	return starts, nil
+}
+
+func srtClockMS(s string) (int64, error) {
+	parts := strings.FieldsFunc(s, func(r rune) bool { return r == ':' || r == ',' })
+	if len(parts) != 4 {
+		return 0, fmt.Errorf("clock %q", s)
+	}
+	var ms int64
+	scale := []int64{3_600_000, 60_000, 1000, 1}
+	for i, p := range parts {
+		n, err := strconv.ParseInt(p, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("clock %q: %w", s, err)
+		}
+		ms += n * scale[i]
+	}
+	return ms, nil
 }
 
 func TestAssembleReportsMissingFFmpeg(t *testing.T) {
