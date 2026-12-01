@@ -24,7 +24,8 @@
 // by default. -image comfyui draws keyframes and character sheets on a local
 // ComfyUI server (docs/comfyui.md). The finished chapter is an mp4 cut by
 // the ffmpeg on PATH from those stills and the voice-over
-// (docs/adr/0015-ffmpeg-assembler.md).
+// (docs/adr/0015-ffmpeg-assembler.md). Subtitles for the same line timings
+// are written next to it as <out>/<id>.srt (docs/adr/0016-chapter-srt.md).
 package main
 
 import (
@@ -198,6 +199,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	srtPath, err := writeSubtitles(*out, proj.ID, domain.ChapterSRT(res.Scenes))
+	if err != nil {
+		return err
+	}
 	llmFirstTry, llmCalls := res.Ledger.FirstTry(app.StepBible, app.StepScenes)
 	summary := map[string]any{
 		"project":    res.Project.ID,
@@ -212,6 +217,7 @@ func run() error {
 		"cache_hits": res.Ledger.CacheHits(),
 		"steps":      len(res.Ledger.Entries),
 		"video":      videoPath,
+		"subtitles":  srtPath,
 		"llm":        *llmProvider,
 		// LLM calls made in this run and how many were accepted on the
 		// first attempt (phase 0 criterion; the ledger has every attempt).
@@ -243,8 +249,19 @@ func writeVideo(ctx context.Context, store ports.AssetStore, dir, projectID, key
 	return path, nil
 }
 
+// writeSubtitles writes the chapter SRT next to the mp4. The string is
+// domain.ChapterSRT of the scenes just assembled, so the cues use the line
+// timings the voice and the video already use.
+func writeSubtitles(dir, projectID, srt string) (string, error) {
+	path := filepath.Join(dir, projectID+".srt")
+	if err := writeAtomic(path, []byte(srt)); err != nil {
+		return "", fmt.Errorf("write subtitles: %w", err)
+	}
+	return path, nil
+}
+
 // writeAtomic writes via a temp file and rename, so a crash never leaves a
-// half-written mp4 in the output directory.
+// half-written mp4 or srt in the output directory.
 func writeAtomic(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("mkdir: %w", err)

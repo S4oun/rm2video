@@ -66,6 +66,25 @@ func TestTTSFlagsBuild(t *testing.T) {
 	}
 }
 
+func TestWriteSubtitles(t *testing.T) {
+	dir := t.TempDir()
+	const body = "1\n00:00:00,250 --> 00:00:01,250\nРаз.\n"
+	path, err := writeSubtitles(dir, "demo", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != filepath.Join(dir, "demo.srt") {
+		t.Fatalf("path = %s", path)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != body {
+		t.Fatalf("wrote %q", got)
+	}
+}
+
 func TestLoadCast(t *testing.T) {
 	dir := t.TempDir()
 	write := func(body string) string {
