@@ -338,6 +338,8 @@ func voiceChain(b *strings.Builder, first int, lines []lineIn, total float64, ou
 
 // duckChain loops the bed to the chapter, lowers it, fades it out at the
 // end, compresses it whenever [voice] speaks and mixes the two into [a].
+// The limiter catches the first milliseconds of a phrase, before the
+// compressor has pulled the bed down, so a loud line does not clip.
 func duckChain(b *strings.Builder, music int, total float64) {
 	fade := math.Min(musicFadeSec, total/2)
 	fmt.Fprintf(b, ";[%d:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:%s,asetpts=PTS-STARTPTS,"+
@@ -345,7 +347,7 @@ func duckChain(b *strings.Builder, music int, total float64) {
 		music, sec(total), musicGain, sec(total-fade), sec(fade))
 	b.WriteString("[voice]asplit=2[vmain][vkey];")
 	b.WriteString("[bed][vkey]sidechaincompress=threshold=0.02:ratio=8:attack=20:release=400[ducked];")
-	fmt.Fprintf(b, "[vmain][ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,atrim=0:%s,asetpts=PTS-STARTPTS[a]",
+	fmt.Fprintf(b, "[vmain][ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95:level=0,atrim=0:%s,asetpts=PTS-STARTPTS[a]",
 		sec(total))
 }
 

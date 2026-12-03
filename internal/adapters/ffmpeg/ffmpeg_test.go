@@ -396,7 +396,7 @@ func TestFilterGraphRecipe(t *testing.T) {
 			want: []string{
 				"[1:a]aresample=48000", "adelay=500:all=1", "[voice];",
 				"[2:a]aresample=48000", "volume=0.316", "afade=t=out:st=1.000:d=1.000[bed]",
-				"[bed][vkey]sidechaincompress", "[vmain][ducked]amix=inputs=2", "[a]",
+				"[bed][vkey]sidechaincompress", "[vmain][ducked]amix=inputs=2", "alimiter=limit=0.95:level=0", "[a]",
 			},
 		},
 		{
@@ -491,7 +491,7 @@ func TestAssembleClipsAndMusic(t *testing.T) {
 }
 
 // TestAssembleStillMoves checks the zoom is real: the first and the last
-// frame of a still differ, and a clip is not replaced by its keyframe.
+// frame of a still differ.
 func TestAssembleStillMoves(t *testing.T) {
 	requireFFmpeg(t)
 	out, err := (Assembler{}).Assemble(context.Background(), ports.AssembleRequest{
@@ -553,4 +553,35 @@ func clipBytes(t *testing.T, sec float64) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+// TestWriteInputsPlaysClipOverImage: a shot with a Clip is cut from the
+// clip, one without from its picture. A regression here would turn T2/T3
+// into stills with every other test still green.
+func TestWriteInputsPlaysClipOverImage(t *testing.T) {
+	tests := []struct {
+		name     string
+		shot     ports.AssembleShot
+		wantClip bool
+		wantData string
+	}{
+		{name: "still", shot: ports.AssembleShot{ID: "a", DurationSec: 1, Image: []byte("png")}, wantData: "png"},
+		{name: "clip", shot: ports.AssembleShot{ID: "b", DurationSec: 1, Image: []byte("png"), Clip: []byte("mp4")},
+			wantClip: true, wantData: "mp4"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			in, err := writeInputs(t.TempDir(), ports.AssembleRequest{Shots: []ports.AssembleShot{tc.shot}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(in.shots) != 1 || in.shots[0].clip != tc.wantClip {
+				t.Fatalf("shots %+v, want clip=%v", in.shots, tc.wantClip)
+			}
+			data, err := os.ReadFile(in.shots[0].path)
+			if err != nil || string(data) != tc.wantData {
+				t.Errorf("input file holds %q, %v; want %q", data, err, tc.wantData)
+			}
+		})
+	}
 }
