@@ -87,8 +87,8 @@ func TestAssembleVerticalMaster(t *testing.T) {
 			}
 		case "audio":
 			audio = true
-			if s.CodecName != "aac" {
-				t.Errorf("audio codec %q, want aac", s.CodecName)
+			if s.CodecName != "aac" || s.Channels != 2 {
+				t.Errorf("audio stream %+v, want stereo aac", s)
 			}
 		}
 	}
@@ -194,10 +194,11 @@ func TestSRTCueStartsMatchAudioDelays(t *testing.T) {
 		}
 	}
 
-	_, lines, _, err := writeInputs(t.TempDir(), req)
+	in, err := writeInputs(t.TempDir(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
+	lines := in.lines
 	starts, err := srtCueStartMS(domain.ChapterSRT(scenes))
 	if err != nil {
 		t.Fatalf("parse srt: %v", err)
@@ -339,6 +340,7 @@ type probeStream struct {
 	Width     int    `json:"width"`
 	Height    int    `json:"height"`
 	PixFmt    string `json:"pix_fmt"`
+	Channels  int    `json:"channels"`
 }
 
 func ffprobe(t *testing.T, path string) probeDoc {
@@ -353,4 +355,202 @@ func ffprobe(t *testing.T, path string) probeDoc {
 		t.Fatal(err)
 	}
 	return doc
+}
+
+// TestFilterGraphRecipe checks which chain each kind of shot gets and how
+// the bed is wired, without running ffmpeg.
+func TestFilterGraphRecipe(t *testing.T) {
+	still := func(path string) shotIn { return shotIn{path: path, dur: 2} }
+	tests := []struct {
+		name    string
+		in      inputs
+		want    []string
+		notWant []string
+	}{
+		{
+			name: "first still zooms in, second zooms out",
+			in:   inputs{shots: []shotIn{still("a.png"), still("b.png")}, total: 4},
+			want: []string{
+				"[0:v]scale=3840:2160", "zoompan=z=1+0.08*on/59:", "s=1920x1080",
+				"[1:v]scale=3840:2160", "zoompan=z=1.08-0.08*on/59:",
+				"concat=n=2:v=1:a=0[v]", "[2:a]apad,atrim=0:4.000,asetpts=PTS-STARTPTS[a]",
+			},
+			notWant: []string{"tpad", "sidechaincompress", "[voice]"},
+		},
+		{
+			name: "clip is fitted, held on its last frame and cut to the shot",
+			in:   inputs{shots: []shotIn{{path: "c.mp4", dur: 3, clip: true}}, total: 3},
+			want: []string{
+				"[0:v]scale=1920:1080:force_original_aspect_ratio=decrease",
+				"tpad=stop_mode=clone:stop_duration=3.000,trim=duration=3.000",
+			},
+			notWant: []string{"zoompan"},
+		},
+		{
+			name: "music is ducked under the voice",
+			in: inputs{
+				shots: []shotIn{still("a.png")},
+				lines: []lineIn{{path: "l.wav", delay: 0.5}},
+				music: "music", total: 2,
+			},
+			want: []string{
+				"[1:a]aresample=48000", "adelay=500:all=1", "[voice];",
+				"[2:a]aresample=48000", "volume=0.316", "afade=t=out:st=1.000:d=1.000[bed]",
+				"[bed][vkey]sidechaincompress", "[vmain][ducked]amix=inputs=2", "[a]",
+			},
+		},
+		{
+			name: "music under a silent chapter takes the input after the silence",
+			in:   inputs{shots: []shotIn{still("a.png")}, music: "music", total: 4},
+			want: []string{"[1:a]apad,atrim=0:4.000,asetpts=PTS-STARTPTS[voice]", "[2:a]aresample", "st=2.500:d=1.500[bed]"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := filterGraph(1920, 1080, tc.in)
+			for _, w := range tc.want {
+				if !strings.Contains(g, w) {
+					t.Errorf("graph lacks %q:\n%s", w, g)
+				}
+			}
+			for _, w := range tc.notWant {
+				if strings.Contains(g, w) {
+					t.Errorf("graph has %q:\n%s", w, g)
+				}
+			}
+		})
+	}
+}
+
+func TestCommandArgsLoopsMusicAfterVoice(t *testing.T) {
+	in := inputs{
+		shots: []shotIn{{path: "a.png", dur: 1}, {path: "c.mp4", dur: 1, clip: true}},
+		lines: []lineIn{{path: "l.wav"}},
+		music: "music", total: 2,
+	}
+	args := strings.Join(commandArgs(1080, 1920, in, "out.mp4"), " ")
+	for _, w := range []string{
+		"-loop 1 -framerate 30 -t 1.000 -i a.png -i c.mp4 -i l.wav -stream_loop -1 -i music",
+		"-ac 2", "-t 2.000",
+	} {
+		if !strings.Contains(args, w) {
+			t.Errorf("args lack %q: %s", w, args)
+		}
+	}
+	if strings.Contains(args, "anullsrc") {
+		t.Errorf("a voiced chapter needs no silence source: %s", args)
+	}
+}
+
+// TestAssembleClipsAndMusic cuts a 16:9 chapter: a still, a clip shorter
+// than its shot and one longer, with music under the voice.
+func TestAssembleClipsAndMusic(t *testing.T) {
+	requireFFmpeg(t)
+	short := clipBytes(t, 1)
+	long := clipBytes(t, 3)
+	req := ports.AssembleRequest{
+		Aspect: domain.AspectHorizontal,
+		Music:  sineWav(t, 440, 1.3, 0.25),
+		Shots: []ports.AssembleShot{
+			{ID: "still", DurationSec: 1, Image: pngBytes(t, color.NRGBA{R: 200, A: 255})},
+			{
+				ID: "short-clip", DurationSec: 2, Image: pngBytes(t, color.NRGBA{G: 200, A: 255}), Clip: short,
+				Lines: []ports.AssembleLine{{StartSec: 0.3, Audio: wavBytes(t, 24000, 0.5)}},
+			},
+			{ID: "long-clip", DurationSec: 1.5, Image: pngBytes(t, color.NRGBA{B: 200, A: 255}), Clip: long},
+		},
+	}
+	out, err := (Assembler{}).Assemble(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := t.TempDir() + "/chapter.mp4"
+	if err := os.WriteFile(path, out.Data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	probe := ffprobe(t, path)
+	var video, audio bool
+	for _, s := range probe.Streams {
+		switch s.CodecType {
+		case "video":
+			video = s.CodecName == "h264" && s.Width == 1920 && s.Height == 1080 && s.PixFmt == "yuv420p"
+		case "audio":
+			audio = s.CodecName == "aac" && s.Channels == 2
+		}
+	}
+	if !video || !audio {
+		t.Fatalf("streams %+v, want h264 1920x1080 yuv420p and stereo aac", probe.Streams)
+	}
+	dur, err := strconv.ParseFloat(probe.Format.Duration, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(dur-4.5) > 0.05 {
+		t.Errorf("duration %v, want 4.5 (clips cut or held to their shots)", dur)
+	}
+}
+
+// TestAssembleStillMoves checks the zoom is real: the first and the last
+// frame of a still differ, and a clip is not replaced by its keyframe.
+func TestAssembleStillMoves(t *testing.T) {
+	requireFFmpeg(t)
+	out, err := (Assembler{}).Assemble(context.Background(), ports.AssembleRequest{
+		Aspect: domain.AspectSquare,
+		Shots:  []ports.AssembleShot{{ID: "s", DurationSec: 2, Image: gradientPNG(t)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := t.TempDir() + "/still.mp4"
+	if err := os.WriteFile(path, out.Data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	first := frameAt(t, path, 0)
+	last := frameAt(t, path, 1.9)
+	if bytes.Equal(first, last) {
+		t.Fatal("first and last frame are identical: the still did not move")
+	}
+}
+
+func gradientPNG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, 256, 256))
+	for y := range 256 {
+		for x := range 256 {
+			img.Set(x, y, color.NRGBA{R: uint8(x), G: uint8(y), B: uint8((x * y) >> 8), A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// frameAt decodes one frame as raw grey bytes, small enough to compare.
+func frameAt(t *testing.T, path string, at float64) []byte {
+	t.Helper()
+	cmd := exec.Command("ffmpeg", "-v", "error", "-ss", sec(at), "-i", path,
+		"-frames:v", "1", "-vf", "scale=64:64", "-pix_fmt", "gray", "-f", "rawvideo", "-")
+	raw, err := cmd.Output()
+	if err != nil || len(raw) != 64*64 {
+		t.Fatalf("frame at %v: %d bytes, %v", at, len(raw), err)
+	}
+	return raw
+}
+
+// clipBytes makes a test-pattern H.264 clip of the given length.
+func clipBytes(t *testing.T, sec float64) []byte {
+	t.Helper()
+	path := t.TempDir() + "/clip.mp4"
+	cmd := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+		fmt.Sprintf("testsrc2=s=320x240:r=24:d=%g", sec), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", path)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("make clip: %v: %s", err, out)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }

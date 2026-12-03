@@ -1,5 +1,7 @@
-// Package ffmpeg assembles a chapter's stills and voice into one mp4 by
-// running the system ffmpeg binary. It links nothing: no cgo, no libav.
+// Package ffmpeg assembles a chapter's stills, clips, voice and music into
+// one mp4 by running the system ffmpeg binary. It links nothing: no cgo,
+// no libav. See docs/adr/0015-ffmpeg-assembler.md and
+// docs/adr/0017-assembler-motion-clips-music.md.
 package ffmpeg
 
 import (
@@ -17,10 +19,28 @@ import (
 	"rm2video/internal/ports"
 )
 
-// provider is the recipe: each still held for its shot length, scaled to
-// the project's frame, H.264 yuv420p, AAC. Bump it when the file changes
-// for the same inputs, so an old cache entry is not served.
-const provider = "ffmpeg/still-aac-v1"
+// provider is the recipe: a slow zoom over each still, each clip cut or
+// held to its shot length, all fitted to the project's frame; voice at its
+// timings over an optional music bed ducked under it; H.264 yuv420p, AAC
+// stereo. Bump it when the file changes for the same inputs, so an old
+// cache entry is not served. v1 ("ffmpeg/still-aac-v1") held stills still.
+const provider = "ffmpeg/motion-duck-v2"
+
+// Recipe constants. They are part of the recipe name, not of the request:
+// changing one changes the file, so it bumps provider.
+const (
+	fps = 30
+	// zoomSpan is how far a still zooms over its shot: 8% of the frame.
+	zoomSpan = 0.08
+	// superSample is how much a still is enlarged before zoompan, whose
+	// crop moves in whole source pixels: at 2x a step is half an output
+	// pixel, so the zoom does not visibly jitter.
+	superSample = 2
+	// musicGain is the bed's level before ducking, about -10 dB.
+	musicGain = 0.316
+	// musicFadeSec fades the bed out at the end of the chapter.
+	musicFadeSec = 1.5
+)
 
 // Assembler is the local ffmpeg. Bin is the executable; empty means
 // "ffmpeg" on PATH.
@@ -46,9 +66,12 @@ func (Assembler) EstimateAssemble(context.Context, ports.AssembleRequest) (float
 	return 0, nil
 }
 
-// Assemble writes one vertical (or otherwise aspect-correct) mp4. Each
-// shot's picture is held for DurationSec; each line's WAV starts at
-// StartSec within its shot. The file lasts as long as the shots do.
+// Assemble writes one mp4 in the project's frame format. A shot with a Clip
+// plays it, cut or held on its last frame to DurationSec; a shot without
+// one zooms slowly over its Image for DurationSec. Each line's WAV starts
+// at StartSec within its shot; Music, if any, loops under the whole
+// chapter and is ducked under the voice. The file lasts as long as the
+// shots do.
 func (a Assembler) Assemble(ctx context.Context, req ports.AssembleRequest) (ports.Generated, error) {
 	if err := ctx.Err(); err != nil {
 		return ports.Generated{}, fmt.Errorf("ffmpeg: %w", err)
@@ -72,12 +95,12 @@ func (a Assembler) Assemble(ctx context.Context, req ports.AssembleRequest) (por
 	// The mp4 is read back before return; a leftover temp dir is not the result.
 	defer func() { _ = os.RemoveAll(dir) }()
 
-	shots, lines, total, err := writeInputs(dir, req)
+	in, err := writeInputs(dir, req)
 	if err != nil {
 		return ports.Generated{}, err
 	}
 	outPath := filepath.Join(dir, "chapter.mp4")
-	cmd := exec.CommandContext(ctx, bin, commandArgs(w, h, total, shots, lines, outPath)...)
+	cmd := exec.CommandContext(ctx, bin, commandArgs(w, h, in, outPath)...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -149,6 +172,7 @@ func validate(req ports.AssembleRequest) error {
 type shotIn struct {
 	path string
 	dur  float64
+	clip bool // path is a video, not a still
 }
 
 type lineIn struct {
@@ -156,93 +180,173 @@ type lineIn struct {
 	delay float64 // seconds from the start of the chapter
 }
 
-func writeInputs(dir string, req ports.AssembleRequest) ([]shotIn, []lineIn, float64, error) {
-	var shots []shotIn
-	var lines []lineIn
-	var at float64
+// inputs is a chapter written to disk: the files ffmpeg reads, in order.
+type inputs struct {
+	shots []shotIn
+	lines []lineIn
+	music string // empty: no bed
+	total float64
+}
+
+func writeInputs(dir string, req ports.AssembleRequest) (inputs, error) {
+	var in inputs
 	for i, s := range req.Shots {
-		img := filepath.Join(dir, fmt.Sprintf("shot-%02d.png", i))
-		if err := os.WriteFile(img, s.Image, 0o600); err != nil {
-			return nil, nil, 0, fmt.Errorf("ffmpeg: write picture: %w", err)
+		shot := shotIn{path: filepath.Join(dir, fmt.Sprintf("shot-%02d.png", i)), dur: s.DurationSec}
+		data := s.Image
+		if len(s.Clip) > 0 {
+			shot = shotIn{path: filepath.Join(dir, fmt.Sprintf("clip-%02d.mp4", i)), dur: s.DurationSec, clip: true}
+			data = s.Clip
 		}
-		shots = append(shots, shotIn{path: img, dur: s.DurationSec})
+		if err := os.WriteFile(shot.path, data, 0o600); err != nil {
+			return inputs{}, fmt.Errorf("ffmpeg: write shot %s: %w", s.ID, err)
+		}
+		in.shots = append(in.shots, shot)
 		for j, l := range s.Lines {
 			p := filepath.Join(dir, fmt.Sprintf("line-%02d-%02d.wav", i, j))
 			if err := os.WriteFile(p, l.Audio, 0o600); err != nil {
-				return nil, nil, 0, fmt.Errorf("ffmpeg: write audio: %w", err)
+				return inputs{}, fmt.Errorf("ffmpeg: write audio: %w", err)
 			}
-			lines = append(lines, lineIn{path: p, delay: at + l.StartSec})
+			in.lines = append(in.lines, lineIn{path: p, delay: in.total + l.StartSec})
 		}
-		at += s.DurationSec
+		in.total += s.DurationSec
 	}
-	return shots, lines, at, nil
+	if len(req.Music) > 0 {
+		in.music = filepath.Join(dir, "music")
+		if err := os.WriteFile(in.music, req.Music, 0o600); err != nil {
+			return inputs{}, fmt.Errorf("ffmpeg: write music: %w", err)
+		}
+	}
+	return in, nil
 }
 
-func commandArgs(w, h int, total float64, shots []shotIn, lines []lineIn, outPath string) []string {
+// commandArgs lists the inputs in the order filterGraph indexes them:
+// shots, then voice lines (or one silence source if there are none), then
+// the music bed.
+func commandArgs(w, h int, in inputs, outPath string) []string {
 	args := []string{"-y", "-hide_banner", "-loglevel", "error"}
-	for _, s := range shots {
-		args = append(args, "-loop", "1", "-framerate", "30", "-t", sec(s.dur), "-i", s.path)
+	for _, s := range in.shots {
+		if s.clip {
+			args = append(args, "-i", s.path)
+			continue
+		}
+		args = append(args, "-loop", "1", "-framerate", strconv.Itoa(fps), "-t", sec(s.dur), "-i", s.path)
 	}
-	for _, l := range lines {
+	for _, l := range in.lines {
 		args = append(args, "-i", l.path)
 	}
-	if len(lines) == 0 {
-		args = append(args, "-f", "lavfi", "-t", sec(total), "-i", "anullsrc=r=48000:cl=mono")
+	if len(in.lines) == 0 {
+		args = append(args, "-f", "lavfi", "-t", sec(in.total), "-i", "anullsrc=r=48000:cl=stereo")
 	}
-	delays := make([]float64, len(lines))
-	for i, l := range lines {
-		delays[i] = l.delay
+	if in.music != "" {
+		args = append(args, "-stream_loop", "-1", "-i", in.music)
 	}
 	args = append(args,
-		"-filter_complex", filterGraph(w, h, len(shots), len(lines), total, delays),
+		"-filter_complex", filterGraph(w, h, in),
 		"-map", "[v]", "-map", "[a]",
-		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage", "-pix_fmt", "yuv420p", "-r", "30",
-		"-c:a", "aac", "-ar", "48000", "-ac", "1", "-b:a", "128k",
-		"-t", sec(total),
+		"-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-r", strconv.Itoa(fps),
+		"-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "160k",
+		"-t", sec(in.total),
 		"-movflags", "+faststart",
 		outPath,
 	)
 	return args
 }
 
-// filterGraph holds each still for the length already limited on its input,
-// concatenates them, and lays every voice line at its chapter offset. With
-// no lines it still emits an AAC track of silence, so the file always has
-// audio. amix normalize is off: the default would fade the voices out.
-func filterGraph(w, h, nShots, nLines int, total float64, delays []float64) string {
+// filterGraph builds one video chain per shot and concatenates them, then
+// lays every voice line at its chapter offset and, with music, mixes in the
+// bed ducked under that voice. With no lines it still emits an AAC track,
+// so the file always has audio. amix normalize is off: the default would
+// fade the voices out.
+func filterGraph(w, h int, in inputs) string {
 	var b strings.Builder
-	for i := range nShots {
-		fmt.Fprintf(&b, "[%d:v]scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=30,format=yuv420p,setpts=PTS-STARTPTS[v%d];",
-			i, w, h, w, h, i)
+	for i, s := range in.shots {
+		if s.clip {
+			clipChain(&b, i, w, h, s.dur)
+		} else {
+			stillChain(&b, i, w, h, s.dur)
+		}
 	}
-	for i := range nShots {
+	for i := range in.shots {
 		fmt.Fprintf(&b, "[v%d]", i)
 	}
-	fmt.Fprintf(&b, "concat=n=%d:v=1:a=0[v];", nShots)
+	fmt.Fprintf(&b, "concat=n=%d:v=1:a=0[v];", len(in.shots))
 
-	totalS := sec(total)
-	audio := func(index int, delayMs int) {
-		fmt.Fprintf(&b, "[%d:a]aformat=sample_fmts=fltp:channel_layouts=mono,aresample=48000,adelay=%d:all=1",
-			nShots+index, delayMs)
+	voice := "[a]"
+	if in.music != "" {
+		voice = "[voice]"
 	}
-	switch nLines {
-	case 0:
-		fmt.Fprintf(&b, "[%d:a]apad,atrim=0:%s,asetpts=PTS-STARTPTS[a]", nShots, totalS)
-	case 1:
-		audio(0, delayMS(delays[0]))
-		fmt.Fprintf(&b, ",apad,atrim=0:%s,asetpts=PTS-STARTPTS[a]", totalS)
-	default:
-		for i, d := range delays {
-			audio(i, delayMS(d))
-			fmt.Fprintf(&b, "[a%d];", i)
-		}
-		for i := range nLines {
-			fmt.Fprintf(&b, "[a%d]", i)
-		}
-		fmt.Fprintf(&b, "amix=inputs=%d:duration=longest:dropout_transition=0:normalize=0,apad,atrim=0:%s,asetpts=PTS-STARTPTS[a]",
-			nLines, totalS)
+	voiceChain(&b, len(in.shots), in.lines, in.total, voice)
+	if in.music != "" {
+		musicIndex := len(in.shots) + max(len(in.lines), 1)
+		duckChain(&b, musicIndex, in.total)
 	}
 	return b.String()
+}
+
+// stillChain fits the picture to the frame at superSample size and zooms
+// over it for the whole shot: even shots in, odd shots out, so two
+// neighbours do not repeat one move.
+func stillChain(b *strings.Builder, i, w, h int, dur float64) {
+	frames := max(int(math.Round(dur*fps)), 1)
+	steps := max(frames-1, 1)
+	zoom := fmt.Sprintf("1+%g*on/%d", zoomSpan, steps)
+	if i%2 == 1 {
+		zoom = fmt.Sprintf("%g-%g*on/%d", 1+zoomSpan, zoomSpan, steps)
+	}
+	sw, sh := w*superSample, h*superSample
+	fmt.Fprintf(b, "[%d:v]scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"+
+		"zoompan=z=%s:x=iw/2-(iw/zoom/2):y=ih/2-(ih/zoom/2):d=1:s=%dx%d:fps=%d,"+
+		"setsar=1,format=yuv420p,trim=duration=%s,setpts=PTS-STARTPTS[v%d];",
+		i, sw, sh, sw, sh, zoom, w, h, fps, sec(dur), i)
+}
+
+// clipChain fits the clip to the frame and makes it last exactly the shot:
+// a longer clip is cut, a shorter one holds its last frame. The clip's own
+// audio is dropped; the shot's voice comes from the lines.
+func clipChain(b *strings.Builder, i, w, h int, dur float64) {
+	fmt.Fprintf(b, "[%d:v]scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"+
+		"fps=%d,format=yuv420p,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=%s,trim=duration=%s,setpts=PTS-STARTPTS[v%d];",
+		i, w, h, w, h, fps, sec(dur), sec(dur), i)
+}
+
+// voiceChain mixes the lines at their delays into one stereo track exactly
+// total long, labelled out.
+func voiceChain(b *strings.Builder, first int, lines []lineIn, total float64, out string) {
+	totalS := sec(total)
+	line := func(index int, delay float64) {
+		fmt.Fprintf(b, "[%d:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,adelay=%d:all=1",
+			first+index, delayMS(delay))
+	}
+	switch len(lines) {
+	case 0:
+		fmt.Fprintf(b, "[%d:a]apad,atrim=0:%s,asetpts=PTS-STARTPTS%s", first, totalS, out)
+	case 1:
+		line(0, lines[0].delay)
+		fmt.Fprintf(b, ",apad,atrim=0:%s,asetpts=PTS-STARTPTS%s", totalS, out)
+	default:
+		for i, l := range lines {
+			line(i, l.delay)
+			fmt.Fprintf(b, "[a%d];", i)
+		}
+		for i := range lines {
+			fmt.Fprintf(b, "[a%d]", i)
+		}
+		fmt.Fprintf(b, "amix=inputs=%d:duration=longest:dropout_transition=0:normalize=0,apad,atrim=0:%s,asetpts=PTS-STARTPTS%s",
+			len(lines), totalS, out)
+	}
+}
+
+// duckChain loops the bed to the chapter, lowers it, fades it out at the
+// end, compresses it whenever [voice] speaks and mixes the two into [a].
+func duckChain(b *strings.Builder, music int, total float64) {
+	fade := math.Min(musicFadeSec, total/2)
+	fmt.Fprintf(b, ";[%d:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:%s,asetpts=PTS-STARTPTS,"+
+		"volume=%g,afade=t=out:st=%s:d=%s[bed];",
+		music, sec(total), musicGain, sec(total-fade), sec(fade))
+	b.WriteString("[voice]asplit=2[vmain][vkey];")
+	b.WriteString("[bed][vkey]sidechaincompress=threshold=0.02:ratio=8:attack=20:release=400[ducked];")
+	fmt.Fprintf(b, "[vmain][ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,atrim=0:%s,asetpts=PTS-STARTPTS[a]",
+		sec(total))
 }
 
 func sec(d float64) string { return strconv.FormatFloat(d, 'f', 3, 64) }

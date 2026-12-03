@@ -2,7 +2,7 @@
 
 Сервис, который превращает ранобе и мангу в видео: текст или страницы → Story Bible → сценарий → shot list → озвучка → ключевые кадры → анимация → сборка.
 
-Сейчас в репозитории фаза 0: рабочее ядро на фейковых провайдерах. Пайплайн проходит целиком, считает стоимость и кэширует генерации. В конце он собирает mp4 системным ffmpeg: кадры и озвучка, вертикальный H.264 с AAC ([ADR-0015](docs/adr/0015-ffmpeg-assembler.md)). Файл — `out/<id>.mp4`, id берётся из имени входного файла. Рядом лежит `out/<id>.srt`: субтитры по тем же таймингам реплик ([ADR-0016](docs/adr/0016-chapter-srt.md)). Картинки (keyframe и листы персонажей) можно рисовать на своей видеокарте через локальный ComfyUI, флаг `-image comfyui`, см. [docs/comfyui.md](docs/comfyui.md).
+Сейчас в репозитории фаза 0: рабочее ядро на фейковых провайдерах. Пайплайн проходит целиком, считает стоимость и кэширует генерации. В конце он собирает mp4 системным ffmpeg в формате проекта (`-aspect`, по умолчанию 9:16): H.264 с AAC, медленный зум по картинкам T0/T1, клипы T2/T3, озвучка по таймингам ([ADR-0015](docs/adr/0015-ffmpeg-assembler.md)). Флаг `-music track.mp3` кладёт под главу ваш трек и приглушает его под речью ([ADR-0017](docs/adr/0017-assembler-motion-clips-music.md)). Файл — `out/projects/<id>/chapter-001.mp4`, id берётся из имени входного файла. Рядом лежит `chapter-001.srt`: субтитры по тем же таймингам реплик ([ADR-0016](docs/adr/0016-chapter-srt.md)). Картинки (keyframe и листы персонажей) можно рисовать на своей видеокарте через локальный ComfyUI, флаг `-image comfyui`, см. [docs/comfyui.md](docs/comfyui.md).
 
 ## Быстрый старт
 
@@ -12,7 +12,7 @@ make demo    # прогон демо-главы, результат в ./out
 make demo    # второй прогон: spent_usd = 0, всё из кэша
 ```
 
-Нужны Go 1.24+, Python 3.11+, `golangci-lint` v2, `ruff` и `ffmpeg` в `PATH` (`ffprobe` идёт с ним). Без ffmpeg `make demo` останавливается с ошибкой и ролик не собирается. Для Python-тестов: `pip install -e "workers/ml[dev]"`.
+Нужны Go 1.24+, Python 3.11+, `golangci-lint` v2, `ruff` и `ffmpeg` в `PATH` (`ffprobe` идёт с ним). Без ffmpeg `make demo` останавливается с ошибкой и ролик не собирается. На Windows: `winget install Gyan.FFmpeg`. Образ со всем нужным для `make check`, ffmpeg включительно, собирается из [scripts/check-image/Dockerfile](scripts/check-image/Dockerfile). Для Python-тестов: `pip install -e "workers/ml[dev]"`.
 
 ### Настоящий LLM
 
@@ -79,7 +79,7 @@ internal/
     elevenlabs/        озвучка через ElevenLabs (опционально)
     ttskit/            общее для TTS: длина WAV, голоса, ретраи
     comfyui/           keyframe и листы персонажей на локальном ComfyUI
-    ffmpeg/            сборка mp4 системным ffmpeg (H.264 + AAC)
+    ffmpeg/            сборка mp4 системным ffmpeg: зум, клипы, речь, музыка
   archtest/            тест правила зависимостей между слоями
 contracts/             JSON Schema + примеры (Go ⇄ Python ⇄ LLM), go:embed для Go
 workers/ml/            Python: TTS-воркер, порядок чтения панелей, валидация контрактов

@@ -6,6 +6,7 @@ package fake
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/binary"
 	"fmt"
 	"hash/fnv"
@@ -281,10 +282,22 @@ func keyframeImage(shotID string) *image.Paletted {
 	return image.NewPaletted(image.Rect(0, 0, keyframeWidth, keyframeHeight), color.Palette{c})
 }
 
+// clipMP4 is a 2-second 144x256 H.264 test pattern, our own asset made
+// with ffmpeg's testsrc2. Every fake clip is these bytes, so the real
+// assembler cuts it like a video model's clip
+// (docs/adr/0017-assembler-motion-clips-music.md).
+//
+//go:embed clip.mp4
+var clipMP4 []byte
+
+// videoProvider is part of the animate cache key. v2 returns a playable
+// mp4; v1 was a text blob, which the assembler cannot cut.
+const videoProvider = "fake-i2v/v2"
+
 // Video is a fake image-to-video provider for T2 and T3.
 type Video struct{}
 
-func (Video) Name() string { return "fake-i2v" }
+func (Video) Name() string { return videoProvider }
 
 func (Video) Supports(t domain.RenderTier) bool { return t.NeedsVideoModel() }
 
@@ -295,8 +308,8 @@ func (Video) EstimateAnimate(_ context.Context, req ports.AnimateRequest) (float
 
 func (Video) Animate(_ context.Context, req ports.AnimateRequest) (ports.Generated, error) {
 	return ports.Generated{
-		Data: []byte("FAKE-CLIP " + req.Shot.ID), ContentType: "video/mp4",
-		Provider: "fake-i2v", CostUSD: videoCost(req),
+		Data: bytes.Clone(clipMP4), ContentType: "video/mp4",
+		Provider: videoProvider, CostUSD: videoCost(req),
 	}, nil
 }
 
@@ -318,8 +331,9 @@ func (Assembler) Assemble(_ context.Context, req ports.AssembleRequest) (ports.G
 	var b strings.Builder
 	b.WriteString("FAKE-MP4")
 	for _, s := range req.Shots {
-		fmt.Fprintf(&b, "\n%s %.3f %d", s.ID, s.DurationSec, len(s.Image))
+		fmt.Fprintf(&b, "\n%s %.3f %d %d", s.ID, s.DurationSec, len(s.Image), len(s.Clip))
 	}
+	fmt.Fprintf(&b, "\nmusic %d", len(req.Music))
 	return ports.Generated{
 		Data: []byte(b.String()), ContentType: "video/mp4", Provider: "fake-assemble",
 	}, nil

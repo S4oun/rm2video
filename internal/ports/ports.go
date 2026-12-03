@@ -179,29 +179,36 @@ type AssembleLine struct {
 	Audio    []byte // WAV, as SpeechSynth.Speak returned it
 }
 
-// AssembleShot is one rendered still held for DurationSec, with the shot's
+// AssembleShot is one rendered shot lasting DurationSec, with the shot's
 // voice lines. Shots are played in the order they appear in AssembleRequest.
+// A shot with a Clip plays the clip (cut or held to DurationSec); one
+// without moves the camera over Image.
 type AssembleShot struct {
 	ID          string
 	DurationSec float64
 	Image       []byte // the keyframe (or the source panel for T0)
+	Clip        []byte // the video model's clip for T2/T3; empty for stills
 	Lines       []AssembleLine
 }
 
 // AssembleRequest is one chapter ready to be cut into a single video.
-// Aspect is the project's frame format. Only fields that change the file
-// belong here: the pipeline hashes them into the cache key.
+// Aspect is the project's frame format. Music, when set, is a bed under
+// the whole chapter, ducked under the voice. Only fields that change the
+// file belong here: the pipeline hashes them into the cache key.
 type AssembleRequest struct {
 	Aspect domain.AspectRatio
 	Shots  []AssembleShot
+	Music  []byte // any audio file ffmpeg reads; empty means voice only
 }
 
-// Assembler cuts rendered stills and voice-over into one video file.
+// Assembler cuts rendered stills, clips, voice-over and music into one
+// video file.
 //
 // Name identifies the recipe (tool, codecs, frame size). It is part of the
 // cache key, so a different recipe never serves an older file.
 // EstimateAssemble must not be lower than what Assemble will be billed. A
-// local encoder bills nothing. See docs/adr/0015-ffmpeg-assembler.md.
+// local encoder bills nothing. See docs/adr/0015-ffmpeg-assembler.md and
+// docs/adr/0017-assembler-motion-clips-music.md.
 type Assembler interface {
 	Name() string
 	EstimateAssemble(ctx context.Context, req AssembleRequest) (float64, error)

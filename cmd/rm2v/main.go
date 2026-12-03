@@ -23,9 +23,12 @@
 // Providers are fakes unless chosen explicitly, so the command runs offline
 // by default. -image comfyui draws keyframes and character sheets on a local
 // ComfyUI server (docs/comfyui.md). The finished chapter is an mp4 cut by
-// the ffmpeg on PATH from those stills and the voice-over
-// (docs/adr/0015-ffmpeg-assembler.md). Subtitles for the same line timings
-// are written next to it as <out>/<id>.srt (docs/adr/0016-chapter-srt.md).
+// the ffmpeg on PATH from those stills, clips and the voice-over
+// (docs/adr/0015-ffmpeg-assembler.md), written to
+// <out>/projects/<id>/chapter-NNN.mp4. -music lays your own track under it,
+// ducked under the voice (docs/adr/0017-assembler-motion-clips-music.md).
+// Subtitles for the same line timings are written next to it as
+// chapter-NNN.srt (docs/adr/0016-chapter-srt.md).
 package main
 
 import (
@@ -74,6 +77,7 @@ func run() error {
 	aspect := flag.String("aspect", string(domain.AspectVertical), "frame format: 9:16 | 16:9 | 1:1")
 	maxUSD := flag.Float64("max-usd", 1, "spending limit for this run in USD; cache hits are free")
 	imageProvider := flag.String("image", "fake", "image generator: fake | comfyui")
+	musicPath := flag.String("music", "", "optional audio file laid under the whole chapter and ducked under the voice; its rights are yours")
 	var comfy comfyui.Config
 	flag.StringVar(&comfy.URL, "comfyui-url", "http://127.0.0.1:8188", "ComfyUI server for -image comfyui")
 	flag.StringVar(&comfy.Checkpoint, "comfyui-checkpoint", "", "checkpoint file in ComfyUI models/checkpoints; required for -image comfyui")
@@ -107,6 +111,11 @@ func run() error {
 		return err
 	}
 	cast, err := loadCast(*voices)
+	if err != nil {
+		return err
+	}
+
+	music, err := loadMusic(*musicPath)
 	if err != nil {
 		return err
 	}
@@ -156,6 +165,7 @@ func run() error {
 
 		TargetSec:    *targetSec,
 		AcceptLength: *acceptLength,
+		Music:        music,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -195,11 +205,12 @@ func run() error {
 		return fmt.Errorf("run chapter %d: %w", *chapter, err)
 	}
 
-	videoPath, err := writeVideo(ctx, store, *out, proj.ID, res.VideoKey)
+	base := chapterBase(*out, proj.ID, *chapter)
+	videoPath, err := writeVideo(ctx, store, base, res.VideoKey)
 	if err != nil {
 		return err
 	}
-	srtPath, err := writeSubtitles(*out, proj.ID, domain.ChapterSRT(res.Scenes))
+	srtPath, err := writeSubtitles(base, domain.ChapterSRT(res.Scenes))
 	if err != nil {
 		return err
 	}
@@ -232,9 +243,32 @@ func run() error {
 	return nil
 }
 
-// writeVideo copies the assembled mp4 out of the store to <dir>/<project>.mp4,
-// next to the run the user just asked for. The store copy stays the cache.
-func writeVideo(ctx context.Context, store ports.AssetStore, dir, projectID, key string) (string, error) {
+// chapterBase is where a chapter's video and subtitles go, without the
+// extension: <out>/projects/<id>/chapter-NNN, next to the chapter's
+// scenes file, so a second chapter does not overwrite the first.
+func chapterBase(out, projectID string, chapter int) string {
+	return filepath.Join(out, "projects", projectID, fmt.Sprintf("chapter-%03d", chapter))
+}
+
+// loadMusic reads the -music track; no flag means no bed. The file is
+// passed to the assembler as is: ffmpeg decides whether it can read it.
+func loadMusic(path string) ([]byte, error) {
+	if path == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read -music: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("read -music: %s is empty", path)
+	}
+	return data, nil
+}
+
+// writeVideo copies the assembled mp4 out of the store to <base>.mp4, next
+// to the run the user just asked for. The store copy stays the cache.
+func writeVideo(ctx context.Context, store ports.AssetStore, base, key string) (string, error) {
 	if key == "" {
 		return "", fmt.Errorf("assemble: pipeline returned no video")
 	}
@@ -242,7 +276,7 @@ func writeVideo(ctx context.Context, store ports.AssetStore, dir, projectID, key
 	if err != nil {
 		return "", fmt.Errorf("read assembled video: %w", err)
 	}
-	path := filepath.Join(dir, projectID+".mp4")
+	path := base + ".mp4"
 	if err := writeAtomic(path, data); err != nil {
 		return "", fmt.Errorf("write %s: %w", path, err)
 	}
@@ -252,8 +286,8 @@ func writeVideo(ctx context.Context, store ports.AssetStore, dir, projectID, key
 // writeSubtitles writes the chapter SRT next to the mp4. The string is
 // domain.ChapterSRT of the scenes just assembled, so the cues use the line
 // timings the voice and the video already use.
-func writeSubtitles(dir, projectID, srt string) (string, error) {
-	path := filepath.Join(dir, projectID+".srt")
+func writeSubtitles(base, srt string) (string, error) {
+	path := base + ".srt"
 	if err := writeAtomic(path, []byte(srt)); err != nil {
 		return "", fmt.Errorf("write subtitles: %w", err)
 	}

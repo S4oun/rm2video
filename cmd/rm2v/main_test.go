@@ -69,11 +69,11 @@ func TestTTSFlagsBuild(t *testing.T) {
 func TestWriteSubtitles(t *testing.T) {
 	dir := t.TempDir()
 	const body = "1\n00:00:00,250 --> 00:00:01,250\nРаз.\n"
-	path, err := writeSubtitles(dir, "demo", body)
+	path, err := writeSubtitles(chapterBase(dir, "demo", 2), body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if path != filepath.Join(dir, "demo.srt") {
+	if path != filepath.Join(dir, "projects", "demo", "chapter-002.srt") {
 		t.Fatalf("path = %s", path)
 	}
 	got, err := os.ReadFile(path)
@@ -104,5 +104,42 @@ func TestLoadCast(t *testing.T) {
 	// The old adapter-level format is refused instead of silently ignored.
 	if _, err := loadCast(write(`{"named": {"narrator": "Ryan"}, "pool": ["a"]}`)); err == nil {
 		t.Error("unknown fields must be refused")
+	}
+}
+
+func TestLoadMusic(t *testing.T) {
+	dir := t.TempDir()
+	track := filepath.Join(dir, "track.mp3")
+	if err := os.WriteFile(track, []byte("ID3-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	empty := filepath.Join(dir, "empty.mp3")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name    string
+		path    string
+		want    string
+		wantErr string
+	}{
+		{name: "no flag, no bed", path: ""},
+		{name: "track is read as is", path: track, want: "ID3-bytes"},
+		{name: "missing file", path: filepath.Join(dir, "nope.mp3"), wantErr: "read -music"},
+		{name: "empty file", path: empty, wantErr: "is empty"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := loadMusic(tc.path)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil || string(got) != tc.want {
+				t.Fatalf("got %q, %v; want %q", got, err, tc.want)
+			}
+		})
 	}
 }
