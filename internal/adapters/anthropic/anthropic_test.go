@@ -332,6 +332,13 @@ func TestProviderErrors(t *testing.T) {
 			wantErr: errMaybeBilled, wantRequests: 1, estimated: true,
 		},
 		{
+			name: "billed answer whose content cannot be read",
+			replies: func(*testing.T) []reply {
+				return []reply{{status: http.StatusOK, body: `{"content": {}, "stop_reason": "end_turn", "usage": {"input_tokens": 700, "output_tokens": 20}}`}}
+			},
+			wantErr: llmkit.ErrBilled, wantRequests: 1, wantCost: usd(700, 20),
+		},
+		{
 			name:    "refusal is billed and not retried",
 			replies: func(t *testing.T) []reply { return []reply{answer(t, "", "refusal", 800, 10)} },
 			wantErr: ports.ErrContentPolicy, wantRequests: 1, wantCost: usd(800, 10),

@@ -260,7 +260,8 @@ func (c *Client) reply(raw []byte) (llmkit.Reply, error) {
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return llmkit.Reply{}, fmt.Errorf("grok: decode response: %w: %w", llmkit.ErrMaybeBilled, err)
 	}
-	if r.Usage == nil {
+	if r.Usage == nil || r.Usage.PromptTokens <= 0 {
+		// Every request has a prompt; usage without one is not a bill.
 		return llmkit.Reply{}, fmt.Errorf("grok: response has no usage: %w", llmkit.ErrMaybeBilled)
 	}
 	u := *r.Usage
@@ -286,6 +287,11 @@ func (c *Client) reply(raw []byte) (llmkit.Reply, error) {
 	}
 	if ch.Message.Content != nil {
 		reply.Text = *ch.Message.Content
+	}
+	if strings.TrimSpace(reply.Text) == "" {
+		// Nothing to validate, and an empty assistant message would make
+		// the retry request invalid.
+		return reply, fmt.Errorf("grok: empty answer (finish_reason %q): %w", ch.FinishReason, llmkit.ErrBilled)
 	}
 	return reply, nil
 }
