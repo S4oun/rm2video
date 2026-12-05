@@ -1,8 +1,9 @@
 # Canned model outputs
 
-Text bodies the fake transport in `*_test.go` wraps into Messages API
-responses. They are written by hand in the shape the Claude API returns,
-not recorded from the live API: tests never call it and never need a key.
+Text bodies the fake transports of the LLM backends wrap into provider
+responses: Messages API in `anthropic`, Chat Completions in `grok`. They are
+written by hand, not recorded from a live API: tests never call one and
+never need a key.
 All of them describe `testdata/demo.txt`, our own demo chapter. Tests derive
 further cases from them (another tier, a newer version) in code.
 

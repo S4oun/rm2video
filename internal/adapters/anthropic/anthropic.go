@@ -1,13 +1,11 @@
-// Package anthropic implements the LLM ports, StoryAnalyzer and
-// Screenwriter, on top of the Claude API (Anthropic Messages API). It talks
-// plain HTTP with the stdlib: the core takes no SDK dependency
+// Package anthropic is the Claude API (Anthropic Messages API) backend of
+// the LLM ports, StoryAnalyzer and Screenwriter. It talks plain HTTP with
+// the stdlib: the core takes no SDK dependency
 // (docs/adr/0008-llm-adapters.md).
 //
-// Every model response is validated against the contract schema in
-// contracts/ and against the domain rules before it is returned. An invalid
-// response is retried with the validation problems in the request, up to
-// Config.MaxAttempts responses per call. Every billed response is reported
-// as an attempt in ports.LLMCall, also when the call fails.
+// Prompts, validation and the retry loop live in llmkit and are the same
+// for every provider; this package owns the wire format, prices and
+// resends of the Claude API.
 package anthropic
 
 import (
@@ -22,6 +20,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"rm2video/internal/adapters/llmkit"
 )
 
 const (
@@ -49,13 +50,13 @@ var (
 	// ErrProvider wraps every non-2xx answer of the API.
 	ErrProvider = errors.New("anthropic: API error")
 	// ErrSchema means no response passed validation within MaxAttempts.
-	ErrSchema = errors.New("LLM output failed the contract schema")
+	ErrSchema = llmkit.ErrSchema
 	// ErrTruncated means the response hit max_tokens and is incomplete.
-	ErrTruncated = errors.New("LLM response truncated at max_tokens")
+	ErrTruncated = llmkit.ErrTruncated
 	// errMaybeBilled marks a failure after the request may have been
 	// processed: a 2xx answer that could not be read, or a connection lost
 	// after sending. The attempt is booked at its upper bound.
-	errMaybeBilled = errors.New("the request may have been billed")
+	errMaybeBilled = llmkit.ErrMaybeBilled
 )
 
 // price is USD per token. Input is the plain input rate; cache writes and
@@ -123,8 +124,9 @@ type Config struct {
 	HTTPClient *http.Client
 }
 
-// Client calls the Claude Messages API. Build it with New and hand it to
-// NewAnalyzer and NewScreenwriter. It is safe for concurrent use.
+// Client calls the Claude Messages API and implements llmkit.Backend.
+// Build it with New and hand it to NewAnalyzer and NewScreenwriter. It is
+// safe for concurrent use.
 type Client struct {
 	apiKey      string
 	model       string
@@ -189,9 +191,44 @@ func New(cfg Config) (*Client, error) {
 	return a, nil
 }
 
-// name identifies the provider and everything about it that changes the
-// output; adapters add their prompt version on top.
-func (a *Client) name() string { return "anthropic/" + a.model + "/" + a.effort }
+// Name identifies the provider and everything about it that changes the
+// output; llmkit adds the prompt on top.
+func (a *Client) Name() string { return "anthropic/" + a.model + "/" + a.effort }
+
+// MaxAttempts caps model responses per call.
+func (a *Client) MaxAttempts() int { return a.maxAttempts }
+
+// WorstCase bounds the bill of inputTokens and outputTokens.
+func (a *Client) WorstCase(inputTokens, outputTokens int) float64 {
+	return a.price.worstCase(inputTokens, outputTokens)
+}
+
+// Complete sends the conversation as one Messages API request. Rejected
+// answers are echoed back exactly as the API returned them, thinking
+// blocks included.
+func (a *Client) Complete(ctx context.Context, c llmkit.Conversation) (llmkit.Reply, error) {
+	msgs := []message{userText(c.Prompt)}
+	for _, r := range c.Rounds {
+		msgs = append(msgs, message{Role: "assistant", Content: r.Reply.Raw}, userText(r.Feedback))
+	}
+	resp, err := a.complete(ctx, c.System, msgs, c.MaxTokens)
+	if err != nil {
+		return llmkit.Reply{}, err
+	}
+	reply := llmkit.Reply{CostUSD: a.price.cost(resp.Usage), OutputTokens: resp.Usage.OutputTokens, Raw: resp.Content}
+	switch resp.StopReason {
+	case "refusal":
+		reply.Stop = llmkit.StopRefusal
+		return reply, nil
+	case "max_tokens":
+		reply.Stop = llmkit.StopTruncated
+		return reply, nil
+	}
+	if reply.Text, err = resp.text(); err != nil {
+		return reply, fmt.Errorf("%w: %w", llmkit.ErrBilled, err)
+	}
+	return reply, nil
+}
 
 // message is one turn of a Messages API conversation. Content is kept raw:
 // a user turn is a JSON string, an assistant turn is echoed back exactly as
@@ -367,4 +404,12 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	case <-t.C:
 		return nil
 	}
+}
+
+// clip shortens s to n runes for an error message.
+func clip(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n]) + "…"
 }

@@ -106,3 +106,29 @@ func TestLoadCast(t *testing.T) {
 		t.Error("unknown fields must be refused")
 	}
 }
+
+// Real LLMs are opt-in by flag, and each reads only its own key variable.
+func TestLLMSteps(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("XAI_API_KEY", "xai-test-not-a-real-key")
+	if a, _, err := llmSteps("fake", ""); err != nil || a.Name() != (fake.Analyzer{}).Name() {
+		t.Errorf("fake: a key in the environment must not switch on a real LLM, got %v, %v", a, err)
+	}
+	a, w, err := llmSteps("grok", "")
+	if err != nil || !strings.HasPrefix(a.Name(), "grok/grok-4.20-0309-non-reasoning/bible-") || !strings.HasPrefix(w.Name(), "grok/") {
+		t.Fatalf("grok: got %v, %v, %v", a, w, err)
+	}
+	if _, _, err := llmSteps("grok", "grok-4.7"); err == nil {
+		t.Error("grok: a reasoning model has no bound on its bill and must be refused")
+	}
+	if _, _, err := llmSteps("anthropic", ""); err == nil || !strings.Contains(err.Error(), "ANTHROPIC_API_KEY") {
+		t.Errorf("anthropic without its key: %v", err)
+	}
+	t.Setenv("XAI_API_KEY", "")
+	if _, _, err := llmSteps("grok", ""); err == nil || !strings.Contains(err.Error(), "XAI_API_KEY") {
+		t.Errorf("grok without its key: %v", err)
+	}
+	if _, _, err := llmSteps("gpt", ""); err == nil {
+		t.Error("unknown provider accepted")
+	}
+}

@@ -8,7 +8,7 @@
 flowchart LR
   cmd["cmd/*<br/>composition root"] --> adapters
   cmd --> app
-  adapters["internal/adapters/*<br/>fake, fsstore, ffmpeg, anthropic, qwentts, elevenlabs, comfyui, (seedance, kling, s3, postgres…)"] --> ports
+  adapters["internal/adapters/*<br/>fake, fsstore, ffmpeg, llmkit, anthropic, grok, qwentts, elevenlabs, comfyui, (seedance, kling, s3, postgres…)"] --> ports
   adapters --> contracts["contracts<br/>JSON Schema, go:embed"]
   app["internal/app<br/>use cases, кэш, учёт стоимости, роутинг"] --> ports
   ports["internal/ports<br/>интерфейсы"] --> domain
@@ -139,7 +139,7 @@ stateDiagram-v2
 
 | Фаза | Что добавляется | Куда |
 |---|---|---|
-| 0 | Image — локальный ComfyUI (`internal/adapters/comfyui`, [ADR-0014](adr/0014-character-sheets-local-images.md)), облачный позже (LLM уже в `internal/adapters/anthropic`, TTS — в `internal/adapters/{qwentts,elevenlabs}` + воркер `workers/ml`, [ADR-0010](adr/0010-local-tts.md)) | `internal/adapters/<provider>` |
+| 0 | Image — локальный ComfyUI (`internal/adapters/comfyui`, [ADR-0014](adr/0014-character-sheets-local-images.md)), облачный позже (LLM уже в `internal/adapters/{anthropic,grok}` поверх общего `llmkit`, [ADR-0017](adr/0017-grok-llm.md), TTS — в `internal/adapters/{qwentts,elevenlabs}` + воркер `workers/ml`, [ADR-0010](adr/0010-local-tts.md)) | `internal/adapters/<provider>` |
 | 0 | Сборка видео через системный ffmpeg ([ADR-0015](adr/0015-ffmpeg-assembler.md)): H.264/AAC, длительность по таймингам кадров. Файл субтитров SRT — из тех же таймингов ([ADR-0016](adr/0016-chapter-srt.md)). Движение T1 и прожиг субтитров — следующий рецепт сборщика | `internal/adapters/ffmpeg`, порт `Assembler`; SRT — `domain.ChapterSRT`, пишет `cmd` |
 | 1 | Манга: панели, OCR, T0 | `workers/ml` + порт `PanelExtractor` |
 | 2 | I2V-провайдеры, проверка консистентности | `internal/adapters/{seedance,kling,…}`, `workers/ml` |

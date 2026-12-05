@@ -1,4 +1,4 @@
-package anthropic
+package llmkit
 
 import (
 	"context"
@@ -11,16 +11,16 @@ import (
 	"rm2video/internal/ports"
 )
 
-// Screenwriter implements ports.Screenwriter with a Claude model.
+// Screenwriter implements ports.Screenwriter on any Backend.
 type Screenwriter struct {
-	api    *Client
+	b      Backend
 	schema *schema
 	prompt string // promptID of the system prompt templates
 }
 
 // NewScreenwriter builds a screenwriter validating against
 // contracts/scenes.schema.json.
-func NewScreenwriter(api *Client) (*Screenwriter, error) {
+func NewScreenwriter(b Backend) (*Screenwriter, error) {
 	raw := string(contracts.ScenesSchema())
 	s, err := compileSchema([]byte(raw))
 	if err != nil {
@@ -29,11 +29,11 @@ func NewScreenwriter(api *Client) (*Screenwriter, error) {
 	id := promptID("scenes",
 		scenesSystem("{chapter}", domain.ModeDramatization, 0, raw),
 		scenesSystem("{chapter}", domain.ModeRecap, 60, raw))
-	return &Screenwriter{api: api, schema: s, prompt: id}, nil
+	return &Screenwriter{b: b, schema: s, prompt: id}, nil
 }
 
-// Name identifies provider, model, effort and prompt.
-func (w *Screenwriter) Name() string { return w.api.name() + "/" + w.prompt }
+// Name identifies the backend and the prompt.
+func (w *Screenwriter) Name() string { return w.b.Name() + "/" + w.prompt }
 
 // EstimateScenes is the worst case of WriteScenes: every attempt made,
 // every response at max_tokens.
@@ -42,7 +42,7 @@ func (w *Screenwriter) EstimateScenes(_ context.Context, req ports.ScenesRequest
 	if err != nil {
 		return 0, err
 	}
-	return w.api.estimate(t), nil
+	return Estimate(w.b, t), nil
 }
 
 // WriteScenes returns the chapter's scenes. They passed the contract schema
@@ -54,7 +54,7 @@ func (w *Screenwriter) WriteScenes(ctx context.Context, req ports.ScenesRequest)
 	if err != nil {
 		return nil, ports.LLMCall{}, err
 	}
-	call, err := w.api.run(ctx, t)
+	call, err := Run(ctx, w.b, t)
 	call.Provider = w.Name()
 	if err != nil {
 		return nil, call, err
@@ -62,23 +62,29 @@ func (w *Screenwriter) WriteScenes(ctx context.Context, req ports.ScenesRequest)
 	return out, call, nil
 }
 
-func (w *Screenwriter) task(req ports.ScenesRequest, out *[]domain.Scene) (task, error) {
+// Task is the call WriteScenes makes, for a backend to test its estimate
+// against. Its Check keeps no result.
+func (w *Screenwriter) Task(req ports.ScenesRequest) (Task, error) {
+	return w.task(req, nil)
+}
+
+func (w *Screenwriter) task(req ports.ScenesRequest, out *[]domain.Scene) (Task, error) {
 	if !req.Mode.Valid() {
-		return task{}, fmt.Errorf("unknown adaptation mode %q", req.Mode)
+		return Task{}, fmt.Errorf("unknown adaptation mode %q", req.Mode)
 	}
 	bibleJSON, err := json.MarshalIndent(req.Bible, "", "  ")
 	if err != nil {
-		return task{}, fmt.Errorf("encode bible: %w", err)
+		return Task{}, fmt.Errorf("encode bible: %w", err)
 	}
 	var p strings.Builder
 	fmt.Fprintf(&p, "Story Bible:\n%s\n", bibleJSON)
 	writeChapter(&p, req.Chapter)
-	return task{
-		step:      "scenes",
-		system:    scenesSystem(req.Chapter.ID, req.Mode, req.TargetSec, string(contracts.ScenesSchema())),
-		prompt:    p.String(),
-		maxTokens: scenesMaxTokens,
-		check: func(text string) []string {
+	return Task{
+		Step:      "scenes",
+		System:    scenesSystem(req.Chapter.ID, req.Mode, req.TargetSec, string(contracts.ScenesSchema())),
+		Prompt:    p.String(),
+		MaxTokens: ScenesMaxTokens,
+		Check: func(text string) []string {
 			var scenes []domain.Scene
 			if problems := decodeContract(w.schema, text, &scenes); len(problems) > 0 {
 				return problems
