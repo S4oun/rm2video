@@ -9,7 +9,7 @@
 | Все проверки (то же, что CI) | `make check` |
 | Тесты Go / Python | `make test-go` / `make test-py` |
 | Линтеры | `make lint` |
-| Прогнать пайплайн на демо-главе | `make demo` (нужен `ffmpeg` в `PATH`; mp4 — `out/<id>.mp4`) |
+| Прогнать пайплайн на демо-главе | `make demo` (нужен `ffmpeg` в `PATH`; mp4 — `out/projects/<id>/chapter-001.mp4`) |
 | Обновить примеры контрактов | `make contracts` |
 
 Прежде чем сказать, что задача готова, запусти `make check`. Если что-то падает, работа не закончена.

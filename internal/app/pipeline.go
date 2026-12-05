@@ -64,6 +64,13 @@ type Pipeline struct {
 	// See docs/adr/0013-run-journal.md.
 	Runs  ports.RunJournal
 	Clock ports.Clock
+
+	// Music is an optional bed under every assembled chapter, in any
+	// format the assembler reads; the assembler ducks it under the voice.
+	// It is an input like the chapter text, not a generation: its rights
+	// are the caller's. Its hash is part of the assemble cache key.
+	// See docs/adr/0017-assembler-motion-clips-music.md.
+	Music []byte
 }
 
 // Result is what one chapter run produced.
@@ -467,10 +474,11 @@ const (
 	StepAssemble       = "assemble"
 )
 
-// assemble loads each shot's picture and voice and cuts them into one file
-// through the cache. T0 uses the source panel; every other tier uses the
-// keyframe, held for the duration speech fixed. T2/T3 clips are not the
-// picture: phase 0's cutter lays stills, and a fake clip is not a video.
+// assemble loads each shot's picture, clip and voice and cuts them with the
+// music into one file through the cache. T0 uses the source panel and T1
+// the keyframe, which the assembler moves over; T2/T3 also carry the video
+// model's clip, which plays instead. Each shot lasts the duration speech
+// fixed. See docs/adr/0017-assembler-motion-clips-music.md.
 func (p *Pipeline) assemble(ctx context.Context, run *runState, chapterID string, scenes []domain.Scene) (string, error) {
 	if p.Assembler == nil {
 		return "", errors.New("assembler is not configured")
@@ -490,7 +498,7 @@ func (p *Pipeline) assemble(ctx context.Context, run *runState, chapterID string
 }
 
 func (p *Pipeline) assembleRequest(ctx context.Context, aspect domain.AspectRatio, scenes []domain.Scene) (ports.AssembleRequest, error) {
-	req := ports.AssembleRequest{Aspect: aspect}
+	req := ports.AssembleRequest{Aspect: aspect, Music: p.Music}
 	for _, sc := range scenes {
 		for _, s := range sc.Shots {
 			shot, err := p.assembleShot(ctx, s)
@@ -516,6 +524,16 @@ func (p *Pipeline) assembleShot(ctx context.Context, s domain.Shot) (ports.Assem
 	if err != nil {
 		return ports.AssembleShot{}, fmt.Errorf("load %s: %w", kind, err)
 	}
+	var clip []byte
+	if s.Tier.NeedsVideoModel() {
+		ref, ok := firstAsset(s, domain.AssetClip)
+		if !ok {
+			return ports.AssembleShot{}, fmt.Errorf("no %s asset", domain.AssetClip)
+		}
+		if clip, err = p.Store.Get(ctx, ref.Key); err != nil {
+			return ports.AssembleShot{}, fmt.Errorf("load %s: %w", domain.AssetClip, err)
+		}
+	}
 	lines := make([]ports.AssembleLine, len(s.Dialogue))
 	for i, l := range s.Dialogue {
 		if l.AudioKey == "" {
@@ -527,7 +545,7 @@ func (p *Pipeline) assembleShot(ctx context.Context, s domain.Shot) (ports.Assem
 		}
 		lines[i] = ports.AssembleLine{StartSec: l.StartSec, Audio: audio}
 	}
-	return ports.AssembleShot{ID: s.ID, DurationSec: s.DurationSec, Image: img, Lines: lines}, nil
+	return ports.AssembleShot{ID: s.ID, DurationSec: s.DurationSec, Image: img, Clip: clip, Lines: lines}, nil
 }
 
 // assembleKey is what changes the file. The bytes are hashed, not stored in
@@ -539,18 +557,28 @@ func assembleKey(name string, req ports.AssembleRequest) any {
 		for j, l := range s.Lines {
 			lines[j] = assembleKeyLine{StartSec: l.StartSec, Audio: sum(l.Audio)}
 		}
-		shots[i] = assembleKeyShot{DurationSec: s.DurationSec, Image: sum(s.Image), Lines: lines}
+		shots[i] = assembleKeyShot{DurationSec: s.DurationSec, Image: sum(s.Image), Clip: optSum(s.Clip), Lines: lines}
 	}
 	return struct {
 		Assembler string
 		Aspect    domain.AspectRatio
 		Shots     []assembleKeyShot
-	}{name, req.Aspect, shots}
+		Music     string
+	}{name, req.Aspect, shots, optSum(req.Music)}
+}
+
+// optSum hashes an optional input; absent is "", not the hash of nothing.
+func optSum(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return sum(b)
 }
 
 type assembleKeyShot struct {
 	DurationSec float64
 	Image       string
+	Clip        string
 	Lines       []assembleKeyLine
 }
 
