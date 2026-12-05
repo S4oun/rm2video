@@ -1,4 +1,4 @@
-package anthropic
+package llmkit
 
 import (
 	"errors"

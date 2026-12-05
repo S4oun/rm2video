@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"rm2video/contracts"
+	"rm2video/internal/adapters/llmkit"
 	"rm2video/internal/domain"
 	"rm2video/internal/ports"
 )
@@ -100,7 +100,7 @@ func apiError(status int, typ, msg string) reply {
 
 func fixture(t *testing.T, name string) string {
 	t.Helper()
-	b, err := os.ReadFile("testdata/" + name)
+	b, err := os.ReadFile("../llmkit/testdata/" + name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +205,7 @@ func TestExtractBibleFirstTry(t *testing.T) {
 	if req.path != "/v1/messages" || req.header.Get("x-api-key") != testKey || req.header.Get("anthropic-version") != APIVersion {
 		t.Errorf("request %s with headers %v", req.path, req.header)
 	}
-	if req.req.Model != DefaultModel || req.req.MaxTokens != bibleMaxTokens || req.req.OutputConfig == nil || req.req.OutputConfig.Effort != "medium" {
+	if req.req.Model != DefaultModel || req.req.MaxTokens != llmkit.BibleMaxTokens || req.req.OutputConfig == nil || req.req.OutputConfig.Effort != "medium" {
 		t.Errorf("request params %+v", req.req)
 	}
 	for _, removed := range []string{"temperature", "top_p", "top_k"} {
@@ -422,8 +422,8 @@ func TestWriteScenesRetriesDomainErrors(t *testing.T) {
 	if !strings.Contains(fb, `character "char-3" is not in the story bible`) {
 		t.Errorf("feedback does not name the unknown character:\n%s", fb)
 	}
-	if rt.requests[0].req.MaxTokens != scenesMaxTokens {
-		t.Errorf("max_tokens %d, want %d", rt.requests[0].req.MaxTokens, scenesMaxTokens)
+	if rt.requests[0].req.MaxTokens != llmkit.ScenesMaxTokens {
+		t.Errorf("max_tokens %d, want %d", rt.requests[0].req.MaxTokens, llmkit.ScenesMaxTokens)
 	}
 	if sys := rt.requests[0].req.System; !strings.Contains(sys, "about 60 seconds") || !strings.Contains(sys, "do not translate") {
 		t.Errorf("system prompt misses the target length or the language rule:\n%s", sys)
@@ -443,21 +443,21 @@ func TestEstimateCoversWorstCase(t *testing.T) {
 		t.Fatal(err)
 	}
 	chs := []domain.Chapter{demoChapter(t)}
-	tk, err := a.task(chs, domain.StoryBible{}, nil)
+	tk, err := a.Task(chs, domain.StoryBible{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	bad := fixture(t, "bible_bad.json")
-	msgs := []message{userText(tk.prompt)}
+	msgs := []message{userText(tk.Prompt)}
 	var worst float64
 	for k := 0; k < api.maxAttempts; k++ {
-		in := len(tk.system)
+		in := len(tk.System)
 		for _, m := range msgs {
 			in += len(m.Content) // the JSON form is never shorter than the text
 		}
-		worst += api.price.cost(usage{InputTokens: in, OutputTokens: tk.maxTokens})
+		worst += api.price.cost(usage{InputTokens: in, OutputTokens: tk.MaxTokens})
 		content, _ := json.Marshal([]map[string]string{{"type": "text", "text": bad}})
-		msgs = append(msgs, message{Role: "assistant", Content: content}, userText(feedback(tk.check(bad))))
+		msgs = append(msgs, message{Role: "assistant", Content: content}, userText(llmkit.Feedback(tk.Check(bad))))
 	}
 	est, err := a.EstimateBible(context.Background(), chs, domain.StoryBible{})
 	if err != nil {
@@ -573,15 +573,6 @@ func TestNegativeMaxRetriesDisablesResends(t *testing.T) {
 	}
 }
 
-// A changed prompt or contract changes the name, and so the cache key.
-func TestNameFollowsThePrompt(t *testing.T) {
-	a := promptID("bible", bibleSystem(0, "{}"))
-	b := promptID("bible", bibleSystem(0, `{"type":"object"}`))
-	if a == b || !strings.HasPrefix(a, "bible-") {
-		t.Fatalf("prompt ids %q and %q", a, b)
-	}
-}
-
 // A redirect is never followed: the x-api-key header would go with it.
 func TestRedirectIsNotFollowed(t *testing.T) {
 	moved := reply{status: http.StatusTemporaryRedirect, body: "", header: http.Header{"Location": []string{"https://elsewhere.example/v1/messages"}}}
@@ -608,56 +599,29 @@ func TestEstimateIsTheDocumentedWorstCase(t *testing.T) {
 	}
 	a, _ := NewAnalyzer(api)
 	w, _ := NewScreenwriter(api)
-	bible, err := a.task([]domain.Chapter{demoChapter(t)}, domain.StoryBible{}, nil)
+	bible, err := a.Task([]domain.Chapter{demoChapter(t)}, domain.StoryBible{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	scenes, err := w.task(ports.ScenesRequest{Chapter: demoChapter(t), Bible: demoBible(t), Mode: domain.ModeDramatization, TargetSec: 60}, nil)
+	scenes, err := w.Task(ports.ScenesRequest{Chapter: demoChapter(t), Bible: demoBible(t), Mode: domain.ModeDramatization, TargetSec: 60})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		task      task
+		task      llmkit.Task
 		maxTokens int
 	}{{bible, 8000}, {scenes, 16000}} {
-		if tc.task.maxTokens != tc.maxTokens {
-			t.Errorf("%s: max_tokens %d, want %d", tc.task.step, tc.task.maxTokens, tc.maxTokens)
+		if tc.task.MaxTokens != tc.maxTokens {
+			t.Errorf("%s: max_tokens %d, want %d", tc.task.Step, tc.task.MaxTokens, tc.maxTokens)
 		}
-		base := len(tc.task.system) + len(tc.task.prompt) + 1024
+		base := len(tc.task.System) + len(tc.task.Prompt) + 1024
 		in := 3*base + (0+1+2)*(tc.maxTokens+4096+1024)
 		out := 3 * tc.maxTokens
 		want := float64(in)*5e-6 + float64(out)*20e-6
-		if got := api.estimate(tc.task); math.Abs(got-want) > 1e-9 {
-			t.Errorf("%s: estimate $%.6f, want $%.6f", tc.task.step, got, want)
+		if got := llmkit.Estimate(api, tc.task); math.Abs(got-want) > 1e-9 {
+			t.Errorf("%s: estimate $%.6f, want $%.6f", tc.task.Step, got, want)
 		}
 	}
-}
-
-// The estimate counts on retry feedback staying within 4096 bytes, however
-// many and however long the problems are.
-func TestFeedbackStaysWithinItsCap(t *testing.T) {
-	long := strings.Repeat("я", 150) // 300 bytes
-	tests := []struct {
-		problems []string
-		want     string
-	}{
-		{repeat(long, 100), "- and more problems"},
-		{repeat("short", 25), "- and 5 more problems"},
-	}
-	for _, tc := range tests {
-		fb := feedback(tc.problems)
-		if len(fb) > 4096 || !strings.Contains(fb, tc.want) || !strings.HasSuffix(fb, "no Markdown code fences.") {
-			t.Errorf("feedback of %d bytes for %d problems:\n%s", len(fb), len(tc.problems), fb)
-		}
-	}
-}
-
-func repeat(s string, n int) []string {
-	out := make([]string, n)
-	for i := range out {
-		out[i] = s
-	}
-	return out
 }
 
 // A possibly billed attempt after a retry is booked at its own bound: the
@@ -668,7 +632,7 @@ func TestEstimatedAttemptAfterARetry(t *testing.T) {
 	api, _, _ := newTestAPI(t, answer(t, bad, "end_turn", 1000, 300), reply{status: http.StatusOK, body: `{"content": [`})
 	a, _ := NewAnalyzer(api)
 	chs := []domain.Chapter{demoChapter(t)}
-	tk, err := a.task(chs, domain.StoryBible{}, nil)
+	tk, err := a.Task(chs, domain.StoryBible{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -676,8 +640,8 @@ func TestEstimatedAttemptAfterARetry(t *testing.T) {
 	if !errors.Is(err, errMaybeBilled) || len(call.Attempts) != 2 {
 		t.Fatalf("want two attempts and errMaybeBilled, got %+v, %v", call, err)
 	}
-	fb := feedback(tk.check(bad))
-	in := len(tk.system) + len(tk.prompt) + 1024 + (300 + len(fb) + 1024)
+	fb := llmkit.Feedback(tk.Check(bad))
+	in := len(tk.System) + len(tk.Prompt) + 1024 + (300 + len(fb) + 1024)
 	want := float64(in)*5e-6 + 8000*20e-6
 	got := call.Attempts[1]
 	if !got.Estimated || !got.Rejected || math.Abs(got.CostUSD-want) > 1e-12 {
@@ -761,18 +725,5 @@ func TestExtractBibleKeepsPipelineFields(t *testing.T) {
 	}
 	if len(ren.RefImages) != 0 {
 		t.Errorf("new character keeps model-set pipeline fields: %+v", ren)
-	}
-}
-
-// The screenwriter's name covers the system prompt of both modes.
-func TestScreenwriterNameCoversBothModes(t *testing.T) {
-	api, _ := New(Config{APIKey: testKey})
-	w, _ := NewScreenwriter(api)
-	raw := string(contracts.ScenesSchema())
-	want := promptID("scenes",
-		scenesSystem("{chapter}", domain.ModeDramatization, 0, raw),
-		scenesSystem("{chapter}", domain.ModeRecap, 60, raw))
-	if w.prompt != want || promptID("scenes", scenesSystem("{chapter}", domain.ModeDramatization, 0, raw)) == want {
-		t.Errorf("prompt id %q, want %q covering the recap template too", w.prompt, want)
 	}
 }

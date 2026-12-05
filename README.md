@@ -25,10 +25,20 @@ go run ./cmd/rm2v -in testdata/demo.txt -rights own -llm anthropic -max-usd 3
 
 | Флаг / переменная | Что делает |
 |---|---|
-| `-llm fake\|anthropic` | Кто пишет Bible и сценарий. По умолчанию `fake`: ключ в окружении сам по себе ничего не включает |
-| `-llm-model` | Модель Claude, по умолчанию `claude-opus-5-5`. Модель без цены в адаптере не запустится |
+| `-llm fake\|anthropic\|grok` | Кто пишет Bible и сценарий. По умолчанию `fake`: ключ в окружении сам по себе ничего не включает |
+| `-llm-model` | Модель провайдера: по умолчанию `claude-opus-5-5` для `anthropic`, `grok-4.20-0309-non-reasoning` для `grok`. Модель без цены в адаптере не запустится |
 | `-target-sec` | Целевая длительность ролика по главе в секундах, по умолчанию 60. Уходит сценаристу |
 | `ANTHROPIC_API_KEY` | Ключ Claude API, нужен для `-llm anthropic` |
+| `XAI_API_KEY` | Ключ Grok API, нужен для `-llm grok` |
+
+Grok от xAI включается так же:
+
+```bash
+export XAI_API_KEY=...   # только из окружения
+go run ./cmd/rm2v -in testdata/demo.txt -rights own -llm grok -max-usd 1
+```
+
+Для Grok доступна только non-reasoning модель: у reasoning-моделей xAI лимит вывода не ограничивает reasoning-токены, и бюджет запуска не смог бы их защитить ([ADR-0017](docs/adr/0017-grok-llm.md)). Резерв на главу у Grok в 3–6 раз меньше, чем у Claude, поэтому хватает `-max-usd 1`.
 
 Главы на русском и английском; ролик получается на языке главы, перевода нет. `-max-usd` резервирует под каждый LLM-вызов худший случай (все попытки, полный `max_tokens`), поэтому нужен запас: около 3 на главу. Списывается реальная сумма, она видна в `spent_usd`. `llm_calls` и `llm_first_try` в итоге запуска показывают, сколько вызовов LLM приняты с первой попытки ([ADR-0008](docs/adr/0008-llm-adapters.md)).
 
@@ -74,7 +84,9 @@ internal/
   adapters/
     fake/              офлайн-реализации всех генеративных портов
     fsstore/           хранилище ассетов и проектов на диске
-    anthropic/         StoryAnalyzer и Screenwriter на Claude API
+    llmkit/            общее для LLM: промпты, проверка по схемам, ретраи, оценка
+    anthropic/         LLM-бэкенд на Claude API
+    grok/              LLM-бэкенд на Grok API (xAI)
     qwentts/           озвучка через локальный Qwen3-TTS-воркер
     elevenlabs/        озвучка через ElevenLabs (опционально)
     ttskit/            общее для TTS: длина WAV, голоса, ретраи
@@ -104,9 +116,10 @@ docs/
 
 Правила для агента — в [CLAUDE.md](CLAUDE.md). Типичный цикл: задача → план с перечнем слоёв → код с тестами → `make check` → `/review` → PR по шаблону.
 
-## Планы: Grok
+## Grok
 
-Следующие провайдеры подключаются отдельными адаптерами через порты: Grok API для Story Bible и сценария, Grok Imagine для ключевых кадров и анимации, Grok Bots для автоматизации прогонов.
+- Сделано: Grok API пишет Story Bible и сценарий (`-llm grok`, [ADR-0017](docs/adr/0017-grok-llm.md)).
+- Дальше, отдельными адаптерами через порты: Grok Imagine для ключевых кадров и анимации, Grok Bots для автоматизации прогонов.
 
 ## Лицензия
 

@@ -6,9 +6,10 @@
 // -rights is required and has no default: the owner of the text states on
 // what basis it may be adapted (docs/adr/0007-project-rights.md).
 //
-// The LLM steps use fakes unless -llm anthropic is given; then the Claude
-// API key is read from the ANTHROPIC_API_KEY environment variable and
-// nowhere else (docs/adr/0008-llm-adapters.md).
+// The LLM steps use fakes unless -llm anthropic or -llm grok is given; then
+// the API key is read from the ANTHROPIC_API_KEY or XAI_API_KEY environment
+// variable and nowhere else (docs/adr/0008-llm-adapters.md,
+// docs/adr/0017-grok-llm.md).
 //
 // -tts picks the speech provider: fake (default, offline), qwen (the local
 // Qwen3-TTS worker, see workers/ml) or elevenlabs (key from the
@@ -48,6 +49,8 @@ import (
 	"rm2video/internal/adapters/fake"
 	"rm2video/internal/adapters/ffmpeg"
 	"rm2video/internal/adapters/fsstore"
+	"rm2video/internal/adapters/grok"
+	"rm2video/internal/adapters/llmkit"
 	"rm2video/internal/adapters/qwentts"
 	"rm2video/internal/adapters/sysclock"
 	"rm2video/internal/adapters/ttskit"
@@ -83,8 +86,10 @@ func run() error {
 		"intended video length of the chapter in seconds: given to the screenwriter, and a chapter that voices longer than it by over 10% is not drawn; 0 disables both")
 	acceptLength := flag.Bool("accept-length", false,
 		"render a chapter that voices more than 10% past -target-sec; the script and speech come from the cache")
-	llmProvider := flag.String("llm", "fake", "LLM for the story bible and scenes: fake | anthropic (key from $ANTHROPIC_API_KEY)")
-	llmModel := flag.String("llm-model", anthropic.DefaultModel, "Claude model for -llm anthropic")
+	llmProvider := flag.String("llm", "fake",
+		"LLM for the story bible and scenes: fake | anthropic (key from $ANTHROPIC_API_KEY) | grok (key from $XAI_API_KEY)")
+	llmModel := flag.String("llm-model", "",
+		"model for -llm; default "+anthropic.DefaultModel+" for anthropic, "+grok.DefaultModel+" for grok")
 	voices := flag.String("voices", "", `voice cast file: {"narrator": "<voice>", "characters": {"<character id>": "<voice>"}}`)
 	var tf ttsFlags
 	flag.StringVar(&tf.provider, "tts", "fake", "speech provider: fake | qwen | elevenlabs (key from $ELEVENLABS_API_KEY)")
@@ -305,6 +310,7 @@ func newImages(name string, comfy comfyui.Config) (ports.ImageGenerator, error) 
 // money, so they are opt-in by flag: a key in the environment alone never
 // switches them on.
 func llmSteps(provider, model string) (ports.StoryAnalyzer, ports.Screenwriter, error) {
+	var backend llmkit.Backend
 	switch provider {
 	case "fake":
 		return fake.Analyzer{}, fake.Screenwriter{}, nil
@@ -317,17 +323,29 @@ func llmSteps(provider, model string) (ports.StoryAnalyzer, ports.Screenwriter, 
 		if err != nil {
 			return nil, nil, fmt.Errorf("configure Claude API: %w", err)
 		}
-		analyzer, err := anthropic.NewAnalyzer(api)
-		if err != nil {
-			return nil, nil, fmt.Errorf("configure story analyzer: %w", err)
+		backend = api
+	case "grok":
+		key := os.Getenv("XAI_API_KEY")
+		if key == "" {
+			return nil, nil, errors.New("-llm grok needs the XAI_API_KEY environment variable")
 		}
-		writer, err := anthropic.NewScreenwriter(api)
+		api, err := grok.New(grok.Config{APIKey: key, Model: model})
 		if err != nil {
-			return nil, nil, fmt.Errorf("configure screenwriter: %w", err)
+			return nil, nil, fmt.Errorf("configure Grok API: %w", err)
 		}
-		return analyzer, writer, nil
+		backend = api
+	default:
+		return nil, nil, fmt.Errorf("unknown -llm %q: want fake, anthropic or grok", provider)
 	}
-	return nil, nil, fmt.Errorf("unknown -llm %q: want fake or anthropic", provider)
+	analyzer, err := llmkit.NewAnalyzer(backend)
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure story analyzer: %w", err)
+	}
+	writer, err := llmkit.NewScreenwriter(backend)
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure screenwriter: %w", err)
+	}
+	return analyzer, writer, nil
 }
 
 type ttsFlags struct {
