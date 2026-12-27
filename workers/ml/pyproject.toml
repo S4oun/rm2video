@@ -15,6 +15,11 @@ rm2v-tts = "rm2v_ml.tts_server:main"
 rm2v-free = "rm2v_ml.vram:main"
 rm2v-preflight = "rm2v_ml.phase0_preflight:main"
 
+# workflows/ holds ComfyUI JSON, not a package: without an explicit include,
+# setuptools flat-layout discovery sees two top-level packages and fails.
+[tool.setuptools.packages.find]
+include = ["rm2v_ml*"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"
