@@ -223,6 +223,7 @@ func TestNewTakeRevoicesShot(t *testing.T) {
 		t.Helper()
 		p := newPipeline(t, root)
 		p.Writer = shotsWriter{shots: []domain.Shot{{ID: "sh", DurationSec: 4, Tier: domain.TierStillMotion, Take: take, Dialogue: narrated(lineShort)}}}
+		forgetSaved(t, root) // or the saved take would be continued
 		res, err := p.RunChapter(context.Background(), project(), 1)
 		if err != nil {
 			t.Fatal(err)

@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
-	"strings"
 
 	"rm2video/internal/ports"
 )
@@ -101,13 +100,13 @@ func (s *Store) Runs(_ context.Context, projectID string) ([]ports.RunRecord, er
 	return out, nil
 }
 
-// runsDir is the journal directory of a project. The id becomes a single
-// path element, so it cannot point outside the store root.
+// runsDir is the journal directory of a project.
 func (s *Store) runsDir(projectID string) (string, error) {
-	if projectID == "." || !filepath.IsLocal(projectID) || strings.ContainsAny(projectID, `/\`) {
-		return "", fmt.Errorf("invalid project id %q", projectID)
+	dir, err := s.ProjectDir(projectID)
+	if err != nil {
+		return "", err
 	}
-	return filepath.Join(s.root, "projects", projectID, "runs"), nil
+	return filepath.Join(dir, "runs"), nil
 }
 
 // runFiles lists the run records in dir by run number. A missing dir has

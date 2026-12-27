@@ -177,6 +177,28 @@ func (p Project) Validate() error {
 	return p.Bible.Validate()
 }
 
+// CheckContinues reports whether running a chapter of p may continue the
+// scenes saved for it with the project saved. The scenes were written from
+// that chapter's text in that adaptation mode; with either changed they no
+// longer belong to p, and keeping them silently would render the old story.
+func (p Project) CheckContinues(saved Project, index int) error {
+	if p.Mode != saved.Mode {
+		return invalidf("project %s: saved scenes were written in %s mode, not %s", p.ID, saved.Mode, p.Mode)
+	}
+	now, err := p.Chapter(index)
+	if err != nil {
+		return err
+	}
+	was, err := saved.Chapter(index)
+	if err != nil {
+		return fmt.Errorf("saved project %s: %w", p.ID, err)
+	}
+	if now.Text != was.Text {
+		return invalidf("project %s: the text of chapter %d changed since its scenes were saved", p.ID, index)
+	}
+	return nil
+}
+
 // Chapter returns the chapter at the given index.
 func (p Project) Chapter(index int) (Chapter, error) {
 	for _, c := range p.Chapters {

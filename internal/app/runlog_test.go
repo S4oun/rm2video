@@ -533,6 +533,7 @@ func TestLLMAttemptsReachTheSavedRunRecord(t *testing.T) {
 		}
 	}
 
+	forgetSaved(t, root) // plan again, from the cache
 	again := newPipeline(t, root)
 	m := llm(again)
 	res, err := again.RunChapter(ctx, project(), 1)

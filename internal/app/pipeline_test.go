@@ -46,6 +46,22 @@ func newPipeline(t *testing.T, root string) *app.Pipeline {
 	}
 }
 
+// forgetSaved deletes the saved project and scenes but keeps the assets and
+// the run journal, so the next run plans the chapter again through the cache
+// instead of continuing it.
+func forgetSaved(t *testing.T, root string) {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(root, "projects", "demo", "*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if err := os.Remove(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // testStart is when the first run of a test starts by the fake clock.
 var testStart = time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
 
@@ -171,11 +187,22 @@ func TestRunChapterRejectsInvalidTarget(t *testing.T) {
 	}
 }
 
+// A second run spends nothing, whether it continues the saved scenes or, with
+// those gone, plans the chapter again from the cache.
 func TestRunChapterIsIdempotent(t *testing.T) {
+	for _, planned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("planned again %v", planned), func(t *testing.T) { testRerunIsFree(t, planned) })
+	}
+}
+
+func testRerunIsFree(t *testing.T, planned bool) {
 	root := t.TempDir()
 	ctx := context.Background()
 	if _, err := newPipeline(t, root).RunChapter(ctx, project(), 1); err != nil {
 		t.Fatal(err)
+	}
+	if planned {
+		forgetSaved(t, root)
 	}
 	res, err := newPipeline(t, root).RunChapter(ctx, project(), 1)
 	if err != nil {
@@ -187,10 +214,11 @@ func TestRunChapterIsIdempotent(t *testing.T) {
 	if res.Ledger.CacheHits() != len(res.Ledger.Entries) {
 		t.Fatalf("want every step cached, got %d of %d", res.Ledger.CacheHits(), len(res.Ledger.Entries))
 	}
-	// The LLM steps are generations too: a rerun must not pay for them.
+	// The LLM steps are generations too: a rerun must not pay for them. A
+	// continued chapter does not even look them up.
 	for _, step := range []string{app.StepBible, app.StepScenes} {
-		if !hasChapterStep(res.Ledger, step, "demo-ch001") {
-			t.Errorf("rerun ledger has no %s entry for the chapter: %+v", step, res.Ledger.Entries)
+		if got := hasChapterStep(res.Ledger, step, "demo-ch001"); got != planned {
+			t.Errorf("rerun ledger has a %s entry: %v, want %v", step, got, planned)
 		}
 	}
 	if _, calls := res.Ledger.FirstTry(app.StepBible, app.StepScenes); calls != 0 {
@@ -291,6 +319,7 @@ func TestNewTakeBypassesCache(t *testing.T) {
 	run := func(take int) app.Ledger {
 		p := newPipeline(t, root)
 		p.Writer = takeWriter{take: take}
+		forgetSaved(t, root) // or the saved take would be continued
 		res, err := p.RunChapter(ctx, project(), 1)
 		if err != nil {
 			t.Fatal(err)

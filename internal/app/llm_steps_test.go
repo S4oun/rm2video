@@ -150,6 +150,7 @@ func TestOtherAnalyzerDoesNotReuseCachedBible(t *testing.T) {
 	if _, err := newPipeline(t, root).RunChapter(ctx, project(), 1); err != nil {
 		t.Fatal(err)
 	}
+	forgetSaved(t, root)
 	p, _ := meteredPipeline(t, root, 1)
 	m := &meter{}
 	p.Analyzer = meteredAnalyzer{m: m, name: "another-llm"}
