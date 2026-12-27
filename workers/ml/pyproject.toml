@@ -12,6 +12,8 @@ tts = ["qwen-tts", "torch"]
 
 [project.scripts]
 rm2v-tts = "rm2v_ml.tts_server:main"
+rm2v-free = "rm2v_ml.vram:main"
+rm2v-preflight = "rm2v_ml.phase0_preflight:main"
 
 [tool.ruff]
 line-length = 100
