@@ -6,9 +6,9 @@ request body is contracts/tts_request.schema.json. See
 docs/adr/0010-local-tts.md.
 
 The defaults fit an 8 GB Turing card (workers/ml/README.md): the 0.6B model in
-fp16 with SDPA attention. The Go adapter's own default is the 1.7B model, and
-the worker refuses a request for a model it did not load, so run rm2v with
--tts-model set to this worker's --model.
+fp16 with SDPA attention. The Go adapter defaults to the same model. The worker
+refuses a request for a model it did not load, so after changing --model here,
+run rm2v with the same value in -tts-model.
 
 POST /v1/unload releases the model's GPU memory so ComfyUI can use the card;
 the next /v1/speech loads the model again.
@@ -211,7 +211,7 @@ def make_handler(synth: Synth, lock: threading.Lock | None = None) -> type[BaseH
 
     Pass lock to use the synth outside the handler as well.
     """
-    lock = lock or threading.Lock()
+    guard = lock or threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -250,7 +250,7 @@ def make_handler(synth: Synth, lock: threading.Lock | None = None) -> type[BaseH
                 )
                 return
             try:
-                with lock:
+                with guard:
                     audio = synth.speak(
                         payload["text"],
                         payload["language"],
@@ -277,7 +277,7 @@ def make_handler(synth: Synth, lock: threading.Lock | None = None) -> type[BaseH
                 return
             self.rfile.read(length)
             try:
-                with lock:  # waits for the line being spoken
+                with guard:  # waits for the line being spoken
                     memory = synth.unload()
             except Exception as e:
                 self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(e).__name__}: {e}"})

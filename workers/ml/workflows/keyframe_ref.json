@@ -12,11 +12,19 @@
   "5": { "class_type": "EmptyLatentImage", "inputs": { "width": "$width", "height": "$height", "batch_size": 1 } },
   "6": { "class_type": "CLIPTextEncode", "inputs": { "text": "$prompt", "clip": ["4", 1] } },
   "7": { "class_type": "CLIPTextEncode", "inputs": { "text": "$negative", "clip": ["4", 1] } },
+  "13": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "speech bubble, thought bubble, comic text, dialogue box, japanese text, english text, sfx, onomatopoeia",
+      "clip": ["4", 1]
+    }
+  },
+  "14": { "class_type": "ConditioningConcat", "inputs": { "conditioning_to": ["7", 0], "conditioning_from": ["13", 0] } },
   "3": {
     "class_type": "KSampler",
     "inputs": {
       "seed": "$seed", "steps": 28, "cfg": 6.0, "sampler_name": "euler_ancestral", "scheduler": "normal", "denoise": 1.0,
-      "model": ["12", 0], "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["5", 0]
+      "model": ["12", 0], "positive": ["6", 0], "negative": ["14", 0], "latent_image": ["5", 0]
     }
   },
   "8": { "class_type": "VAEDecode", "inputs": { "samples": ["3", 0], "vae": ["4", 2] } },

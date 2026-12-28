@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from rm2v_ml.phase0_preflight import PRESET
+from rm2v_ml.prompts import NO_TEXT_TOKENS
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
 
@@ -43,6 +44,20 @@ def test_links_point_to_existing_nodes(name):
         for value in node["inputs"].values():
             if isinstance(value, list):
                 assert value[0] in graph
+
+
+@pytest.mark.parametrize("name", sorted(ALLOWED))
+def test_negative_forbids_bubbles_and_text(name):
+    graph = load(name)
+    sampler = next(n for n in graph.values() if n["class_type"] == "KSampler")
+    concat = graph[sampler["inputs"]["negative"][0]]
+    assert concat["class_type"] == "ConditioningConcat"
+    texts = []
+    for side in ("conditioning_to", "conditioning_from"):
+        node = graph[concat["inputs"][side][0]]
+        assert node["class_type"] == "CLIPTextEncode"
+        texts.append(node["inputs"]["text"])
+    assert texts == ["$negative", NO_TEXT_TOKENS]
 
 
 def test_keyframe_ref_uses_plus_face():
