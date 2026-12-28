@@ -1,17 +1,20 @@
 import json
-from itertools import combinations
+from itertools import combinations, pairwise, product
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
-from rm2v_ml import manga_page
+from rm2v_ml import manga_page, screentone
 from rm2v_ml.manga_page import (
+    POSITIONS,
     Dialogue,
     MangaPageError,
+    Narration,
     PageSpec,
     PageStyle,
     PanelSpec,
+    Position,
     Rect,
     Side,
     font_loader,
@@ -164,6 +167,225 @@ def test_bad_side_is_rejected(tmp_path: Path, side: object) -> None:
     where = r"pages\[0\]\.panels\[1\]\.dialogue\[0\]\.side: "
     with pytest.raises(MangaPageError, match=where):
         load_spec(write_spec(tmp_path, panels))
+
+
+def test_narration_is_a_string_or_an_object(tmp_path: Path) -> None:
+    make_image(tmp_path / "p.png")
+    narration = ["Ночь.", {"text": " Дождь. "}, {"text": "Утро.", "position": "bottom-right"}]
+    # Empty text is dropped in both forms.
+    panel: dict[str, object] = {"image": "p.png", "narration": [*narration, "", {"text": " "}]}
+    pages = load_spec(write_spec(tmp_path, [panel]))
+    assert pages[0].panels[0].narration == (
+        Narration("Ночь."),
+        Narration("Дождь."),
+        Narration("Утро.", "bottom-right"),
+    )
+
+
+@pytest.mark.parametrize("position", POSITIONS)
+def test_dialogue_position_may_repeat_the_side(tmp_path: Path, position: Position) -> None:
+    make_image(tmp_path / "p.png")
+    side = position.split("-")[1]
+    dialogue = [{"text": "А", "position": position}, {"text": "Б", "position": position}]
+    dialogue[1]["side"] = side
+    pages = load_spec(write_spec(tmp_path, [{"image": "p.png", "dialogue": dialogue}]))
+    first, second = pages[0].panels[0].dialogue
+    assert (first.position, first.side) == (position, None)
+    assert (second.position, second.side) == (position, side)
+
+
+@pytest.mark.parametrize("position", POSITIONS)
+def test_side_contradicting_position_is_rejected(tmp_path: Path, position: Position) -> None:
+    make_image(tmp_path / "p.png")
+    side = "right" if position.endswith("left") else "left"
+    dialogue = [{"text": "А", "side": side, "position": position}]
+    with pytest.raises(MangaPageError, match=r"dialogue\[0\]\.position: .*contradicts side"):
+        load_spec(write_spec(tmp_path, [{"image": "p.png", "dialogue": dialogue}]))
+
+
+@pytest.mark.parametrize("field", ["narration", "dialogue"])
+@pytest.mark.parametrize("position", ["center", "left", "Top-Left", "", None, 1, True, [], {}])
+def test_bad_position_is_rejected(tmp_path: Path, field: str, position: object) -> None:
+    make_image(tmp_path / "p.png")
+    panel: dict[str, object] = {
+        "image": "p.png",
+        field: [{"text": "А"}, {"text": "Б", "position": position}],
+    }
+    where = rf"pages\[0\]\.panels\[0\]\.{field}\[1\]\.position: "
+    with pytest.raises(MangaPageError, match=where):
+        load_spec(write_spec(tmp_path, [panel]))
+
+
+@pytest.mark.parametrize(
+    ("item", "message"),
+    [
+        (1, r"narration\[0\]: expected a string or an object"),
+        (None, r"narration\[0\]: expected a string or an object"),
+        (["А"], r"narration\[0\]: expected a string or an object"),
+        ({}, r"narration\[0\]\.text: expected a string"),
+        ({"text": 5}, r"narration\[0\]\.text: expected a string"),
+        ({"text": "А", "positon": "top-left"}, r"narration\[0\]\.positon: unknown field"),
+    ],
+)
+def test_bad_narration_item_is_rejected(tmp_path: Path, item: object, message: str) -> None:
+    make_image(tmp_path / "p.png")
+    with pytest.raises(MangaPageError, match=message):
+        load_spec(write_spec(tmp_path, [{"image": "p.png", "narration": [item]}]))
+
+
+def panel_art(box: Rect, busy: tuple[Position, ...] = (), head: bool = False) -> Image.Image:
+    """A light panel with hatched corners and, optionally, a drawn head."""
+    inner = box.inset(STYLE.border)
+    width, height = inner.width, inner.height
+    image = Image.new("RGB", (width, height), (230, 235, 240))
+    draw = ImageDraw.Draw(image)
+    for corner in busy:
+        left = 0 if corner.endswith("left") else width // 2
+        top = 0 if corner.startswith("top") else height // 2
+        for x in range(left, left + width // 2, 48):
+            draw.rectangle((x, top, x + 23, top + height // 2), fill=(20, 30, 60))
+    if head:
+        zone = (width * 0.3, height * 0.08, width * 0.7, height * 0.45)
+        draw.ellipse(zone, fill=(240, 205, 180), outline=(20, 20, 20), width=6)
+    return image
+
+
+def as_screentone(image: Image.Image) -> Image.Image:
+    return screentone.apply_screentone(image)
+
+
+def place(
+    panel: PanelSpec, count: int = 1, art: Image.Image | None = None
+) -> list[manga_page.Overlay]:
+    return place_overlays(panel, layout_panels(count, STYLE)[0], STYLE, font_loader(), art)
+
+
+def narrate(*items: Narration | str) -> PanelSpec:
+    return PanelSpec(Path("p.png"), items)
+
+
+@pytest.mark.parametrize("toned", [False, True])
+@pytest.mark.parametrize("clean", POSITIONS)
+def test_narration_goes_to_the_only_clean_corner(clean: Position, toned: bool) -> None:
+    art = panel_art(layout_panels(1, STYLE)[0], tuple(p for p in POSITIONS if p != clean))
+    if toned:
+        art = as_screentone(art)
+    assert [o.position for o in place(narrate("Ночь."), art=art)] == [clean]
+
+
+@pytest.mark.parametrize("toned", [False, True])
+@pytest.mark.parametrize("count", [1, 2, 4])
+def test_auto_text_keeps_off_the_head(count: int, toned: bool) -> None:
+    box = layout_panels(count, STYLE)[0]
+    art = panel_art(box, head=True)
+    if toned:
+        art = as_screentone(art)
+    inner = box.inset(STYLE.border)
+    head = Rect(
+        inner.left + round(inner.width * 0.3),
+        inner.top + round(inner.height * 0.08),
+        inner.left + round(inner.width * 0.7),
+        inner.top + round(inner.height * 0.45),
+    )
+    panel = PanelSpec(Path("p.png"), (RUSSIAN * 3,), (Dialogue("Кто здесь?"),))
+    # The old placement, still used for blank panels, covers the head.
+    assert any(overlap(o.rect, head) for o in place(panel, count))
+    assert not any(overlap(o.rect, head) for o in place(panel, count, art))
+
+
+@pytest.mark.parametrize("color", ["white", "black", "red", (128, 128, 128)])
+def test_uniform_panel_uses_the_default_order(color: str | tuple[int, int, int]) -> None:
+    inner = layout_panels(1, STYLE)[0].inset(STYLE.border)
+    art = Image.new("RGB", (inner.width, inner.height), color)
+    panel = PanelSpec(Path("p.png"), ("Ночь.",), (Dialogue("Кто здесь?"), Dialogue("Я.")))
+    overlays = place(panel, art=art)
+    assert [o.position for o in overlays] == ["top-left", "top-right", "top-left"]
+    assert overlays == place(panel)
+
+
+def test_placement_is_repeatable() -> None:
+    art = panel_art(layout_panels(1, STYLE)[0], ("top-left", "bottom-right"), head=True)
+    lines = (Dialogue("Кто здесь?"), Dialogue(RUSSIAN, side="left"), Dialogue("Я."))
+    panel = PanelSpec(Path("p.png"), (RUSSIAN, "Ночь."), lines)
+    first = place(panel, art=art)
+    assert all(place(panel, art=art.copy()) == first for _ in range(3))
+
+
+@pytest.mark.parametrize("position", POSITIONS)
+def test_explicit_position_is_honoured_in_a_busy_corner(position: Position) -> None:
+    box = layout_panels(1, STYLE)[0]
+    area = box.inset(STYLE.border + STYLE.gutter // 2)
+    art = panel_art(box, (position,), head=True)
+    caption = narrate(Narration(RUSSIAN, position))
+    bubble = PanelSpec(Path("p.png"), (), (Dialogue("Кто здесь?", position=position),))
+    for panel in (caption, bubble):
+        (overlay,) = place(panel, art=art)
+        rect = overlay.rect
+        assert overlay.position == position
+        if position.startswith("top"):
+            assert rect.top == area.top
+        else:
+            assert rect.bottom == area.bottom
+        if position.endswith("left"):
+            assert rect.left == area.left and overlay.tail_shift >= 0
+        else:
+            assert rect.right == area.right and overlay.tail_shift <= 0
+
+
+@pytest.mark.parametrize("position", POSITIONS)
+def test_items_sharing_a_corner_read_from_top_to_bottom(position: Position) -> None:
+    items = tuple(Narration(text, position) for text in ("Раз.", RUSSIAN, "Три."))
+    panel = PanelSpec(Path("p.png"), items, (Dialogue("Кто здесь?", position=position),))
+    overlays = place(panel, 4)
+    assert {o.position for o in overlays} == {position}
+    assert all(a.rect.bottom < b.rect.top for a, b in pairwise(overlays))
+
+
+@pytest.mark.parametrize(("side", "other"), [("left", "right"), ("right", "left")])
+def test_side_only_chooses_top_or_bottom(side: Side, other: Side) -> None:
+    box = layout_panels(1, STYLE)[0]
+    panel = PanelSpec(Path("p.png"), (), (Dialogue("Кто здесь?", side=side),))
+    busy: dict[Side, tuple[Position, Position]] = {
+        "left": ("top-left", "bottom-left"),
+        "right": ("top-right", "bottom-right"),
+    }
+    top, bottom = busy[side]
+    assert place(panel)[0].position == top
+    assert place(panel, art=panel_art(box, (top,)))[0].position == bottom
+    # A cleaner corner on the other side does not matter.
+    assert place(panel, art=panel_art(box, (top, bottom)))[0].position in (top, bottom)
+    assert place(panel, art=panel_art(box, busy[other]))[0].position == top
+
+
+@pytest.mark.parametrize("count", [1, 2, 4])
+@pytest.mark.parametrize("pins", list(product(POSITIONS, repeat=2)))
+def test_mixed_placement_never_overlaps(count: int, pins: tuple[Position, Position]) -> None:
+    box = layout_panels(count, STYLE)[0]
+    art = panel_art(box, ("top-left",), head=True)
+    lines = (
+        Dialogue("А?"),
+        Dialogue(RUSSIAN, position=pins[1]),
+        Dialogue("Кто здесь?", side="right"),
+    )
+    panel = PanelSpec(Path("p.png"), ("Ночь.", Narration(RUSSIAN, pins[0])), lines)
+    overlays = place(panel, count, art)
+    assert [o.is_bubble for o in overlays] == [False] * 2 + [True] * 3
+    assert (overlays[1].position, overlays[3].position) == pins
+    assert overlays[4].position.endswith("right")
+    assert all(contains(box.inset(STYLE.border), o.rect) for o in overlays)
+    assert not any(overlap(a.rect, b.rect) for a, b in combinations(overlays, 2))
+
+
+def test_rendered_page_uses_the_art(tmp_path: Path) -> None:
+    box = layout_panels(1, STYLE)[0]
+    art = panel_art(box, ("top-left", "top-right", "bottom-left"))
+    art.save(tmp_path / "p.png")
+    panel = PanelSpec(tmp_path / "p.png", ("Ночь.",))
+    page = render_page(PageSpec((panel,)), STYLE, font_loader())
+    (overlay,) = place(panel, art=art)
+    r = overlay.rect
+    assert overlay.position == "bottom-right"
+    assert is_black(page, r.left, r.top) and is_black(page, r.right - 1, r.bottom - 1)
 
 
 def test_font_shrinks_for_long_text() -> None:
