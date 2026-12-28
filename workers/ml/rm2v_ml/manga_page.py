@@ -12,10 +12,18 @@ A page holds 1 to 4 panels, given in reading order: top to bottom and LEFT TO
 RIGHT inside a row. This differs from Japanese manga (see reading_order.py),
 because the text is Russian or English. Speaker names are not printed.
 
-"side" is optional: "left" or "right" puts the bubble on that side of the
-panel, with the tail leaning towards the panel's middle. Without it bubbles
-alternate sides by their position in the list; a "side" on one bubble does not
-move the others.
+A narration item is a string or {"text": "...", "position": "bottom-left"}.
+"position" is optional for narration and dialogue and names a corner of the
+panel: top-left, top-right, bottom-left or bottom-right. It is always honoured.
+
+"side" is optional for dialogue: "left" or "right" keeps the bubble on that
+side of the panel, top or bottom is chosen automatically. The tail leans
+towards the panel's middle. "side" must agree with "position" if both are set.
+
+Text without a position goes to the corner where it hides the least art, see
+PanelArt. Equal corners are taken from top-left on; bubbles prefer to alternate
+sides by their place in the list, and a "side" on one of them does not change
+the preference of the others.
 
 Run: python -m rm2v_ml.manga_page --spec pages.json --out DIR
 """
@@ -27,13 +35,14 @@ import json
 import math
 import sys
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache
+from itertools import accumulate
 from pathlib import Path
-from typing import Literal
+from typing import Literal, get_args
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 DEFAULT_WIDTH = 1240
 DEFAULT_HEIGHT = 1754
@@ -58,13 +67,38 @@ WHITE = (255, 255, 255)
 
 CAPTION_WIDTH = 0.7  # widest caption, as a share of the usable panel width
 BUBBLE_WIDTH = 0.62
-# Text shrinks to stay in the top part of the panel, and covers more of the
-# art only when even the smallest font does not fit there.
+# Text shrinks to take at most this share of the panel's height, and covers more
+# of the art only when even the smallest font does not fit there.
 TEXT_HEIGHT_BUDGETS = (0.5, 1.0)
+
+# Automatic placement: the cost of covering a box is a weighted sum of these
+# measures, each from 0 to 1. See PanelArt.
+WEIGHT_EDGES = 1.0
+WEIGHT_INK = 0.5
+WEIGHT_DETAIL = 0.5
+WEIGHT_HEAD = 1.2
+# Added for each pair of automatic items that would be read in the wrong order.
+WEIGHT_ORDER = 0.4
+# Added per step down an item's list of preferred corners: only breaks near ties.
+WEIGHT_PREFERENCE = 0.02
+
+ANALYSIS_WIDTH = 160  # small enough to average screentone dots into greys
+INK_LUMINANCE = 80  # darker pixels count as ink
+# Portrait and waist-up shots have the head here: shares of the panel's
+# width (left, right) and height (top, bottom).
+HEAD_ZONE_X = (0.25, 0.75)
+HEAD_ZONE_Y = (0.02, 0.45)
+# Contrast below these levels (of 255) is noise, not art.
+EDGE_FLOOR = 2.0
+DETAIL_FLOOR = 4.0
+
+BEAM_WIDTH = 16  # partial placements kept while searching for the cheapest one
 
 Font = ImageFont.FreeTypeFont | ImageFont.ImageFont
 FontLoader = Callable[[int], Font]
 Side = Literal["left", "right"]
+Position = Literal["top-left", "top-right", "bottom-left", "bottom-right"]
+POSITIONS: tuple[Position, ...] = get_args(Position)
 
 
 class MangaPageError(Exception):
@@ -93,16 +127,23 @@ class Rect:
 
 
 @dataclass(frozen=True)
+class Narration:
+    text: str
+    position: Position | None = None  # None: placed automatically
+
+
+@dataclass(frozen=True)
 class Dialogue:
     text: str
     speaker: str = ""
     side: Side | None = None  # None: placed automatically
+    position: Position | None = None  # wins over side
 
 
 @dataclass(frozen=True)
 class PanelSpec:
     image: Path
-    narration: tuple[str, ...] = ()
+    narration: tuple[Narration | str, ...] = ()  # a string has no position
     dialogue: tuple[Dialogue, ...] = ()
 
 
@@ -152,6 +193,7 @@ class Overlay:
     lines: tuple[str, ...]
     font_size: int
     is_bubble: bool
+    position: Position  # the corner it was stacked from
     tail_height: int = 0
     tail_shift: int = 0  # horizontal offset of the tail's tip from its base
 
@@ -194,6 +236,43 @@ def _parse_side(line: dict[str, object], where: str) -> Side | None:
     raise MangaPageError(f'{where}: expected "left" or "right", got {value!r}')
 
 
+def _parse_position(item: dict[str, object], where: str) -> Position | None:
+    if "position" not in item:
+        return None
+    value = item["position"]
+    for position in POSITIONS:
+        if value == position:
+            return position
+    raise MangaPageError(f"{where}: expected one of {', '.join(POSITIONS)}, got {value!r}")
+
+
+def _side_of(position: Position) -> Side:
+    return "left" if position.endswith("left") else "right"
+
+
+def _parse_narration(value: object, where: str) -> Narration:
+    if isinstance(value, str):
+        return Narration(_string(value, where))
+    if not isinstance(value, dict):
+        raise MangaPageError(f"{where}: expected a string or an object")
+    unknown = sorted(set(value) - {"text", "position"})
+    if unknown:
+        raise MangaPageError(f"{where}.{unknown[0]}: unknown field, expected text or position")
+    text = _string(value.get("text"), f"{where}.text")
+    return Narration(text, _parse_position(value, f"{where}.position"))
+
+
+def _parse_dialogue(value: object, where: str) -> Dialogue:
+    line = _object(value, where)
+    text = _string(line.get("text"), f"{where}.text")
+    speaker = _string(line.get("speaker", ""), f"{where}.speaker")
+    side = _parse_side(line, f"{where}.side")
+    position = _parse_position(line, f"{where}.position")
+    if side is not None and position is not None and _side_of(position) != side:
+        raise MangaPageError(f'{where}.position: "{position}" contradicts side "{side}"')
+    return Dialogue(text, speaker, side, position)
+
+
 def _parse_panel(value: object, images_dir: Path, where: str) -> PanelSpec:
     raw = _object(value, where)
     name = raw.get("image")
@@ -204,19 +283,16 @@ def _parse_panel(value: object, images_dir: Path, where: str) -> PanelSpec:
         raise MangaPageError(f"{where}.image: file not found: {image}")
 
     narration = [
-        _string(text, f"{where}.narration[{i}]")
-        for i, text in enumerate(_list(raw.get("narration", []), f"{where}.narration"))
+        _parse_narration(item, f"{where}.narration[{i}]")
+        for i, item in enumerate(_list(raw.get("narration", []), f"{where}.narration"))
     ]
-    dialogue: list[Dialogue] = []
-    for i, item in enumerate(_list(raw.get("dialogue", []), f"{where}.dialogue")):
-        at = f"{where}.dialogue[{i}]"
-        line = _object(item, at)
-        text = _string(line.get("text"), f"{at}.text")
-        speaker = _string(line.get("speaker", ""), f"{at}.speaker")
-        dialogue.append(Dialogue(text, speaker, _parse_side(line, f"{at}.side")))
+    dialogue = [
+        _parse_dialogue(item, f"{where}.dialogue[{i}]")
+        for i, item in enumerate(_list(raw.get("dialogue", []), f"{where}.dialogue"))
+    ]
     return PanelSpec(
         image,
-        tuple(text for text in narration if text),
+        tuple(item for item in narration if item.text),
         tuple(line for line in dialogue if line.text),
     )
 
@@ -358,24 +434,127 @@ def _padding(font_size: int) -> tuple[int, int]:
     return round(font_size * 0.75), round(font_size * 0.5)
 
 
-def _stack_overlays(panel: PanelSpec, area: Rect, load: FontLoader, size: int) -> list[Overlay]:
-    """Stack all text of the panel from the top of area, ignoring its bottom.
+# --- Placement --------------------------------------------------------------
 
-    One item per level, so nothing can overlap: captions on the left, then
-    bubbles alternating sides, starting opposite the captions. A bubble with an
-    explicit side goes there and still counts as one step of the alternation.
+
+class _SumTable:
+    """Summed-area table: the sum over any box in constant time."""
+
+    def __init__(self, values: Sequence[int], width: int) -> None:
+        above = [0] * (width + 1)
+        self._rows = [above]
+        for start in range(0, len(values), width):
+            row = accumulate(values[start : start + width], initial=0)
+            above = [a + b for a, b in zip(above, row, strict=True)]
+            self._rows.append(above)
+
+    def total(self, r: Rect) -> int:
+        top, bottom = self._rows[r.top], self._rows[r.bottom]
+        return bottom[r.right] - bottom[r.left] - top[r.right] + top[r.left]
+
+
+class PanelArt:
+    """Tells how much art a box on the panel would hide.
+
+    Works on a small blurred grey copy, so it is fast and screentone dots turn
+    into flat greys. Edges and contrast are compared with the panel's own
+    average, which makes busy and calm, grey and colour panels comparable. It
+    does not detect faces: it only assumes that a head is likely in the upper
+    middle, unless that zone is flat.
+    """
+
+    def __init__(self, image: Image.Image) -> None:
+        self._source = image.size
+        width = min(ANALYSIS_WIDTH, image.width)
+        height = max(3, round(image.height * width / image.width))
+        grey = image.convert("L").resize((width, height), Image.Resampling.BOX)
+        grey = grey.filter(ImageFilter.BoxBlur(1))
+        # The filter leaves border pixels as they were: they are not edges.
+        inner = (1, 1, width - 1, height - 1)
+        edges = Image.new("L", grey.size, 0)
+        edges.paste(grey.filter(ImageFilter.FIND_EDGES).crop(inner), inner)
+
+        luminance = grey.tobytes()
+        self._size = (width, height)
+        self._edges = _SumTable(edges.tobytes(), width)
+        self._ink = _SumTable([int(v < INK_LUMINANCE) for v in luminance], width)
+        self._light = _SumTable(luminance, width)
+        self._light_squared = _SumTable([v * v for v in luminance], width)
+
+        whole = Rect(0, 0, width, height)
+        self._panel_edges = self._mean(self._edges, whole)
+        self._panel_contrast = self._contrast(whole)
+        self._head = Rect(
+            round(image.width * HEAD_ZONE_X[0]),
+            round(image.height * HEAD_ZONE_Y[0]),
+            round(image.width * HEAD_ZONE_X[1]),
+            round(image.height * HEAD_ZONE_Y[1]),
+        )
+        self._has_head = self._contrast(self._scaled(self._head)) > DETAIL_FLOOR
+
+    @staticmethod
+    def _mean(table: _SumTable, r: Rect) -> float:
+        return table.total(r) / (r.width * r.height)
+
+    def _contrast(self, r: Rect) -> float:
+        """Standard deviation of luminance."""
+        area = r.width * r.height
+        # Integers until the end: a flat box gives exactly 0.
+        spread = area * self._light_squared.total(r) - self._light.total(r) ** 2
+        return math.sqrt(spread) / area
+
+    def _scaled(self, r: Rect) -> Rect:
+        """The box on the small copy, at least one pixel in size."""
+        (width, height), (source_width, source_height) = self._size, self._source
+        left = min(r.left * width // source_width, width - 1)
+        top = min(r.top * height // source_height, height - 1)
+        right = min(math.ceil(r.right * width / source_width), width)
+        bottom = min(math.ceil(r.bottom * height / source_height), height)
+        return Rect(left, top, max(right, left + 1), max(bottom, top + 1))
+
+    def cost(self, r: Rect) -> float:
+        """Cost of covering a box given in pixels of the panel image."""
+        small = self._scaled(r)
+        edges = self._mean(self._edges, small)
+        contrast = self._contrast(small)
+        cost = (
+            WEIGHT_EDGES * edges / (edges + self._panel_edges + EDGE_FLOOR)
+            + WEIGHT_INK * self._mean(self._ink, small)
+            + WEIGHT_DETAIL * contrast / (contrast + self._panel_contrast + DETAIL_FLOOR)
+        )
+        if self._has_head:
+            head = self._head
+            across = min(r.right, head.right) - max(r.left, head.left)
+            down = min(r.bottom, head.bottom) - max(r.top, head.top)
+            smaller = min(r.width * r.height, head.width * head.height)
+            cost += WEIGHT_HEAD * max(0, across) * max(0, down) / smaller
+        return cost
+
+
+@dataclass(frozen=True)
+class _Item:
+    """Measured text that has no place yet."""
+
+    lines: tuple[str, ...]
+    is_bubble: bool
+    width: int
+    height: int  # tail included
+    tail_height: int
+    corners: tuple[Position, ...]  # allowed ones, the preferred first
+    pinned: bool  # the spec names the corner
+
+
+def _measure_items(panel: PanelSpec, area: Rect, load: FontLoader, size: int) -> list[_Item]:
+    """Wrap the panel's text and list the corners allowed for each item.
+
+    Bubbles prefer to alternate sides, starting opposite the captions. Every
+    bubble counts as one step of the alternation, even with an explicit side.
     """
     font = load(size)
     line_height = _line_height(font)
     pad_x, pad_y = _padding(size)
-    gap = max(2, size // 3)
-    items: list[tuple[str, bool, Side | None]] = [(text, False, None) for text in panel.narration]
-    items += [(line.text, True, line.side) for line in panel.dialogue]
 
-    overlays: list[Overlay] = []
-    top = area.top
-    auto_right = bool(panel.narration)
-    for text, is_bubble, side in items:
+    def measure(text: str, is_bubble: bool, corners: tuple[Position, ...], pinned: bool) -> _Item:
         share = BUBBLE_WIDTH if is_bubble else CAPTION_WIDTH
         lines = wrap_text(text, font, int(area.width * share) - 2 * pad_x)
         text_width = math.ceil(max(font.getlength(line) for line in lines))
@@ -383,40 +562,174 @@ def _stack_overlays(panel: PanelSpec, area: Rect, load: FontLoader, size: int) -
         width = max(text_width + 2 * pad_x, 3 * size if is_bubble else 0)
         tail = round(size * 0.7) if is_bubble else 0
         height = len(lines) * line_height + 2 * pad_y + tail
+        return _Item(tuple(lines), is_bubble, width, height, tail, corners, pinned)
 
-        on_right = auto_right if side is None else side == "right"
-        left = area.right - width if is_bubble and on_right else area.left
-        shift = 0
-        if is_bubble:
-            shift = round(size * 0.5) * (-1 if on_right else 1)  # towards the panel's middle
-            auto_right = not auto_right
-        overlays.append(
-            Overlay(
-                Rect(left, top, left + width, top + height),
-                tuple(lines),
-                size,
-                is_bubble,
-                tail,
-                shift,
+    items: list[_Item] = []
+    for entry in panel.narration:
+        caption = Narration(entry) if isinstance(entry, str) else entry
+        pin = caption.position
+        items.append(measure(caption.text, False, (pin,) if pin else POSITIONS, pin is not None))
+    prefer_right = bool(panel.narration)
+    for line in panel.dialogue:
+        corners = POSITIONS
+        if line.position is not None:
+            corners = (line.position,)
+        elif line.side is not None:
+            corners = tuple(p for p in POSITIONS if _side_of(p) == line.side)
+        elif prefer_right:
+            corners = ("top-right", "top-left", "bottom-right", "bottom-left")
+        items.append(measure(line.text, True, corners, line.position is not None))
+        prefer_right = not prefer_right
+    return items
+
+
+# The corner of each item; None: not decided yet, the item is left out.
+_Corners = tuple[Position | None, ...]
+
+
+def _arrange(
+    items: list[_Item], corners: _Corners, area: Rect, gap: int, limit: float
+) -> dict[int, Rect] | None:
+    """Stack items from their corners, or return None if they are higher than limit.
+
+    Items stay in list order from top to bottom, so the last one is the lowest
+    in a bottom corner. Pinned items are the closest to the edge. The others
+    take one level each, whatever the side, and may stand beside pinned ones.
+    """
+    rects: dict[int, Rect] = {}
+    used: list[int] = []
+    for half in ("top", "bottom"):
+        order = [i for i, corner in enumerate(corners) if corner and corner.startswith(half)]
+        if half == "bottom":
+            order.reverse()
+        order.sort(key=lambda i: not items[i].pinned)
+        # Distances from the panel's edge: horizontal span and far end of each item.
+        placed: list[tuple[int, int, int]] = []
+        level = 0
+        for i in order:
+            item, corner = items[i], corners[i]
+            on_right = corner is not None and _side_of(corner) == "right"
+            left = area.right - item.width if on_right else area.left
+            right = left + item.width
+            near = 0 if item.pinned else level
+            for other_left, other_right, end in placed:
+                if left < other_right + gap and other_left < right + gap:
+                    near = max(near, end + gap)
+            far = near + item.height
+            placed.append((left, right, far))
+            if not item.pinned:
+                level = far + gap
+            top = area.top + near if half == "top" else area.bottom - far
+            rects[i] = Rect(left, top, right, top + item.height)
+        if placed:
+            used.append(max(end for _, _, end in placed))
+    return rects if sum(used) + gap * (len(used) - 1) <= limit else None
+
+
+def _placement_cost(
+    items: list[_Item], corners: _Corners, rects: dict[int, Rect], art: PanelArt | None, inner: Rect
+) -> float:
+    cost = 0.0
+    bottom_items = 0
+    for i, rect in sorted(rects.items()):
+        corner = corners[i]
+        if items[i].pinned or corner is None:
+            continue
+        cost += WEIGHT_PREFERENCE * items[i].corners.index(corner)
+        if corner.startswith("bottom"):
+            bottom_items += 1
+        else:
+            cost += WEIGHT_ORDER * bottom_items  # they come earlier but are read later
+        if art is not None:
+            cost += art.cost(
+                Rect(
+                    rect.left - inner.left,
+                    rect.top - inner.top,
+                    rect.right - inner.left,
+                    rect.bottom - inner.top,
+                )
             )
-        )
-        top += height + gap
-    return overlays
+    return round(cost, 9)
+
+
+def _choose_corners(
+    items: list[_Item], area: Rect, gap: int, limit: float, art: PanelArt | None, inner: Rect
+) -> tuple[_Corners, dict[int, Rect]] | None:
+    """Find a cheap placement with a beam search, or None if the text does not fit.
+
+    Without pinned items the total height does not depend on the corners, so
+    text that fits in one stack always has a placement.
+    """
+    start: _Corners = tuple(item.corners[0] if item.pinned else None for item in items)
+    rects = _arrange(items, start, area, gap, limit)
+    if rects is None:
+        return None
+    beam = [(0.0, start, rects)]
+    for i, item in enumerate(items):
+        if item.pinned:
+            continue
+        options: list[tuple[float, _Corners, dict[int, Rect]]] = []
+        for _, before, _ in beam:
+            for corner in item.corners:
+                corners = (*before[:i], corner, *before[i + 1 :])
+                rects = _arrange(items, corners, area, gap, limit)
+                if rects is not None:
+                    cost = _placement_cost(items, corners, rects, art, inner)
+                    options.append((cost, corners, rects))
+        if not options:
+            return None
+        # The sort is stable: equal options stay in the order of preference.
+        beam = sorted(options, key=lambda option: option[0])[:BEAM_WIDTH]
+    _, corners, rects = beam[0]
+    return corners, rects
 
 
 def place_overlays(
-    panel: PanelSpec, box: Rect, style: PageStyle, load: FontLoader
+    panel: PanelSpec,
+    box: Rect,
+    style: PageStyle,
+    load: FontLoader,
+    image: Image.Image | None = None,
 ) -> list[Overlay]:
-    """Place the panel's text inside its border with the largest font that fits."""
+    """Place the panel's text inside its border with the largest font that fits.
+
+    image is the panel's art as it is pasted inside the border. Without it the
+    panel is treated as blank, and only the preferred order of corners matters.
+    The result keeps the order of the spec: narration, then dialogue.
+    """
     if not panel.narration and not panel.dialogue:
         return []
+    inner = box.inset(style.border)
     area = box.inset(style.border + style.gutter // 2)
+    art = None if image is None else PanelArt(image)
+    # Wrapping long text is slow and does not depend on the height budget.
+    measured = cache(lambda size: _measure_items(panel, area, load, size))
     for budget in TEXT_HEIGHT_BUDGETS:
-        limit = area.top + area.height * budget
         for size in range(style.font_max, style.font_min - 1, -1):
-            overlays = _stack_overlays(panel, area, load, size)
-            if overlays[-1].rect.bottom <= limit:
-                return overlays
+            items = measured(size)
+            gap = max(2, size // 3)
+            chosen = _choose_corners(items, area, gap, area.height * budget, art, inner)
+            if chosen is None:
+                continue
+            corners, rects = chosen
+            overlays: list[Overlay] = []
+            for i, item in enumerate(items):
+                corner = corners[i]
+                assert corner is not None  # the search decides on every item
+                towards_middle = 1 if _side_of(corner) == "left" else -1
+                shift = round(size * 0.5) * towards_middle if item.is_bubble else 0
+                overlays.append(
+                    Overlay(
+                        rects[i],
+                        item.lines,
+                        size,
+                        item.is_bubble,
+                        corner,
+                        item.tail_height,
+                        shift,
+                    )
+                )
+            return overlays
     raise MangaPageError(
         f"too much text for the panel with {panel.image.name}: it does not fit "
         f"even at {style.font_min} px; shorten it or move some to another panel"
@@ -469,10 +782,11 @@ def render_page(page: PageSpec, style: PageStyle, load: FontLoader) -> Image.Ima
     canvas = Image.new("RGB", (style.width, style.height), WHITE)
     draw = ImageDraw.Draw(canvas)
     for panel, box in zip(page.panels, layout_panels(len(page.panels), style), strict=True):
-        overlays = place_overlays(panel, box, style, load)
         inner = box.inset(style.border)
+        image = _load_image(panel.image, (inner.width, inner.height))
+        overlays = place_overlays(panel, box, style, load, image)
         draw.rectangle((box.left, box.top, box.right - 1, box.bottom - 1), fill=BLACK)
-        canvas.paste(_load_image(panel.image, (inner.width, inner.height)), (inner.left, inner.top))
+        canvas.paste(image, (inner.left, inner.top))
         for overlay in overlays:
             _draw_overlay(draw, overlay, load, style.outline)
     return canvas
