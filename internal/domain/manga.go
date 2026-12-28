@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // ReadingDir is the direction panels and balloons of a page are read in.
@@ -283,6 +285,76 @@ func (c MangaChapter) Panels() []MangaPanel {
 	return out
 }
 
+// FindPanel looks a panel up by its id or by its number in the chapter,
+// counted from 1 in reading order.
+func (c MangaChapter) FindPanel(ref string) (MangaPanel, error) {
+	panels := c.Panels()
+	for _, p := range panels {
+		if p.PanelID == ref {
+			return p, nil
+		}
+	}
+	if n, err := strconv.Atoi(ref); err == nil && n >= 1 && n <= len(panels) {
+		return panels[n-1], nil
+	}
+	return MangaPanel{}, invalidf("no panel %q in the chapter: give a panel id or a number from 1 to %d", ref, len(panels))
+}
+
+// maxEditRunes bounds a text typed by hand. The linter is stricter about
+// balloons; for a sound effect this is the only limit.
+const maxEditRunes = 500
+
+// WithBalloonText returns c with another text in the balloon of the given
+// order. c itself does not change.
+func (c MangaChapter) WithBalloonText(panelID string, order int, text string) (MangaChapter, error) {
+	return c.withText(panelID, text, func(p *MangaPanel, text string) error {
+		i := slices.IndexFunc(p.Balloons, func(b Balloon) bool { return b.Order == order })
+		if i < 0 {
+			return invalidf("panel %s has no balloon %d, it has %d balloons", panelID, order, len(p.Balloons))
+		}
+		p.Balloons = slices.Clone(p.Balloons)
+		p.Balloons[i].Text = text
+		return nil
+	})
+}
+
+// WithSFXText returns c with another text in the n-th sound effect of a
+// panel, from 1. c itself does not change.
+func (c MangaChapter) WithSFXText(panelID string, n int, text string) (MangaChapter, error) {
+	return c.withText(panelID, text, func(p *MangaPanel, text string) error {
+		if n < 1 || n > len(p.SFX) {
+			return invalidf("panel %s has no sound effect %d, it has %d", panelID, n, len(p.SFX))
+		}
+		p.SFX = slices.Clone(p.SFX)
+		p.SFX[n-1].Text = text
+		return nil
+	})
+}
+
+func (c MangaChapter) withText(panelID, text string, edit func(p *MangaPanel, text string) error) (MangaChapter, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return MangaChapter{}, invalidf("panel %s: the new text is empty", panelID)
+	}
+	if n := utf8.RuneCountInString(text); n > maxEditRunes {
+		return MangaChapter{}, invalidf("panel %s: the new text has %d characters, at most %d are allowed", panelID, n, maxEditRunes)
+	}
+	out := MangaChapter{ChapterID: c.ChapterID, Pages: slices.Clone(c.Pages)}
+	for i := range out.Pages {
+		page := &out.Pages[i]
+		j := slices.IndexFunc(page.Panels, func(p MangaPanel) bool { return p.PanelID == panelID })
+		if j < 0 {
+			continue
+		}
+		page.Panels = slices.Clone(page.Panels)
+		if err := edit(&page.Panels[j], text); err != nil {
+			return MangaChapter{}, err
+		}
+		return out, out.Validate()
+	}
+	return MangaChapter{}, invalidf("no panel %q in the chapter", panelID)
+}
+
 // Prepare overrides what the storyboard's writer does not decide: which
 // chapter it is, the reading direction and the style the user chose, and
 // whether a speaker is in the panel, which follows from the panel itself.
@@ -387,6 +459,44 @@ type MangaAdaptation struct {
 	// PanelAssets holds the clean picture of each panel, by panel id.
 	PanelAssets map[string]string `json:"panel_assets"`
 	Pages       []MangaPageAssets `json:"pages"`
+	// PanelTakes is the take of every panel that was redrawn, by panel id.
+	// The others are take 0. It becomes Shot.Take.
+	PanelTakes map[string]int `json:"panel_takes,omitempty"`
+	// LastTakes is the highest take ever drawn of a panel, by panel id, also
+	// after the chapter went back to an earlier one: the next retake must be
+	// new, not a picture from the cache.
+	LastTakes map[string]int `json:"last_takes,omitempty"`
+	// TextEdited means Chapter has lettering changed by hand, which a new
+	// run of the chapter would lose.
+	TextEdited bool `json:"text_edited,omitempty"`
+	// Illustrations are the pictures of the source document without their
+	// Data, for the review sheet: later commands do not have the document.
+	Illustrations []Illustration `json:"illustrations,omitempty"`
+}
+
+// Validate checks a saved adaptation: its bible, its storyboard, and that
+// every page and panel has its picture.
+func (m MangaAdaptation) Validate() error {
+	if err := m.Bible.Validate(); err != nil {
+		return err
+	}
+	if err := m.Chapter.Validate(); err != nil {
+		return err
+	}
+	if len(m.Pages) != len(m.Chapter.Pages) {
+		return invalidf("%d pages are composed, the storyboard has %d", len(m.Pages), len(m.Chapter.Pages))
+	}
+	for _, p := range m.Chapter.Panels() {
+		if m.PanelAssets[p.PanelID] == "" {
+			return invalidf("panel %s has no picture", p.PanelID)
+		}
+		for _, c := range p.Characters {
+			if _, ok := m.Bible.Character(c.ID); !ok {
+				return invalidf("panel %s: %q is not in the character bible", p.PanelID, c.ID)
+			}
+		}
+	}
+	return nil
 }
 
 // MangaStart is the character bible the first drawn chapter of a project

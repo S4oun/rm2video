@@ -3,6 +3,7 @@ package ingest
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -56,4 +57,16 @@ func newChapter(projectID string, index int, title, body string) domain.Chapter 
 		Title: title,
 		Text:  strings.TrimSpace(body),
 	}
+}
+
+// ParseFile reads a source file by the extension of its name: .docx, .epub
+// or, for any other, plain text.
+func ParseFile(projectID, name string, data []byte) (Document, error) {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".docx":
+		return ParseDocx(projectID, data)
+	case ".epub":
+		return ParseEpub(projectID, data)
+	}
+	return Document{Chapters: SplitChapters(projectID, string(data))}, nil
 }

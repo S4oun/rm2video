@@ -61,8 +61,9 @@ type Pipeline struct {
 	// pays only for the pictures.
 	AcceptLength bool
 
-	// MaxUSD caps what one call of RunChapter, RegenerateRejected or RunManga
-	// may spend on providers. It must be positive: there is no unlimited mode.
+	// MaxUSD caps what one call of RunChapter, RegenerateRejected, RunManga,
+	// RegenMangaPanel or EditMangaText may spend on providers. It must be
+	// positive: there is no unlimited mode.
 	// Cache hits cost nothing and never count against it. See docs/adr/0006-run-budget.md.
 	MaxUSD float64
 
@@ -297,7 +298,7 @@ func (p *Pipeline) renderChapter(
 	}
 	// Sheets are a project step: after the chapter passed the length check,
 	// before the first keyframe that uses them (docs/adr/0014-character-sheets-local-images.md).
-	if err := p.characterSheets(ctx, run, proj.ID, &proj.Bible, toDraw(scenes)); err != nil {
+	if err := p.characterSheets(ctx, run, proj.ID, &proj.Bible, toDraw(scenes), nil); err != nil {
 		return Result{Ledger: run.ledger, Runtime: runtime}, err
 	}
 	for i := range scenes {
@@ -638,8 +639,11 @@ type assembleKeyLine struct {
 // with reference images the user supplied gets no sheet: those references
 // win. A character without an appearance gets none either: there is nothing
 // to draw from.
+//
+// The references of the characters in keep stay as they are, even a sheet
+// that no longer matches the appearance. Video has no such characters.
 func (p *Pipeline) characterSheets(
-	ctx context.Context, run *runState, projectID string, bible *domain.StoryBible, scenes []domain.Scene,
+	ctx context.Context, run *runState, projectID string, bible *domain.StoryBible, scenes []domain.Scene, keep map[string]bool,
 ) error {
 	needed := map[string]bool{}
 	for _, sc := range scenes {
@@ -654,7 +658,7 @@ func (p *Pipeline) characterSheets(
 	}
 	for i := range bible.Characters {
 		c := &bible.Characters[i]
-		if !needed[c.ID] {
+		if !needed[c.ID] || keep[c.ID] {
 			continue
 		}
 		var supplied []domain.AssetRef

@@ -31,10 +31,11 @@
 // shots, marks bad ones as rejected and makes new takes of them
 // (docs/adr/0012-review-loop.md).
 //
-// rm2v manga turns a chapter of a .txt or .docx into manga pages instead of
+// rm2v manga turns a chapter of a .txt, .docx or .epub into manga pages instead of
 // a video: PNG, CBZ and a review sheet (docs/adr/0020-story-to-manga.md). Its
 // storyboard comes from Claude with -storyboarder anthropic, its pages from the
-// typesetter of workers/ml with -composer rm2v-manga; both are fakes by default.
+// typesetter of workers/ml with -composer rm2v-manga; both are fakes by default. rm2v manga regen redraws
+// one panel of a saved chapter, rm2v manga edit-balloon changes its lettering.
 //
 // -log-level debug|info|warn|error writes structured logs to stderr; they are
 // off by default. stdout carries only the result

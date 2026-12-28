@@ -50,7 +50,7 @@
 
 ## M2. Рассказ → манга
 
-Готово ядро: `.docx`, CharacterBible, раскадровка с линтером R1–R10, экспорт PNG и CBZ, лист ревью; адаптеры `MangaStoryboarder` на Claude, `PageComposer` на `rm2v-manga` и панель с двумя персонажами в ComfyUI ([ADR-0020](adr/0020-story-to-manga.md)). Осталось: живой прогон с настоящими LLM и ComfyUI, отклонение отдельной панели, шаблон `webtoon-strip`, координаты баблов и стили SFX в `rm2v-manga`.
+Готово ядро: `.docx`, CharacterBible, раскадровка с линтером R1–R10, экспорт PNG и CBZ, лист ревью; адаптеры `MangaStoryboarder` на Claude, `PageComposer` на `rm2v-manga` и панель с двумя персонажами в ComfyUI ([ADR-0020](adr/0020-story-to-manga.md)). Есть и `.epub`, общая Bible глав (`-bible`), новый дубль панели (`manga regen`) и правка текста (`manga edit-balloon`). Осталось: живой прогон с настоящими LLM и ComfyUI, шаблон `webtoon-strip`, координаты баблов и стили SFX в `rm2v-manga`.
 
 ## Фаза 2. Анимация и масштаб
 

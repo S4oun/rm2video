@@ -28,41 +28,100 @@ import (
 	"rm2video/internal/ports"
 )
 
-const mangaUsage = `       rm2v manga -in <file.txt|file.docx> -rights <basis> [flags]
+const mangaUsage = `       rm2v manga -in <file.txt|file.docx|file.epub> -rights <basis> [flags]
              turn a chapter into manga pages: PNG, CBZ and a review sheet
+       rm2v manga regen -project <id> -panel <id or number> [-seed <n>] [flags]
+             redraw one panel of a saved chapter
+       rm2v manga edit-balloon -project <id> -panel <id or number> (-balloon <order> | -sfx <n>) -text <text> [flags]
+             change the lettering of one panel of a saved chapter
 `
+
+// mangaFlags are the settings the chapter run shares with the commands that
+// change a saved chapter: together they decide the cache keys.
+type mangaFlags struct {
+	out                    string
+	chapter                int
+	dir                    readingFlags
+	kind, style            string
+	maxUSD                 float64
+	images                 imageFlags
+	storyboarder, llmModel string
+	pages                  composerFlags
+	logLevel               *string
+}
+
+func (f *mangaFlags) register(fs *flag.FlagSet) {
+	fs.StringVar(&f.out, "out", "out", "output directory for assets and project files")
+	fs.IntVar(&f.chapter, "chapter", 1, "chapter index to draw")
+	f.dir.register(fs)
+	fs.StringVar(&f.kind, "manga-style", string(domain.StyleBWManga), "bw_manga | color_webtoon")
+	fs.StringVar(&f.style, "style", "", "words added to the prompt of -manga-style; for the filter of the finished page see -page-style")
+	fs.Float64Var(&f.maxUSD, "max-usd", 1, "spending limit for this run in USD; cache hits are free")
+	f.images.register(fs)
+	// Only here: a video keyframe must not start to need another custom node.
+	fs.BoolVar(&f.images.comfy.DualPanel, "comfyui-dual", false,
+		"draw a panel of two characters with the panel_dual workflow; needs the ComfyUI-ppm custom node")
+	fs.StringVar(&f.storyboarder, "storyboarder", "fake", "who writes the character bible and the pages: fake | anthropic (key from $ANTHROPIC_API_KEY)")
+	fs.StringVar(&f.llmModel, "llm-model", anthropic.DefaultModel, "Claude model for -storyboarder anthropic")
+	f.pages.register(fs)
+	f.logLevel = registerLogLevel(fs)
+}
+
+// pipeline wires everything but the storyboarder to store.
+func (f *mangaFlags) pipeline(store *fsstore.Store, composer ports.PageComposer, log *slog.Logger) (*app.Pipeline, error) {
+	images, err := f.images.build(log)
+	if err != nil {
+		return nil, err
+	}
+	return &app.Pipeline{
+		Images:   images,
+		Composer: composer,
+		Store:    store,
+		Repo:     store,
+		Manga:    store,
+		Runs:     store,
+		Clock:    sysclock.Clock{},
+		Style:    f.style,
+		MaxUSD:   f.maxUSD,
+		Logger:   log,
+	}, nil
+}
+
+func (f *mangaFlags) checkDual() error {
+	if f.images.comfy.DualPanel && f.images.provider == "fake" {
+		return errors.New("-comfyui-dual needs -image comfyui")
+	}
+	return nil
+}
 
 // manga turns one chapter of a text into manga pages
 // (docs/adr/0020-story-to-manga.md). The storyboard comes from -storyboarder,
 // the pictures from -image and the pages from -composer; all are fakes unless
-// chosen by flag.
+// chosen by flag. manga regen and manga edit-balloon change a saved chapter.
 func manga(ctx context.Context, args []string, stdout io.Writer) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "regen":
+			return mangaRegen(ctx, args[1:], stdout)
+		case "edit-balloon":
+			return mangaEditBalloon(ctx, args[1:], stdout)
+		}
+	}
 	fs := flag.NewFlagSet("rm2v manga", flag.ExitOnError)
-	in := fs.String("in", "", "path to a .txt or .docx file")
-	out := fs.String("out", "out", "output directory for assets and project files")
-	chapter := fs.Int("chapter", 1, "chapter index to draw")
+	in := fs.String("in", "", "path to a .txt, .docx or .epub file")
 	rights := fs.String("rights", "", "required: basis for adapting the source: own | licensed | public_domain")
-	var dir readingFlags
-	dir.register(fs)
-	kind := fs.String("manga-style", string(domain.StyleBWManga), "bw_manga | color_webtoon")
-	style := fs.String("style", "", "words added to the prompt of -manga-style; for the filter of the finished page see -page-style")
-	maxUSD := fs.Float64("max-usd", 1, "spending limit for this run in USD; cache hits are free")
+	biblePath := fs.String("bible", "",
+		"character bible file shared by chapters: the chapter extends it, a missing file is created; it replaces what earlier chapters saved")
 	useIllustrations := fs.Bool("illustrations", true,
-		"use pictures embedded in a .docx as references of the character named next to them")
-	var images imageFlags
-	images.register(fs)
-	// Only here: a video keyframe must not start to need another custom node.
-	fs.BoolVar(&images.comfy.DualPanel, "comfyui-dual", false,
-		"draw a panel of two characters with the panel_dual workflow; needs the ComfyUI-ppm custom node")
-	storyboarder := fs.String("storyboarder", "fake", "who writes the character bible and the pages: fake | anthropic (key from $ANTHROPIC_API_KEY)")
-	llmModel := fs.String("llm-model", anthropic.DefaultModel, "Claude model for -storyboarder anthropic")
-	var pages composerFlags
-	pages.register(fs)
-	logLevel := registerLogLevel(fs)
+		"use pictures embedded in a .docx or .epub as references of the character named next to them")
+	discardEdits := fs.Bool("discard-edits", false,
+		"replace a saved chapter that was changed with manga regen or manga edit-balloon; without it such a chapter is refused")
+	var mf mangaFlags
+	mf.register(fs)
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parse flags: %w", err)
 	}
-	log, err := newLogger(*logLevel, os.Stderr)
+	log, err := newLogger(*mf.logLevel, os.Stderr)
 	if err != nil {
 		return err
 	}
@@ -72,18 +131,22 @@ func manga(ctx context.Context, args []string, stdout io.Writer) error {
 	if *in == "" {
 		return errors.New("-in is required")
 	}
-	readingDir, err := dir.value(fs)
+	readingDir, err := mf.dir.value(fs)
 	if err != nil {
 		return err
 	}
-	board, err := newStoryboarder(*storyboarder, *llmModel, log)
+	board, err := newStoryboarder(mf.storyboarder, mf.llmModel, log)
 	if err != nil {
 		return err
 	}
-	if images.comfy.DualPanel && images.provider == "fake" {
-		return errors.New("-comfyui-dual needs -image comfyui")
+	if err := mf.checkDual(); err != nil {
+		return err
 	}
-	composer, err := pages.build(ctx, fs, domain.MangaStyle(*kind), log)
+	composer, err := mf.pages.build(ctx, fs, domain.MangaStyle(mf.kind), log)
+	if err != nil {
+		return err
+	}
+	bible, err := openBible(*biblePath, mf.out)
 	if err != nil {
 		return err
 	}
@@ -99,6 +162,9 @@ func manga(ctx context.Context, args []string, stdout io.Writer) error {
 	if doc.DroppedAnchors > 0 {
 		fmt.Fprintf(os.Stderr, "rm2v: %d more insertions of the same pictures ignored\n", doc.DroppedAnchors)
 	}
+	if err := checkDamage(doc, mf.chapter); err != nil {
+		return fmt.Errorf("read %s: %w", *in, err)
+	}
 	if !*useIllustrations {
 		doc.Illustrations = nil
 	}
@@ -106,61 +172,82 @@ func manga(ctx context.Context, args []string, stdout io.Writer) error {
 		ID: id, Title: id, Source: domain.SourceRanobe, Rights: domain.RightsBasis(*rights), Chapters: doc.Chapters,
 	}
 
-	store, err := fsstore.New(*out)
+	req := app.MangaRequest{
+		Chapter: mf.chapter, ReadingDir: readingDir, Style: domain.MangaStyle(mf.kind),
+		Illustrations: doc.Illustrations, DiscardEdits: *discardEdits,
+	}
+	if bible != nil {
+		ch, err := proj.Chapter(mf.chapter)
+		if err != nil {
+			return fmt.Errorf("draw chapter %d: %w", mf.chapter, err)
+		}
+		if err := bible.begin(ch, id, board.Name()); err != nil {
+			return err
+		}
+		bible.request(&req)
+	}
+
+	store, err := fsstore.New(mf.out)
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
-	generator, err := images.build(log)
+	p, err := mf.pipeline(store, composer, log)
 	if err != nil {
 		return err
 	}
-	p := &app.Pipeline{
-		Storyboarder: board,
-		Images:       generator,
-		Composer:     composer,
-		Store:        store,
-		Repo:         store,
-		Manga:        store,
-		Runs:         store,
-		Clock:        sysclock.Clock{},
-		Style:        *style,
-		MaxUSD:       *maxUSD,
-		Logger:       log,
+	p.Storyboarder = board
+	if mf.storyboarder == "anthropic" && !isSet(fs, "max-usd") {
+		fmt.Fprint(os.Stderr, defaultLimitWarning(mf.maxUSD))
 	}
-	if *storyboarder == "anthropic" && !isSet(fs, "max-usd") {
-		fmt.Fprint(os.Stderr, defaultLimitWarning(*maxUSD))
-	}
-	res, err := p.RunManga(ctx, proj, app.MangaRequest{
-		Chapter: *chapter, ReadingDir: readingDir, Style: domain.MangaStyle(*kind),
-		Illustrations: doc.Illustrations,
-	})
+	res, err := p.RunManga(ctx, proj, req)
 	if err != nil {
-		explainStop(*out, id, app.Result{RunID: res.RunID, Ledger: res.Ledger}, *maxUSD, false, err)
+		explainStop(mf.out, id, app.Result{RunID: res.RunID, Ledger: res.Ledger}, mf.maxUSD, false, err)
 		if errors.Is(err, app.ErrMangaLint) {
 			fmt.Fprintln(os.Stderr, "rm2v: rerun to ask for the last revision again; the earlier answers come from the cache")
 		}
-		return fmt.Errorf("draw chapter %d: %w", *chapter, err)
+		if errors.Is(err, app.ErrMangaEdited) {
+			return fmt.Errorf("draw chapter %d: %w; pass -discard-edits to replace it anyway", mf.chapter, err)
+		}
+		if bible != nil {
+			err = bible.explain(ctx, err)
+		}
+		return fmt.Errorf("draw chapter %d: %w", mf.chapter, err)
 	}
 
-	files, err := writeManga(ctx, store, proj, res, doc.Illustrations)
-	if err != nil {
+	// The chapter is saved and paid for, so the bible must not depend on the
+	// export, nor the export on the bible.
+	var bibleErr error
+	if bible != nil {
+		bibleErr = bible.save(ctx, res.Bible)
+	}
+	files, err := writeManga(ctx, store, proj, res)
+	if err := errors.Join(bibleErr, err); err != nil {
 		return err
 	}
-	return writeJSON(stdout, map[string]any{
-		"project":       id,
-		"run":           res.RunID,
-		"chapter":       *chapter,
-		"spent_usd":     res.Ledger.Total(),
-		"limit_usd":     *maxUSD,
-		"cache_hits":    res.Ledger.CacheHits(),
-		"steps":         len(res.Ledger.Entries),
-		"characters":    len(res.Bible.Characters),
-		"panels":        len(res.PanelAssets),
-		"illustrations": len(doc.Illustrations),
-		"pages":         files.pages,
-		"cbz":           files.cbz,
-		"sheet":         files.sheet,
-	})
+	summary := mangaSummaryOf(id, res, mf.maxUSD, files)
+	summary["illustrations"] = len(doc.Illustrations)
+	if bible != nil {
+		summary["bible"] = *biblePath
+	}
+	return writeJSON(stdout, summary)
+}
+
+// mangaSummaryOf is what every manga command reports.
+func mangaSummaryOf(projectID string, res app.MangaResult, maxUSD float64, files mangaFiles) map[string]any {
+	return map[string]any{
+		"project":    projectID,
+		"run":        res.RunID,
+		"chapter":    res.ChapterIndex,
+		"spent_usd":  res.Ledger.Total(),
+		"limit_usd":  maxUSD,
+		"cache_hits": res.Ledger.CacheHits(),
+		"steps":      len(res.Ledger.Entries),
+		"characters": len(res.Bible.Characters),
+		"panels":     len(res.PanelAssets),
+		"pages":      files.pages,
+		"cbz":        files.cbz,
+		"sheet":      files.sheet,
+	}
 }
 
 // readingFlags are -reading-dir and its short name -reading.
@@ -270,16 +357,25 @@ func (f composerFlags) build(ctx context.Context, fs *flag.FlagSet, kind domain.
 	return nil, fmt.Errorf("unknown -composer %q: want fake or rm2v-manga", f.provider)
 }
 
-// readSource reads a .docx or, for any other extension, plain text.
+// checkDamage refuses a chapter whose text could not be read to the end.
+// Damage elsewhere in the book is only reported.
+func checkDamage(doc ingest.Document, chapter int) error {
+	if err := doc.Damaged[chapter]; err != nil {
+		return fmt.Errorf("chapter %d is damaged: %w", chapter, err)
+	}
+	if n := len(doc.Damaged); n > 0 {
+		fmt.Fprintf(os.Stderr, "rm2v: %d other chapters are damaged and were read only in part\n", n)
+	}
+	return nil
+}
+
+// readSource reads a .docx, an .epub or, for any other extension, plain text.
 func readSource(path, projectID string) (ingest.Document, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return ingest.Document{}, fmt.Errorf("read input: %w", err)
 	}
-	if !strings.EqualFold(filepath.Ext(path), ".docx") {
-		return ingest.Document{Chapters: ingest.SplitChapters(projectID, string(data))}, nil
-	}
-	doc, err := ingest.ParseDocx(projectID, data)
+	doc, err := ingest.ParseFile(projectID, path, data)
 	if err != nil {
 		return ingest.Document{}, fmt.Errorf("read %s: %w", path, err)
 	}
@@ -293,9 +389,7 @@ type mangaFiles struct {
 
 // writeManga exports a finished chapter to
 // <out>/projects/<id>/manga/chapter-NNN: pages, archive and review sheet.
-func writeManga(
-	ctx context.Context, store *fsstore.Store, proj domain.Project, res app.MangaResult, ills []domain.Illustration,
-) (mangaFiles, error) {
+func writeManga(ctx context.Context, store *fsstore.Store, proj domain.Project, res app.MangaResult) (mangaFiles, error) {
 	var files mangaFiles
 	project, err := store.ProjectDir(proj.ID)
 	if err != nil {
@@ -334,7 +428,7 @@ func writeManga(
 		return files, fmt.Errorf("export cbz: %w", err)
 	}
 	files.sheet = filepath.Join(dir, "review.html")
-	html, err := mangaSheet(ctx, store, dir, proj, res, ills)
+	html, err := mangaSheet(ctx, store, dir, proj, res)
 	if err != nil {
 		return files, fmt.Errorf("review sheet: %w", err)
 	}
@@ -412,9 +506,7 @@ var mangaTemplate = template.Must(template.New("manga").Parse(mangaHTML))
 
 // mangaSheet renders the review sheet that will stand in dir. Like the sheet
 // of a video chapter it links the pictures instead of copying them.
-func mangaSheet(
-	ctx context.Context, store *fsstore.Store, dir string, proj domain.Project, res app.MangaResult, ills []domain.Illustration,
-) ([]byte, error) {
+func mangaSheet(ctx context.Context, store *fsstore.Store, dir string, proj domain.Project, res app.MangaResult) ([]byte, error) {
 	link := assetLinker(ctx, store, dir)
 	name := func(id string) string {
 		if c, ok := res.Bible.Character(id); ok {
@@ -434,11 +526,14 @@ func mangaSheet(
 		}
 		view.Characters = append(view.Characters, cv)
 	}
-	shown := res.Bible.IllustrationsOf(ills, res.ChapterIndex)
-	for _, ill := range ills {
+	shown := res.Bible.IllustrationsOf(res.Illustrations, res.ChapterIndex)
+	for _, ill := range res.Illustrations {
 		iv := illustrationView{Illustration: ill}
 		for _, c := range res.Bible.Characters {
-			if slices.ContainsFunc(shown[c.ID], func(o domain.Illustration) bool { return o.ID == ill.ID }) {
+			// References of a -bible win over new pictures, so being shown
+			// is not enough.
+			used := slices.ContainsFunc(c.ReferenceImages, func(r domain.AssetRef) bool { return strings.HasSuffix(r.Key, "/"+ill.SHA256) })
+			if used && slices.ContainsFunc(shown[c.ID], func(o domain.Illustration) bool { return o.ID == ill.ID }) {
 				iv.Characters = append(iv.Characters, c.Name)
 			}
 		}
