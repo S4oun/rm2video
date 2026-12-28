@@ -8,9 +8,20 @@ The input is a JSON file, image paths are relative to it (or to --images-dir):
         "dialogue": [{"speaker": "...", "text": "...", "side": "left"}]
     }]}]}
 
-A page holds 1 to 4 panels, given in reading order: top to bottom and LEFT TO
-RIGHT inside a row. This differs from Japanese manga (see reading_order.py),
-because the text is Russian or English. Speaker names are not printed.
+A page holds 1 to 4 panels, given in reading order: top to bottom and, by
+default, LEFT TO RIGHT inside a row. This differs from Japanese manga (see
+reading_order.py), because the text is Russian or English. Speaker names are
+not printed.
+
+Optional page fields, next to "panels"; each has a command line flag that sets
+the value for pages without the field:
+
+    "reading_direction": "ltr" (default) or "rtl": rows go right to left, and
+        automatic text prefers right corners.
+    "layout": "grid" (default) or "webtoon": 1 to 16 full-width panels in one
+        vertical strip. Its height follows from the images, not from --height.
+    "style": "none" (default), "bw_screentone" or "color": the screentone.py
+        filter for the art; borders and text are drawn over it and stay crisp.
 
 A narration item is a string or {"text": "...", "position": "bottom-left"}.
 "position" is optional for narration and dialogue and names a corner of the
@@ -18,12 +29,13 @@ panel: top-left, top-right, bottom-left or bottom-right. It is always honoured.
 
 "side" is optional for dialogue: "left" or "right" keeps the bubble on that
 side of the panel, top or bottom is chosen automatically. The tail leans
-towards the panel's middle. "side" must agree with "position" if both are set.
+towards the panel's middle, and points up from a bubble in a bottom corner.
+"side" must agree with "position" if both are set.
 
 Text without a position goes to the corner where it hides the least art, see
-PanelArt. Equal corners are taken from top-left on; bubbles prefer to alternate
-sides by their place in the list, and a "side" on one of them does not change
-the preference of the others.
+PanelArt. Equal corners are taken from top-left on (top-right in "rtl"); bubbles
+prefer to alternate sides by their place in the list, and a "side" on one of
+them does not change the preference of the others.
 
 Run: python -m rm2v_ml.manga_page --spec pages.json --out DIR
 """
@@ -36,13 +48,15 @@ import math
 import sys
 import unicodedata
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 from itertools import accumulate
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Literal, TypeVar, get_args
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+
+from rm2v_ml.screentone import apply_screentone
 
 DEFAULT_WIDTH = 1240
 DEFAULT_HEIGHT = 1754
@@ -50,6 +64,12 @@ MIN_PAGE_SIDE = 200
 
 # Panels per row, top to bottom, by the number of panels on the page.
 GRIDS: dict[int, tuple[int, ...]] = {1: (1,), 2: (1, 1), 3: (1, 2), 4: (2, 2)}
+
+MAX_WEBTOON_PANELS = 16
+# Height of a webtoon panel's art as a share of its width. Images inside these
+# limits are shown whole, more extreme ones are cropped to the nearest limit.
+WEBTOON_MIN_RATIO = 1 / 3
+WEBTOON_MAX_RATIO = 3.0
 
 # Pillow looks these names up in the system font folders. All have Cyrillic.
 SYSTEM_FONTS = (
@@ -99,6 +119,14 @@ FontLoader = Callable[[int], Font]
 Side = Literal["left", "right"]
 Position = Literal["top-left", "top-right", "bottom-left", "bottom-right"]
 POSITIONS: tuple[Position, ...] = get_args(Position)
+RIGHT_FIRST: tuple[Position, ...] = ("top-right", "top-left", "bottom-right", "bottom-left")
+ReadingDirection = Literal["ltr", "rtl"]
+READING_DIRECTIONS: tuple[ReadingDirection, ...] = get_args(ReadingDirection)
+Layout = Literal["grid", "webtoon"]
+LAYOUTS: tuple[Layout, ...] = get_args(Layout)
+ArtStyle = Literal["none", "bw_screentone", "color"]
+ART_STYLES: tuple[ArtStyle, ...] = get_args(ArtStyle)
+_Choice = TypeVar("_Choice", bound=str)
 
 
 class MangaPageError(Exception):
@@ -150,6 +178,9 @@ class PanelSpec:
 @dataclass(frozen=True)
 class PageSpec:
     panels: tuple[PanelSpec, ...]
+    reading_direction: ReadingDirection = "ltr"
+    layout: Layout = "grid"
+    style: ArtStyle = "none"
 
 
 @dataclass(frozen=True)
@@ -198,8 +229,15 @@ class Overlay:
     tail_shift: int = 0  # horizontal offset of the tail's tip from its base
 
     @property
+    def tail_up(self) -> bool:
+        """Below a bottom bubble there is only the panel's border."""
+        return self.position.startswith("bottom")
+
+    @property
     def body(self) -> Rect:
         r = self.rect
+        if self.tail_up:
+            return Rect(r.left, r.top + self.tail_height, r.right, r.bottom)
         return Rect(r.left, r.top, r.right, r.bottom - self.tail_height)
 
 
@@ -297,35 +335,69 @@ def _parse_panel(value: object, images_dir: Path, where: str) -> PanelSpec:
     )
 
 
-def load_spec(path: Path, images_dir: Path | None = None) -> list[PageSpec]:
-    """Read and validate the whole spec, including that every image exists."""
+def _parse_choice(
+    page: dict[str, object], field: str, choices: tuple[_Choice, ...], default: _Choice, where: str
+) -> _Choice:
+    if field not in page:
+        return default
+    value = page[field]
+    for choice in choices:
+        if value == choice:
+            return choice
+    raise MangaPageError(f"{where}.{field}: expected one of {', '.join(choices)}, got {value!r}")
+
+
+def _parse_page(value: object, images_dir: Path, defaults: PageSpec, where: str) -> PageSpec:
+    raw = _object(value, where)
+    direction = _parse_choice(
+        raw, "reading_direction", READING_DIRECTIONS, defaults.reading_direction, where
+    )
+    layout = _parse_choice(raw, "layout", LAYOUTS, defaults.layout, where)
+    style = _parse_choice(raw, "style", ART_STYLES, defaults.style, where)
+    panels = _list(raw.get("panels"), f"{where}.panels")
+    _check_panel_count(len(panels), f"{where}.panels", layout)
+    return PageSpec(
+        tuple(
+            _parse_panel(panel, images_dir, f"{where}.panels[{i}]")
+            for i, panel in enumerate(panels)
+        ),
+        direction,
+        layout,
+        style,
+    )
+
+
+def load_spec(
+    path: Path,
+    images_dir: Path | None = None,
+    *,
+    reading_direction: ReadingDirection = "ltr",
+    layout: Layout = "grid",
+    style: ArtStyle = "none",
+) -> list[PageSpec]:
+    """Read and validate the whole spec, including that every image exists.
+
+    The keyword arguments apply to pages that do not set the field themselves.
+    """
     try:
         data: object = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as e:
         raise MangaPageError(f"read spec {path}: {e}") from e
 
-    pages: list[PageSpec] = []
     raw_pages = _list(_object(data, "spec").get("pages"), "pages")
     if not raw_pages:
         raise MangaPageError("pages: at least one page is required")
-    for i, raw_page in enumerate(raw_pages):
-        where = f"pages[{i}]"
-        panels = _list(_object(raw_page, where).get("panels"), f"{where}.panels")
-        _check_panel_count(len(panels), f"{where}.panels")
-        pages.append(
-            PageSpec(
-                tuple(
-                    _parse_panel(panel, images_dir or path.parent, f"{where}.panels[{j}]")
-                    for j, panel in enumerate(panels)
-                )
-            )
-        )
-    return pages
+    defaults = PageSpec((), reading_direction, layout, style)
+    return [
+        _parse_page(raw_page, images_dir or path.parent, defaults, f"pages[{i}]")
+        for i, raw_page in enumerate(raw_pages)
+    ]
 
 
-def _check_panel_count(count: int, where: str) -> None:
-    if count not in GRIDS:
-        raise MangaPageError(f"{where}: a page holds 1 to {max(GRIDS)} panels, got {count}")
+def _check_panel_count(count: int, where: str, layout: Layout = "grid") -> None:
+    most = MAX_WEBTOON_PANELS if layout == "webtoon" else max(GRIDS)
+    if not 1 <= count <= most:
+        raise MangaPageError(f"{where}: a {layout} page holds 1 to {most} panels, got {count}")
 
 
 # --- Layout -----------------------------------------------------------------
@@ -339,18 +411,43 @@ def _split(start: int, end: int, parts: int, gap: int) -> list[tuple[int, int]]:
     return spans
 
 
-def layout_panels(count: int, style: PageStyle) -> list[Rect]:
-    """Panel boxes, borders included, in reading order (left to right in a row)."""
+def layout_panels(
+    count: int, style: PageStyle, reading_direction: ReadingDirection = "ltr"
+) -> list[Rect]:
+    """Panel boxes of the grid, borders included, in reading order."""
     _check_panel_count(count, "panels")
     grid = GRIDS[count]
     page = Rect(0, 0, style.width, style.height).inset(style.margin)
+    step = -1 if reading_direction == "rtl" else 1
     return [
         Rect(left, top, right, bottom)
         for columns, (top, bottom) in zip(
             grid, _split(page.top, page.bottom, len(grid), style.gutter), strict=True
         )
-        for left, right in _split(page.left, page.right, columns, style.gutter)
+        for left, right in _split(page.left, page.right, columns, style.gutter)[::step]
     ]
+
+
+def layout_webtoon(
+    sizes: Sequence[tuple[int, int]], style: PageStyle
+) -> tuple[PageStyle, list[Rect]]:
+    """Stack panels for images of the given sizes in a strip of the page's width.
+
+    Returns the strip's own style and the panel boxes, borders included. All
+    sizes derive from the width alone: the height is a result here, not an input.
+    """
+    _check_panel_count(len(sizes), "panels", "webtoon")
+    style = PageStyle.for_page(style.width, style.width)
+    left, right = style.margin, style.width - style.margin
+    art_width = right - left - 2 * style.border
+    boxes: list[Rect] = []
+    top = style.margin
+    for width, height in sizes:
+        ratio = min(max(height / width, WEBTOON_MIN_RATIO), WEBTOON_MAX_RATIO)
+        bottom = top + round(art_width * ratio) + 2 * style.border
+        boxes.append(Rect(left, top, right, bottom))
+        top = bottom + style.gutter
+    return replace(style, height=boxes[-1].bottom + style.margin), boxes
 
 
 # --- Text -------------------------------------------------------------------
@@ -544,12 +641,22 @@ class _Item:
     pinned: bool  # the spec names the corner
 
 
-def _measure_items(panel: PanelSpec, area: Rect, load: FontLoader, size: int) -> list[_Item]:
+def _measure_items(
+    panel: PanelSpec,
+    area: Rect,
+    load: FontLoader,
+    size: int,
+    reading_direction: ReadingDirection,
+) -> list[_Item]:
     """Wrap the panel's text and list the corners allowed for each item.
 
-    Bubbles prefer to alternate sides, starting opposite the captions. Every
-    bubble counts as one step of the alternation, even with an explicit side.
+    Captions prefer the side where reading starts. Bubbles prefer to alternate
+    sides, starting opposite the captions. Every bubble counts as one step of
+    the alternation, even with an explicit side.
     """
+    near, far = POSITIONS, RIGHT_FIRST
+    if reading_direction == "rtl":
+        near, far = far, near
     font = load(size)
     line_height = _line_height(font)
     pad_x, pad_y = _padding(size)
@@ -558,7 +665,7 @@ def _measure_items(panel: PanelSpec, area: Rect, load: FontLoader, size: int) ->
         share = BUBBLE_WIDTH if is_bubble else CAPTION_WIDTH
         lines = wrap_text(text, font, int(area.width * share) - 2 * pad_x)
         text_width = math.ceil(max(font.getlength(line) for line in lines))
-        # A one-letter bubble still needs a straight bottom edge for the tail.
+        # A one-letter bubble still needs a straight edge for the tail.
         width = max(text_width + 2 * pad_x, 3 * size if is_bubble else 0)
         tail = round(size * 0.7) if is_bubble else 0
         height = len(lines) * line_height + 2 * pad_y + tail
@@ -568,18 +675,16 @@ def _measure_items(panel: PanelSpec, area: Rect, load: FontLoader, size: int) ->
     for entry in panel.narration:
         caption = Narration(entry) if isinstance(entry, str) else entry
         pin = caption.position
-        items.append(measure(caption.text, False, (pin,) if pin else POSITIONS, pin is not None))
-    prefer_right = bool(panel.narration)
+        items.append(measure(caption.text, False, (pin,) if pin else near, pin is not None))
+    prefer_far = bool(panel.narration)
     for line in panel.dialogue:
-        corners = POSITIONS
+        corners = far if prefer_far else near
         if line.position is not None:
             corners = (line.position,)
         elif line.side is not None:
             corners = tuple(p for p in POSITIONS if _side_of(p) == line.side)
-        elif prefer_right:
-            corners = ("top-right", "top-left", "bottom-right", "bottom-left")
         items.append(measure(line.text, True, corners, line.position is not None))
-        prefer_right = not prefer_right
+        prefer_far = not prefer_far
     return items
 
 
@@ -690,6 +795,7 @@ def place_overlays(
     style: PageStyle,
     load: FontLoader,
     image: Image.Image | None = None,
+    reading_direction: ReadingDirection = "ltr",
 ) -> list[Overlay]:
     """Place the panel's text inside its border with the largest font that fits.
 
@@ -703,7 +809,7 @@ def place_overlays(
     area = box.inset(style.border + style.gutter // 2)
     art = None if image is None else PanelArt(image)
     # Wrapping long text is slow and does not depend on the height budget.
-    measured = cache(lambda size: _measure_items(panel, area, load, size))
+    measured = cache(lambda size: _measure_items(panel, area, load, size, reading_direction))
     for budget in TEXT_HEIGHT_BUDGETS:
         for size in range(style.font_max, style.font_min - 1, -1):
             items = measured(size)
@@ -739,13 +845,18 @@ def place_overlays(
 # --- Drawing ----------------------------------------------------------------
 
 
-def _load_image(path: Path, size: tuple[int, int]) -> Image.Image:
-    """Load an image and scale it to cover size, cropping around the center."""
+def _open_image(path: Path) -> Image.Image:
+    """Load an image the right way up."""
     try:
         with Image.open(path) as source:
-            rgba = ImageOps.exif_transpose(source).convert("RGBA")
+            return ImageOps.exif_transpose(source).convert("RGBA")
     except (OSError, Image.DecompressionBombError) as e:
         raise MangaPageError(f"read image {path}: {e}") from e
+
+
+def _load_image(path: Path, size: tuple[int, int]) -> Image.Image:
+    """Load an image and scale it to cover size, cropping around the center."""
+    rgba = _open_image(path)
     flat = Image.new("RGBA", rgba.size, WHITE)
     flat.alpha_composite(rgba)
     return ImageOps.fit(flat.convert("RGB"), size, Image.Resampling.LANCZOS)
@@ -761,10 +872,13 @@ def _draw_overlay(
     if overlay.is_bubble:
         draw.rounded_rectangle(corners, size, fill=WHITE, outline=BLACK, width=outline)
         half = size // 3
-        base = body.bottom - outline
-        left, right = (middle - half, base), (middle + half, base)
         # The tip is a line join, keep its thickness inside rect.
-        tip = (middle + overlay.tail_shift, overlay.rect.bottom - 1 - outline)
+        if overlay.tail_up:
+            base, tip_y = body.top + outline - 1, overlay.rect.top + outline
+        else:
+            base, tip_y = body.bottom - outline, overlay.rect.bottom - 1 - outline
+        left, right = (middle - half, base), (middle + half, base)
+        tip = (middle + overlay.tail_shift, tip_y)
         draw.polygon((left, tip, right), fill=WHITE)
         draw.line((left, tip, right), fill=BLACK, width=outline, joint="curve")
     else:
@@ -779,12 +893,21 @@ def _draw_overlay(
 
 
 def render_page(page: PageSpec, style: PageStyle, load: FontLoader) -> Image.Image:
+    """Draw one page. A webtoon page takes only the width from style."""
+    if page.layout == "webtoon":
+        # Images are read again below: keeping them all in memory costs more.
+        sizes = [_open_image(panel.image).size for panel in page.panels]
+        style, boxes = layout_webtoon(sizes, style)
+    else:
+        boxes = layout_panels(len(page.panels), style, page.reading_direction)
     canvas = Image.new("RGB", (style.width, style.height), WHITE)
     draw = ImageDraw.Draw(canvas)
-    for panel, box in zip(page.panels, layout_panels(len(page.panels), style), strict=True):
+    for panel, box in zip(page.panels, boxes, strict=True):
         inner = box.inset(style.border)
         image = _load_image(panel.image, (inner.width, inner.height))
-        overlays = place_overlays(panel, box, style, load, image)
+        if page.style != "none":
+            image = apply_screentone(image, page.style)
+        overlays = place_overlays(panel, box, style, load, image, page.reading_direction)
         draw.rectangle((box.left, box.top, box.right - 1, box.bottom - 1), fill=BLACK)
         canvas.paste(image, (inner.left, inner.top))
         for overlay in overlays:
@@ -815,15 +938,42 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--spec", type=Path, required=True, help="JSON file describing the pages")
     parser.add_argument("--out", type=Path, required=True, help="folder for page-NN.png")
     parser.add_argument("--width", type=int, default=DEFAULT_WIDTH)
-    parser.add_argument("--height", type=int, default=DEFAULT_HEIGHT)
+    parser.add_argument(
+        "--height", type=int, default=DEFAULT_HEIGHT, help="not used by webtoon pages"
+    )
     parser.add_argument("--images-dir", type=Path, help="default: the folder of --spec")
     parser.add_argument(
         "--font", type=Path, help="TrueType/OpenType file; default: a system font with Cyrillic"
     )
+    parser.add_argument(
+        "--reading-direction",
+        choices=READING_DIRECTIONS,
+        default="ltr",
+        help="for pages without reading_direction (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--layout",
+        choices=LAYOUTS,
+        default="grid",
+        help="for pages without layout (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--style",
+        choices=ART_STYLES,
+        default="none",
+        help="art filter for pages without style (default: %(default)s)",
+    )
     args = parser.parse_args(argv)
     try:
-        style = PageStyle.for_page(args.width, args.height)
-        pages = load_spec(args.spec, args.images_dir)
+        pages = load_spec(
+            args.spec,
+            args.images_dir,
+            reading_direction=args.reading_direction,
+            layout=args.layout,
+            style=args.style,
+        )
+        has_grid = any(page.layout == "grid" for page in pages)
+        style = PageStyle.for_page(args.width, args.height if has_grid else args.width)
         written = render_pages(pages, args.out, style, font_loader(args.font))
     except MangaPageError as e:
         print(f"error: {e}", file=sys.stderr)

@@ -3,22 +3,28 @@ from itertools import combinations, pairwise, product
 from pathlib import Path
 
 import pytest
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageColor, ImageDraw, ImageOps
 
 from rm2v_ml import manga_page, screentone
 from rm2v_ml.manga_page import (
+    ART_STYLES,
+    LAYOUTS,
     POSITIONS,
+    ArtStyle,
     Dialogue,
+    Layout,
     MangaPageError,
     Narration,
     PageSpec,
     PageStyle,
     PanelSpec,
     Position,
+    ReadingDirection,
     Rect,
     Side,
     font_loader,
     layout_panels,
+    layout_webtoon,
     load_spec,
     main,
     place_overlays,
@@ -50,9 +56,9 @@ def make_image(path: Path, size: tuple[int, int] = (40, 30), color: str = "red")
     return path
 
 
-def write_spec(folder: Path, panels: list[dict[str, object]]) -> Path:
+def write_spec(folder: Path, panels: list[dict[str, object]], **page: object) -> Path:
     path = folder / "pages.json"
-    spec = {"pages": [{"panels": panels}]}
+    spec = {"pages": [{"panels": panels, **page}]}
     path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
     return path
 
@@ -517,3 +523,339 @@ def test_default_font_is_the_last_resort(
     monkeypatch.setattr(manga_page, "SYSTEM_FONTS", ("no-such-font.ttf",))
     assert font_loader()(20).getlength("Latin") > 0
     assert "Cyrillic" in capsys.readouterr().err
+
+
+# --- Tails ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("count", [1, 4])
+@pytest.mark.parametrize("position", POSITIONS)
+def test_tail_points_away_from_the_nearest_border(
+    tmp_path: Path, position: Position, count: int
+) -> None:
+    image = make_image(tmp_path / "p.png")
+    panel = PanelSpec(image, (), (Dialogue("Кто здесь?", position=position),))
+    page = render_page(PageSpec((panel,) * count), STYLE, font_loader())
+    box = layout_panels(count, STYLE)[0]
+    (bubble,) = place_overlays(panel, box, STYLE, font_loader())
+    rect, body = bubble.rect, bubble.body
+    assert bubble.tail_height > 0 and body.height == rect.height - bubble.tail_height
+    assert contains(box.inset(STYLE.border), rect)
+    if position.startswith("bottom"):
+        assert body.bottom == rect.bottom
+        tail = range(rect.top, body.top)  # from the tip to the base
+        far_edge = body.bottom - 1
+    else:
+        assert body.top == rect.top
+        tail = range(rect.bottom - 1, body.bottom - 1, -1)
+        far_edge = body.top
+    rows = [[x for x in range(rect.left, rect.right) if is_black(page, x, y)] for y in tail]
+    drawn = [row for row in rows if row]
+    assert len(drawn) >= bubble.tail_height - STYLE.outline
+    # It narrows towards the tip, and the tip leans to the panel's middle.
+    assert drawn[0][-1] - drawn[0][0] < drawn[-1][-1] - drawn[-1][0]
+    middle = (rect.left + rect.right) / 2
+    assert all((x > middle) == position.endswith("left") for x in drawn[0])
+    # The body is open where the tail begins and closed on the other side.
+    near_edge = body.top if position.startswith("bottom") else body.bottom - 1
+    assert page.getpixel((int(middle), near_edge)) == (255, 255, 255)
+    assert is_black(page, int(middle), far_edge)
+
+
+@pytest.mark.parametrize("position", ["bottom-left", "bottom-right"])
+def test_upward_tails_do_not_touch_overlays_above(tmp_path: Path, position: Position) -> None:
+    image = make_image(tmp_path / "p.png")
+    lines = tuple(Dialogue(text, position=position) for text in ("Раз.", RUSSIAN, "Три."))
+    panel = PanelSpec(image, (Narration(RUSSIAN, position),), lines)
+    box = layout_panels(4, STYLE)[0]
+    overlays = place_overlays(panel, box, STYLE, font_loader())
+    assert all(a.rect.bottom < b.rect.top for a, b in pairwise(overlays))
+    page = render_page(PageSpec((panel,) * 4), STYLE, font_loader())
+    for above, below in pairwise(overlays):
+        left = max(above.rect.left, below.rect.left)
+        right = min(above.rect.right, below.rect.right)
+        gap = page.crop((left, above.rect.bottom, right, below.rect.top))
+        assert gap.getcolors() == [(gap.width * gap.height, (255, 0, 0))]
+
+
+# --- Reading direction ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("direction", "count", "expected"),
+    [
+        # Page 1240 px: margin 50, gutter 20, so columns start at 50 and 630.
+        ("ltr", 1, [(50, 1190)]),
+        ("ltr", 2, [(50, 1190), (50, 1190)]),
+        ("ltr", 3, [(50, 1190), (50, 610), (630, 1190)]),
+        ("ltr", 4, [(50, 610), (630, 1190), (50, 610), (630, 1190)]),
+        ("rtl", 1, [(50, 1190)]),
+        ("rtl", 2, [(50, 1190), (50, 1190)]),
+        ("rtl", 3, [(50, 1190), (630, 1190), (50, 610)]),
+        ("rtl", 4, [(630, 1190), (50, 610), (630, 1190), (50, 610)]),
+    ],
+)
+def test_reading_direction_orders_columns(
+    direction: ReadingDirection, count: int, expected: list[tuple[int, int]]
+) -> None:
+    boxes = layout_panels(count, STYLE, direction)
+    assert [(b.left, b.right) for b in boxes] == expected
+    # Rows do not depend on the direction.
+    rows = [(b.top, b.bottom) for b in boxes]
+    assert rows == [(b.top, b.bottom) for b in layout_panels(count, STYLE)]
+
+
+def test_rtl_page_draws_the_first_panel_on_the_right(tmp_path: Path) -> None:
+    colors = ("red", "lime", "blue", "yellow")
+    panels = tuple(PanelSpec(make_image(tmp_path / f"{c}.png", color=c)) for c in colors)
+    page = render_page(PageSpec(panels, reading_direction="rtl"), STYLE, font_loader())
+    centers = [(900, 400), (300, 400), (900, 1300), (300, 1300)]
+    assert [page.getpixel(c) for c in centers] == [ImageColor.getrgb(c) for c in colors]
+
+
+def test_rtl_prefers_right_corners_only_as_a_tie_break() -> None:
+    box = layout_panels(1, STYLE)[0]
+    panel = PanelSpec(Path("p.png"), ("Ночь.",), (Dialogue("Кто здесь?"), Dialogue("Я.")))
+
+    def positions(art: Image.Image | None, spec: PanelSpec = panel) -> list[Position]:
+        overlays = place_overlays(spec, box, STYLE, font_loader(), art, "rtl")
+        return [o.position for o in overlays]
+
+    assert positions(None) == ["top-right", "top-left", "top-right"]
+    # Art still decides: a busy right side is left alone, whatever the direction.
+    art = panel_art(box, ("top-right", "bottom-right"))
+    assert positions(art, narrate("Ночь.")) == ["top-left"]
+    art = panel_art(box, ("top-left", "top-right", "bottom-right"))
+    assert positions(art, narrate("Ночь.")) == ["bottom-left"]
+
+
+# --- Webtoon ----------------------------------------------------------------
+
+
+def test_webtoon_strip_geometry() -> None:
+    sizes = [(800, 600), (600, 800), (500, 500), (832, 1216), (1216, 832), (1920, 1080)]
+    strip, boxes = layout_webtoon(sizes, STYLE)
+    assert (strip.width, strip.margin, strip.gutter) == (1240, STYLE.margin, STYLE.gutter)
+    assert all((b.left, b.right) == (50, 1190) for b in boxes)
+    assert boxes[0].top == strip.margin
+    assert all(b.top - a.bottom == strip.gutter for a, b in pairwise(boxes))
+    assert strip.height == boxes[-1].bottom + strip.margin
+    for (width, height), box in zip(sizes, boxes, strict=True):
+        art = box.inset(strip.border)
+        assert abs(art.height - art.width * height / width) <= 0.5
+
+
+def test_webtoon_clamps_extreme_proportions() -> None:
+    strip, (wide, tall) = layout_webtoon([(5000, 100), (100, 5000)], STYLE)
+    wide_art, tall_art = wide.inset(strip.border), tall.inset(strip.border)
+    assert wide_art.height == round(wide_art.width / 3)
+    assert tall_art.height == tall_art.width * 3
+
+
+def test_webtoon_sizes_do_not_depend_on_page_height() -> None:
+    results = [layout_webtoon([(4, 3)], PageStyle.for_page(1240, h)) for h in (400, 1754)]
+    assert results[0] == results[1]
+
+
+def test_webtoon_shows_the_whole_image(tmp_path: Path) -> None:
+    image = Image.new("RGB", (400, 200), "red")
+    image.paste("blue", (0, 0, 40, 200))
+    image.paste("lime", (360, 0, 400, 200))
+    image.save(tmp_path / "p.png")
+    page = render_page(
+        PageSpec((PanelSpec(tmp_path / "p.png"),), layout="webtoon"), STYLE, font_loader()
+    )
+    strip, (box,) = layout_webtoon([(400, 200)], STYLE)
+    assert page.size == (strip.width, strip.height)
+    inner = box.inset(strip.border)
+    y = (inner.top + inner.bottom) // 2
+    assert page.getpixel((inner.left, y)) == (0, 0, 255)
+    assert page.getpixel((inner.right - 1, y)) == (0, 255, 0)
+    assert is_black(page, box.left, y) and is_black(page, box.right - 1, y)
+
+
+def test_webtoon_respects_exif_rotation(tmp_path: Path) -> None:
+    exif = Image.Exif()
+    exif[0x0112] = 6  # stored on its side: 300x600 when shown
+    Image.new("RGB", (600, 300), "red").save(tmp_path / "p.jpg", exif=exif)
+    page = render_page(
+        PageSpec((PanelSpec(tmp_path / "p.jpg"),), layout="webtoon"), STYLE, font_loader()
+    )
+    assert page.height == layout_webtoon([(300, 600)], STYLE)[0].height
+
+
+@pytest.mark.parametrize("direction", ["ltr", "rtl"])
+def test_webtoon_text_never_overlaps(direction: ReadingDirection) -> None:
+    sizes = [(16, 9), (3, 4), (1, 1), (3, 1), (2, 3)]
+    strip, boxes = layout_webtoon(sizes, STYLE)
+    lines = (Dialogue("А?"), Dialogue(RUSSIAN, position="bottom-left"), Dialogue("Нет!"))
+    panel = PanelSpec(Path("p.png"), (RUSSIAN,), lines)
+    for box in boxes:
+        art = panel_art(box, ("top-left",), head=True)
+        overlays = place_overlays(panel, box, strip, font_loader(), art, direction)
+        assert len(overlays) == 4
+        assert all(contains(box.inset(strip.border), o.rect) for o in overlays)
+        assert not any(overlap(a.rect, b.rect) for a, b in combinations(overlays, 2))
+
+
+@pytest.mark.parametrize("count", [0, 17])
+def test_webtoon_panel_limit(tmp_path: Path, count: int) -> None:
+    make_image(tmp_path / "p.png")
+    panels: list[dict[str, object]] = [{"image": "p.png"}] * count
+    where = rf"pages\[0\]\.panels: .*1 to 16 panels, got {count}"
+    with pytest.raises(MangaPageError, match=where):
+        load_spec(write_spec(tmp_path, panels, layout="webtoon"))
+    with pytest.raises(MangaPageError, match="1 to 16 panels"):
+        layout_webtoon([(4, 3)] * count, STYLE)
+
+
+# --- Art style --------------------------------------------------------------
+
+
+def gradient(path: Path) -> Image.Image:
+    image = Image.merge("RGB", [Image.linear_gradient("L").rotate(a) for a in (0, 90, 180)])
+    image.save(path)
+    return image
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("style", ART_STYLES)
+def test_style_filters_the_art_under_the_border(
+    tmp_path: Path, style: ArtStyle, layout: Layout
+) -> None:
+    source = gradient(tmp_path / "p.png")
+    page = render_page(
+        PageSpec((PanelSpec(tmp_path / "p.png"),), layout=layout, style=style),
+        STYLE,
+        font_loader(),
+    )
+    strip, boxes = layout_webtoon([source.size], STYLE)
+    box = boxes[0] if layout == "webtoon" else layout_panels(1, STYLE)[0]
+    size = (strip.width, strip.height) if layout == "webtoon" else (STYLE.width, STYLE.height)
+    inner = box.inset(STYLE.border)
+    # Built by hand from the old drawing steps, so "none" is pinned to the old output.
+    art = ImageOps.fit(source, (inner.width, inner.height), Image.Resampling.LANCZOS)
+    if style == "bw_screentone":
+        art = screentone.apply_screentone(art, style)
+        colors = art.getcolors()
+        assert colors is not None and {c for _, c in colors} == {(0, 0, 0), (255, 255, 255)}
+    expected = Image.new("RGB", size, "white")
+    expected.paste("black", (box.left, box.top, box.right, box.bottom))
+    expected.paste(art, (inner.left, inner.top))
+    assert page.size == size
+    assert ImageChops.difference(page, expected).getbbox() is None
+
+
+def test_text_is_drawn_over_the_screentone(tmp_path: Path) -> None:
+    gradient(tmp_path / "p.png")
+    panel = PanelSpec(
+        tmp_path / "p.png",
+        (Narration(RUSSIAN, "top-left"),),
+        (Dialogue(RUSSIAN, position="bottom-right"),),
+    )
+    plain, toned = (
+        render_page(PageSpec((panel,), style=style), STYLE, font_loader())
+        for style in ("none", "bw_screentone")
+    )
+    overlays = place_overlays(panel, layout_panels(1, STYLE)[0], STYLE, font_loader())
+    for overlay in overlays:
+        # Inside the outline and the rounded corners there is no art at all.
+        r = overlay.body.inset(overlay.font_size // 2)
+        crops = [page.crop((r.left, r.top, r.right, r.bottom)) for page in (plain, toned)]
+        assert ImageChops.difference(*crops).getbbox() is None
+        assert crops[0].getextrema() == ((0, 255),) * 3
+
+
+def test_placement_sees_the_styled_art(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gradient(tmp_path / "p.png")
+    seen: list[Image.Image] = []
+
+    class Spy(manga_page.PanelArt):
+        def __init__(self, image: Image.Image) -> None:
+            seen.append(image)
+            super().__init__(image)
+
+    monkeypatch.setattr(manga_page, "PanelArt", Spy)
+    panel = PanelSpec(tmp_path / "p.png", ("Ночь.",))
+    render_page(PageSpec((panel,), style="bw_screentone"), STYLE, font_loader())
+    (art,) = seen
+    colors = art.getcolors()
+    assert colors is not None and {c for _, c in colors} == {(0, 0, 0), (255, 255, 255)}
+
+
+# --- Page fields and flags --------------------------------------------------
+
+
+@pytest.mark.parametrize("field", ["reading_direction", "layout", "style"])
+@pytest.mark.parametrize("value", ["RTL", "manga", "", None, 1, True, ["grid"], {}])
+def test_bad_page_field_is_rejected(tmp_path: Path, field: str, value: object) -> None:
+    make_image(tmp_path / "p.png")
+    spec = write_spec(tmp_path, [{"image": "p.png"}], **{field: value})
+    with pytest.raises(MangaPageError, match=rf"^pages\[0\]\.{field}: expected one of "):
+        load_spec(spec)
+
+
+def test_old_spec_keeps_the_old_behaviour(tmp_path: Path) -> None:
+    image = make_image(tmp_path / "p.png")
+    # Unknown page fields were ignored and still are.
+    (page,) = load_spec(write_spec(tmp_path, [{"image": "p.png"}], title="Глава 1"))
+    assert page == PageSpec((PanelSpec(image),))
+    assert (page.reading_direction, page.layout, page.style) == ("ltr", "grid", "none")
+
+
+def test_spec_wins_over_defaults(tmp_path: Path) -> None:
+    make_image(tmp_path / "p.png")
+    panels: list[dict[str, object]] = [{"image": "p.png"}]
+    own = {"reading_direction": "ltr", "layout": "grid", "style": "none"}
+    for fields, expected in (({}, ("rtl", "webtoon", "color")), (own, ("ltr", "grid", "none"))):
+        (page,) = load_spec(
+            write_spec(tmp_path, panels, **fields),
+            reading_direction="rtl",
+            layout="webtoon",
+            style="color",
+        )
+        assert (page.reading_direction, page.layout, page.style) == expected
+
+
+def test_cli_flags_are_defaults_for_the_spec(tmp_path: Path) -> None:
+    for color in ("red", "gray"):
+        make_image(tmp_path / f"{color}.png", color=color)
+    panels = [{"image": "red.png"}, {"image": "red.png"}, {"image": "gray.png"}]
+    own = {"reading_direction": "ltr", "layout": "grid", "style": "none"}
+    spec = tmp_path / "pages.json"
+    spec.write_text(json.dumps({"pages": [{"panels": panels}, {"panels": panels, **own}]}))
+    out = tmp_path / "out"
+    argv = ["--spec", str(spec), "--out", str(out), "--width", "400", "--height", "600"]
+    flags = ["--reading-direction", "rtl", "--style", "bw_screentone"]
+    assert main([*argv, *flags]) == 0
+    with Image.open(out / "page-01.png") as flagged, Image.open(out / "page-02.png") as plain:
+        # The last panel is on the left in rtl, and its grey turns into dots.
+        colors = flagged.crop((30, 320, 180, 560)).getcolors()
+        assert colors is not None and {c for _, c in colors} == {(0, 0, 0), (255, 255, 255)}
+        assert plain.getpixel((100, 450)) == (255, 0, 0)
+        assert plain.getpixel((300, 450)) == (128, 128, 128)
+    assert main([*argv, "--layout", "webtoon"]) == 0
+    with Image.open(out / "page-01.png") as strip, Image.open(out / "page-02.png") as plain:
+        assert strip.width == 400 and strip.height > 600
+        assert plain.size == (400, 600)
+
+
+def test_height_flag_does_not_matter_for_webtoon(tmp_path: Path) -> None:
+    make_image(tmp_path / "p.png")
+    spec = write_spec(tmp_path, [{"image": "p.png"}] * 5, layout="webtoon")
+    sizes = []
+    for height in ("10", "2000"):
+        argv = ["--spec", str(spec), "--out", str(tmp_path / "out"), "--width", "400"]
+        assert main([*argv, "--height", height]) == 0
+        with Image.open(tmp_path / "out" / "page-01.png") as page:
+            sizes.append(page.size)
+    assert sizes[0] == sizes[1]
+
+
+@pytest.mark.parametrize("flag", ["--reading-direction", "--layout", "--style"])
+def test_cli_rejects_unknown_flag_values(
+    tmp_path: Path, flag: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        main(["--spec", "x.json", "--out", str(tmp_path), flag, "bad"])
+    assert "invalid choice" in capsys.readouterr().err
