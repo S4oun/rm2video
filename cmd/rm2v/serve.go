@@ -234,6 +234,13 @@ func newService(
 		OpenCanon: func(ctx context.Context, projectID string, ch domain.Chapter, storyboarder string) (app.Canon, error) {
 			return openProjectCanon(ctx, store, out, projectID, ch, storyboarder)
 		},
+		CanonLog: func(_ context.Context, projectID string) (domain.CanonLog, error) {
+			path, err := store.BiblePath(projectID)
+			if err != nil {
+				return domain.CanonLog{}, fmt.Errorf("character bible: %w", err)
+			}
+			return readCanonLog(path, out, bibleFiles{read: store.ReadFile, write: store.WriteFile})
+		},
 		Export: func(ctx context.Context, proj domain.Project, res app.MangaResult) error {
 			_, err := writeManga(ctx, store, proj, res)
 			return err

@@ -187,14 +187,16 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-  web["Веб-клиент"] -- "HTTP, JSON" --> api["cmd/rm2v<br/>маршруты, CORS, лимиты"]
+  web["Manga Studio в браузере<br/>cmd/rm2v/web, embed.FS"] -- "HTTP, JSON" --> api["cmd/rm2v<br/>маршруты, CORS, лимиты"]
   api --> svc["app.MangaService<br/>проекты, очередь джоб"]
   svc -- "RunManga, RegenMangaPanel,<br/>EditMangaText" --> pipe["app.Pipeline<br/>кэш, бюджет, журнал"]
   svc --> store["ports.ProjectStore,<br/>ports.JobStore"]
   store -.-> fs["fsstore"]
 ```
 
-Генерация — джоба: `queued → running → succeeded | failed | canceled`, переходы проверяет `domain.Job`. На главу одна активная джоба, джобы одного проекта идут по очереди, потому что главы продолжают общую Bible `projects/<id>/bible.json`. Разбор файла, сборку пайплайна, Bible и экспорт `cmd` передаёт в `MangaService` функциями: `app` не импортирует `ingest` и адаптеры.
+Генерация — джоба: `queued → running → succeeded | failed | canceled`, переходы проверяет `domain.Job`. На главу одна активная джоба, джобы одного проекта идут по очереди, потому что главы продолжают общую Bible `projects/<id>/bible.json`. Разбор файла (`Parse`), сборку пайплайна (`NewPipeline`), Bible (`OpenCanon`), журнал канона (`CanonLog`) и экспорт (`Export`) `cmd` передаёт в `MangaService` функциями: `app` не импортирует `ingest` и адаптеры.
+
+Веб-интерфейс — статические `index.html`, `styles.css` и `app.js`, вшитые в бинарник: `/` и `/assets/{name}` отдаёт тот же сервер. Он клиент того же API и своих правил не содержит. Редактор панелей читает `GET .../chapters/{chapterId}/panels` (`domain.ChapterPanels`): номера и id панелей, баблы и SFX в том виде, в каком их принимают `regen` и `edit-balloon`.
 
 ## Где что будет жить дальше
 
@@ -206,4 +208,4 @@ flowchart LR
 | 1 | Манга: панели, OCR, T0 | `workers/ml` + порт `PanelExtractor` |
 | 2 | I2V-провайдеры, проверка консистентности | `internal/adapters/{seedance,kling,…}`, `workers/ml` |
 | 2 | Temporal вместо in-process пайплайна | см. [ADR-0002](adr/0002-in-process-pipeline-first.md) |
-| 3 | Веб-клиент и ревью-редактор поверх `rm2v serve`, Postgres, S3 | `internal/adapters/{postgres,s3}` за портами `ProjectStore`, `JobStore`, `AssetStore` |
+| 3 | Аутентификация и ревью-редактор поверх `rm2v serve` (веб-студия уже есть), Postgres, S3 | `internal/adapters/{postgres,s3}` за портами `ProjectStore`, `JobStore`, `AssetStore` |

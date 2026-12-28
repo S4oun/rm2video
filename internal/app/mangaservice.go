@@ -119,6 +119,9 @@ type MangaService struct {
 	NewPipeline func(s domain.MangaSettings, maxUSD float64) (*Pipeline, error)
 	// OpenCanon opens the canon of a project for a run of ch.
 	OpenCanon func(ctx context.Context, projectID string, ch domain.Chapter, storyboarder string) (Canon, error)
+	// CanonLog reads which chapters extended the canon of a project. A canon
+	// nobody extended has an empty log.
+	CanonLog func(ctx context.Context, projectID string) (domain.CanonLog, error)
 	// Export writes the pages, the archive and the review sheet of a saved
 	// chapter where ProjectStore reads them.
 	Export func(ctx context.Context, proj domain.Project, res MangaResult) error
@@ -309,6 +312,38 @@ func bibleError(what string, err error) error {
 		err = ports.HideFromLog(err, "the character bible is invalid")
 	}
 	return fmt.Errorf("%s: %w", what, err)
+}
+
+// CanonEntries lists the chapters that extended the characters of a project.
+func (s *MangaService) CanonEntries(ctx context.Context, projectID string) ([]domain.CanonEntry, error) {
+	if _, err := s.Project(ctx, projectID); err != nil {
+		return nil, err
+	}
+	log, err := s.CanonLog(ctx, projectID)
+	if err != nil {
+		return nil, bibleError("load the log of the character bible", err)
+	}
+	return log.Entries(), nil
+}
+
+// ChapterPanels returns the panels of a drawn chapter with their lettering.
+func (s *MangaService) ChapterPanels(ctx context.Context, projectID, chapterID string) (domain.ChapterPanels, error) {
+	_, ch, err := s.Chapter(ctx, projectID, chapterID)
+	if err != nil {
+		return domain.ChapterPanels{}, err
+	}
+	notDrawn := refuse(CodeNotDrawn, "chapter %s has no pages yet, generate it first", chapterID)
+	if ch.Status != domain.ChapterDrawn {
+		return domain.ChapterPanels{}, notDrawn
+	}
+	saved, err := (&Pipeline{Manga: s.Manga}).LoadManga(ctx, projectID, ch.Index)
+	if errors.Is(err, ports.ErrNotFound) {
+		return domain.ChapterPanels{}, notDrawn
+	}
+	if err != nil {
+		return domain.ChapterPanels{}, bibleError("open the chapter", err)
+	}
+	return domain.NewChapterPanels(ch.ID, saved.Chapter), nil
 }
 
 // PageNumbers lists the exported pages of a chapter.

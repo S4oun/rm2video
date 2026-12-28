@@ -318,3 +318,108 @@ func (j *Job) Stop(to JobStatus, why JobError, now time.Time) error {
 	j.Error, j.FinishedAt = &why, now
 	return nil
 }
+
+// ChapterPanels is a drawn chapter as an editor of its panels needs it: what
+// every panel shows and the lettering that can be changed. It is read-only.
+type ChapterPanels struct {
+	ChapterID  string      `json:"chapter_id"` // of the WebChapter
+	ReadingDir ReadingDir  `json:"reading_dir"`
+	MangaStyle MangaStyle  `json:"manga_style"`
+	Pages      []PanelPage `json:"pages"`
+}
+
+// PanelPage is one page of ChapterPanels.
+type PanelPage struct {
+	Number int            `json:"number"`
+	Layout LayoutTemplate `json:"layout"`
+	Panels []PanelInfo    `json:"panels"` // in reading order
+}
+
+// PanelInfo is one panel. MangaChapter.FindPanel takes its Number and its ID.
+type PanelInfo struct {
+	Number     int           `json:"number"` // in the chapter, from 1
+	ID         string        `json:"id"`
+	Page       int           `json:"page"`
+	Slot       AspectSlot    `json:"slot"`
+	ShotType   ShotType      `json:"shot_type"`
+	Action     string        `json:"action"`
+	Characters []string      `json:"characters"` // ids in the character bible
+	Balloons   []BalloonInfo `json:"balloons"`   // in reading order
+	SFX        []SFXInfo     `json:"sfx"`
+}
+
+// BalloonInfo is one balloon. Index is what MangaChapter.WithBalloonText takes.
+type BalloonInfo struct {
+	Index   int         `json:"index"`
+	Speaker string      `json:"speaker"` // id, empty for narration
+	Kind    BalloonType `json:"kind"`
+	Text    string      `json:"text"`
+}
+
+// SFXInfo is one sound effect. Index is what MangaChapter.WithSFXText takes.
+type SFXInfo struct {
+	Index int    `json:"index"`
+	Text  string `json:"text"`
+}
+
+// maxActionRunes bounds the action shown to a client. It is one short sentence;
+// a storyboard that copied a whole paragraph into it must not give it away.
+const maxActionRunes = 200
+
+// NewChapterPanels describes the valid storyboard of the chapter chapterID.
+func NewChapterPanels(chapterID string, ch MangaChapter) ChapterPanels {
+	out := ChapterPanels{ChapterID: chapterID, Pages: make([]PanelPage, 0, len(ch.Pages))}
+	number := 0
+	for i, page := range ch.Pages {
+		if i == 0 {
+			out.ReadingDir, out.MangaStyle = page.ReadingDir, page.Style
+		}
+		p := PanelPage{Number: page.PageNumber, Layout: page.LayoutTemplate, Panels: make([]PanelInfo, 0, len(page.Panels))}
+		for _, panel := range page.Panels {
+			number++
+			p.Panels = append(p.Panels, newPanelInfo(number, panel))
+		}
+		out.Pages = append(out.Pages, p)
+	}
+	return out
+}
+
+func newPanelInfo(number int, p MangaPanel) PanelInfo {
+	out := PanelInfo{
+		Number: number, ID: p.PanelID, Page: p.PageNumber, Slot: p.AspectSlot, ShotType: p.ShotType, Action: strings.TrimSpace(p.Action),
+		Characters: make([]string, 0, len(p.Characters)), Balloons: make([]BalloonInfo, 0, len(p.Balloons)), SFX: make([]SFXInfo, 0, len(p.SFX)),
+	}
+	if r := []rune(out.Action); len(r) > maxActionRunes {
+		out.Action = string(r[:maxActionRunes]) + "…"
+	}
+	for _, c := range p.Characters {
+		out.Characters = append(out.Characters, c.ID)
+	}
+	for _, b := range p.Balloons {
+		out.Balloons = append(out.Balloons, BalloonInfo{Index: b.Order, Speaker: b.SpeakerID, Kind: b.Type, Text: b.Text})
+	}
+	slices.SortFunc(out.Balloons, func(a, b BalloonInfo) int { return a.Index - b.Index })
+	for i, s := range p.SFX {
+		out.SFX = append(out.SFX, SFXInfo{Index: i + 1, Text: s.Text})
+	}
+	return out
+}
+
+// CanonEntry is one chapter in the history of a character bible: a CanonLog
+// without the bibles and hashes it keeps for reruns.
+type CanonEntry struct {
+	ProjectID    string `json:"project_id"`
+	ChapterIndex int    `json:"chapter_index"`
+	// Added are the ids of the characters the chapter brought. It is empty
+	// also after the bible was changed by hand, see CanonChapter.
+	Added []string `json:"added"`
+}
+
+// Entries lists the chapters in the order they first extended the canon.
+func (l CanonLog) Entries() []CanonEntry {
+	out := make([]CanonEntry, 0, len(l.Chapters))
+	for _, c := range l.Chapters {
+		out = append(out, CanonEntry{ProjectID: c.ProjectID, ChapterIndex: c.ChapterIndex, Added: append([]string{}, c.Added...)})
+	}
+	return out
+}

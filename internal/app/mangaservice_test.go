@@ -614,3 +614,40 @@ func TestServiceLogsWhyItFailed(t *testing.T) {
 		t.Errorf("canon saved %d times, %d exports, log:\n%s", s.canon.saved, s.exports, s.log)
 	}
 }
+
+// lostManga is a repository whose chapter went away after the list was made.
+type lostManga struct{ ports.MangaRepository }
+
+func (lostManga) LoadManga(context.Context, string, int) (domain.MangaAdaptation, error) {
+	return domain.MangaAdaptation{}, fmt.Errorf("%w: C:/secret/path", ports.ErrNotFound)
+}
+
+func TestServiceChapterPanels(t *testing.T) {
+	s, ctx := newMangaService(t), context.Background()
+	s.start()
+	for name, tc := range map[string]struct {
+		project, chapter string
+		want             app.ErrorCode
+	}{
+		"not drawn":       {"one", "ch001", app.CodeNotDrawn},
+		"unknown chapter": {"one", "ch009", app.CodeNotFound},
+		"unknown project": {"none", "ch001", app.CodeNotFound},
+		"bad id":          {"../one", "ch001", app.CodeInvalidRequest},
+	} {
+		if _, err := s.ChapterPanels(ctx, tc.project, tc.chapter); codeOf(err) != tc.want {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	s.wait(s.generate("one", "ch001").ID)
+	got, err := s.ChapterPanels(ctx, "one", "ch001")
+	if err != nil || got.ChapterID != "ch001" || len(got.Pages) == 0 || len(got.Pages[0].Panels) == 0 {
+		t.Errorf("panels %+v, %v", got, err)
+	}
+	s.Manga = lostManga{s.Manga}
+	if _, err := s.ChapterPanels(ctx, "one", "ch001"); codeOf(err) != app.CodeNotDrawn || strings.Contains(err.Error(), "secret") {
+		t.Errorf("lost chapter: %v", err)
+	}
+	if strings.Contains(s.log.String(), secret) {
+		t.Error("the log has the text of the chapter")
+	}
+}

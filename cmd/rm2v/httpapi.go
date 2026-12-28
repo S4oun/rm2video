@@ -86,10 +86,13 @@ func newAPI(svc *app.MangaService, cfg apiConfig) http.Handler {
 	)
 	mux := http.NewServeMux()
 	for path, methods := range map[string]map[string]apiHandler{
+		"/{$}":                    {http.MethodGet: webIndex},
+		"/assets/{name}":          {http.MethodGet: webAsset},
 		"/healthz":                {http.MethodGet: health},
 		"/api/v1/projects":        {http.MethodGet: a.listProjects, http.MethodPost: a.createProject},
 		project:                   {http.MethodGet: a.getProject},
 		project + "/bible":        {http.MethodGet: a.getBible},
+		project + "/bible/log":    {http.MethodGet: a.getCanonLog},
 		project + "/jobs":         {http.MethodGet: a.listProjectJobs},
 		project + "/chapters":     {http.MethodGet: a.listChapters, http.MethodPost: a.addChapter},
 		chapter:                   {http.MethodGet: a.getChapter},
@@ -97,6 +100,7 @@ func newAPI(svc *app.MangaService, cfg apiConfig) http.Handler {
 		chapter + "/generate":     {http.MethodPost: a.generate},
 		chapter + "/regen":        {http.MethodPost: a.regen},
 		chapter + "/edit-balloon": {http.MethodPost: a.editBalloon},
+		chapter + "/panels":       {http.MethodGet: a.listPanels},
 		chapter + "/pages":        {http.MethodGet: a.listPages},
 		chapter + "/pages/{page}": {http.MethodGet: a.getPage},
 		chapter + "/chapter.cbz":  {http.MethodGet: a.getCBZ},
@@ -119,7 +123,7 @@ func newAPI(svc *app.MangaService, cfg apiConfig) http.Handler {
 	mux.Handle("/", a.handle(func(http.ResponseWriter, *http.Request) error {
 		return httpError(app.CodeNotFound, "there is nothing at this address")
 	}))
-	return a.logged(a.recovered(a.guarded(mux)))
+	return a.logged(a.recovered(webHeaders(a.guarded(mux))))
 }
 
 // handle writes the error of h, if any.
@@ -350,6 +354,14 @@ func (a *api) getBible(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	return reply(w, http.StatusOK, b)
+}
+
+func (a *api) getCanonLog(w http.ResponseWriter, r *http.Request) error {
+	entries, err := a.svc.CanonEntries(r.Context(), r.PathValue("projectId"))
+	if err != nil {
+		return err
+	}
+	return reply(w, http.StatusOK, map[string]any{"canon_log": entries})
 }
 
 func (a *api) listChapters(w http.ResponseWriter, r *http.Request) error {
@@ -649,6 +661,14 @@ func (a *api) listChapterJobs(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	return reply(w, http.StatusOK, map[string]any{"jobs": jobs})
+}
+
+func (a *api) listPanels(w http.ResponseWriter, r *http.Request) error {
+	panels, err := a.svc.ChapterPanels(r.Context(), r.PathValue("projectId"), r.PathValue("chapterId"))
+	if err != nil {
+		return err
+	}
+	return reply(w, http.StatusOK, panels)
 }
 
 type pageLink struct {

@@ -630,6 +630,7 @@ func TestAPIMethodsAndUnknownPaths(t *testing.T) {
 	const chapter = "/api/v1/projects/demo/chapters/ch001"
 	for target, allow := range map[string]string{
 		"/healthz": "GET, HEAD", "/api/v1/projects": "GET, HEAD, POST", "/api/v1/projects/demo": "GET, HEAD",
+		"/": "GET, HEAD", "/assets/app.js": "GET, HEAD", "/api/v1/projects/demo/bible/log": "GET, HEAD", chapter + "/panels": "GET, HEAD",
 		"/api/v1/projects/demo/bible": "GET, HEAD", "/api/v1/projects/demo/jobs": "GET, HEAD", "/api/v1/projects/demo/chapters": "GET, HEAD, POST",
 		chapter: "GET, HEAD", chapter + "/jobs": "GET, HEAD", chapter + "/pages": "GET, HEAD", chapter + "/pages/1": "GET, HEAD",
 		chapter + "/chapter.cbz": "GET, HEAD", chapter + "/generate": "POST", chapter + "/regen": "POST", chapter + "/edit-balloon": "POST",
@@ -641,7 +642,7 @@ func TestAPIMethodsAndUnknownPaths(t *testing.T) {
 			t.Errorf("%s: Allow %q, want %q", target, got, allow)
 		}
 	}
-	for _, target := range []string{"/", "/api", "/api/v1/", "/api/v1/projects/", "/api/v2/projects", chapter + "/source", "/healthz/x"} {
+	for _, target := range []string{"/unknown", "/index.html", "/api", "/api/v1/unknown", "/api/v1/", "/api/v1/projects/", "/api/v2/projects", chapter + "/source", "/healthz/x"} {
 		wantError(t, target, a.get(target), http.StatusNotFound, app.CodeNotFound)
 	}
 }
