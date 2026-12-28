@@ -836,11 +836,11 @@ func TestDownloadMustBeAPictureOfTheFrame(t *testing.T) {
 func TestServerErrorTextIsBounded(t *testing.T) {
 	long := strings.Repeat("x", 5000)
 	nodeErr := fmt.Sprintf(`{"error":{"message":"bad"},"node_errors":{"4":{"class_type":"C","errors":[{"message":"m","details":"%s"}]}}}`, long)
-	if got := describeNodeErrors([]byte(nodeErr)); len(got) > 400 {
+	if got := describeNodeErrors([]byte(nodeErr)).Error(); len(got) > 400 {
 		t.Errorf("node errors: %d bytes", len(got))
 	}
 	exec := [][]json.RawMessage{{json.RawMessage(`"execution_error"`), json.RawMessage(fmt.Sprintf(`{"exception_message":"%s"}`, long))}}
-	if got := describeExecutionError(exec); len(got) > 400 {
+	if got := describeExecutionError(exec).Error(); len(got) > 400 {
 		t.Errorf("execution error: %d bytes", len(got))
 	}
 }

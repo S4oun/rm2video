@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -35,8 +36,10 @@ type Request struct {
 // maxLength).
 const MaxTextRunes = 2000
 
-// DefaultModel is the model the worker loads unless told otherwise.
-const DefaultModel = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+// DefaultModel is the model the worker loads unless told otherwise: the same
+// as DEFAULT_MODEL in workers/ml/rm2v_ml/tts_server.py. The 0.6B model fits an
+// 8 GB card.
+const DefaultModel = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
 
 // DefaultVoices are preset speakers of the CustomVoice model, for speakers
 // the project did not cast. None is a native Russian speaker; the model
@@ -55,6 +58,7 @@ type Adapter struct {
 	USDPer1KChars float64
 	Retry         ttskit.Retry
 	Client        *http.Client
+	Logger        *slog.Logger // gets one record per HTTP try; nil means no logging
 }
 
 // New returns an adapter for the worker at url with the default model,
@@ -104,7 +108,7 @@ func (a *Adapter) Speak(ctx context.Context, req ports.SpeechRequest) (ports.Gen
 	if err != nil {
 		return ports.Generated{}, fmt.Errorf("encode request: %w", err)
 	}
-	resp, err := a.Retry.Do(ctx, a.Client, "qwen3-tts", func() (*http.Request, error) {
+	resp, err := a.Retry.WithLogger(a.Logger).Do(ctx, a.Client, "qwen3-tts", func() (*http.Request, error) {
 		r, err := http.NewRequestWithContext(ctx, http.MethodPost, a.URL+"/v1/speech", bytes.NewReader(body))
 		if err != nil {
 			return nil, err

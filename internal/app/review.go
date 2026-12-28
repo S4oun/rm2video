@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 
 	"rm2video/internal/domain"
@@ -58,6 +59,8 @@ func (p *Pipeline) RejectShots(ctx context.Context, projectID string, index int,
 	if err := p.Repo.SaveScenes(ctx, projectID, index, scenes); err != nil {
 		return fmt.Errorf("save scenes: %w", err)
 	}
+	p.logger().LogAttrs(ctx, slog.LevelInfo, "shots rejected",
+		slog.String("project", projectID), slog.Int("chapter", index), slog.Any("shots", shotIDs))
 	return nil
 }
 
@@ -109,6 +112,8 @@ func (p *Pipeline) RegenerateRejected(ctx context.Context, projectID string, ind
 	if len(retaken) == 0 {
 		return Result{Project: proj, Scenes: scenes}, nil, nil
 	}
+	p.logger().LogAttrs(ctx, slog.LevelInfo, "retaking rejected shots",
+		slog.String("project", projectID), slog.Int("chapter", index), slog.Any("shots", retaken))
 
 	run, err := p.startRun(ctx, b, proj, index)
 	if err != nil {
@@ -169,6 +174,8 @@ func (p *Pipeline) continueChapter(ctx context.Context, proj *domain.Project, in
 			}
 		}
 	}
+	p.logger().LogAttrs(ctx, slog.LevelInfo, "continuing saved scenes",
+		slog.String("project", proj.ID), slog.Int("chapter", index), slog.Int("scenes", len(scenes)))
 	return scenes, nil
 }
 

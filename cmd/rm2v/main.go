@@ -30,6 +30,10 @@
 // Running a saved chapter again continues its scenes. rm2v review shows the
 // shots, marks bad ones as rejected and makes new takes of them
 // (docs/adr/0012-review-loop.md).
+//
+// -log-level debug|info|warn|error writes structured logs to stderr; they are
+// off by default. stdout carries only the result
+// (docs/adr/0019-structured-logging.md).
 package main
 
 import (
@@ -40,6 +44,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"os/signal"
@@ -114,7 +119,8 @@ func (f *renderFlags) register(fs *flag.FlagSet) {
 // pipeline wires the chosen providers to store. The LLM steps are left
 // unset: only the chapter run has them. Phase 0 wiring: fake providers unless
 // a real one was chosen by flag.
-func (f *renderFlags) pipeline(store *fsstore.Store) (*app.Pipeline, error) {
+func (f *renderFlags) pipeline(store *fsstore.Store, log *slog.Logger) (*app.Pipeline, error) {
+	f.comfy.Logger = log
 	images, err := newImages(f.imageProvider, f.comfy)
 	if err != nil {
 		return nil, err
@@ -123,7 +129,8 @@ func (f *renderFlags) pipeline(store *fsstore.Store) (*app.Pipeline, error) {
 	if err != nil {
 		return nil, fmt.Errorf("video assembler: %w", err)
 	}
-	speech, err := f.tts.build()
+	assembler.Logger = log
+	speech, err := f.tts.build(log)
 	if err != nil {
 		return nil, err
 	}
@@ -138,6 +145,7 @@ func (f *renderFlags) pipeline(store *fsstore.Store) (*app.Pipeline, error) {
 		MaxUSD:    f.maxUSD,
 		Runs:      store,
 		Clock:     sysclock.Clock{},
+		Logger:    log,
 
 		TargetSec:    f.targetSec,
 		AcceptLength: f.acceptLength,
@@ -161,8 +169,13 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	voices := fs.String("voices", "", `voice cast file: {"narrator": "<voice>", "characters": {"<character id>": "<voice>"}}`)
 	var rf renderFlags
 	rf.register(fs)
+	logLevel := registerLogLevel(fs)
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parse flags: %w", err)
+	}
+	log, err := newLogger(*logLevel, os.Stderr)
+	if err != nil {
+		return err
 	}
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q; the only command is review", fs.Arg(0))
@@ -196,11 +209,11 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
-	p, err := rf.pipeline(store)
+	p, err := rf.pipeline(store, log)
 	if err != nil {
 		return err
 	}
-	p.Analyzer, p.Writer, err = llmSteps(*llmProvider, *llmModel)
+	p.Analyzer, p.Writer, err = llmSteps(*llmProvider, *llmModel, log)
 	if err != nil {
 		return err
 	}
@@ -403,7 +416,7 @@ func newImages(name string, comfy comfyui.Config) (ports.ImageGenerator, error) 
 // llmSteps picks the StoryAnalyzer and Screenwriter. Real LLM calls cost
 // money, so they are opt-in by flag: a key in the environment alone never
 // switches them on.
-func llmSteps(provider, model string) (ports.StoryAnalyzer, ports.Screenwriter, error) {
+func llmSteps(provider, model string, log *slog.Logger) (ports.StoryAnalyzer, ports.Screenwriter, error) {
 	switch provider {
 	case "fake":
 		return fake.Analyzer{}, fake.Screenwriter{}, nil
@@ -412,7 +425,7 @@ func llmSteps(provider, model string) (ports.StoryAnalyzer, ports.Screenwriter, 
 		if key == "" {
 			return nil, nil, errors.New("-llm anthropic needs the ANTHROPIC_API_KEY environment variable")
 		}
-		api, err := anthropic.New(anthropic.Config{APIKey: key, Model: model})
+		api, err := anthropic.New(anthropic.Config{APIKey: key, Model: model, Logger: log})
 		if err != nil {
 			return nil, nil, fmt.Errorf("configure Claude API: %w", err)
 		}
@@ -437,7 +450,7 @@ type ttsFlags struct {
 // build picks the SpeechSynth. Misconfiguration fails here, before any
 // provider is called. Like the LLM, real TTS is opt-in by flag: a key in
 // the environment alone never switches it on.
-func (f ttsFlags) build() (ports.SpeechSynth, error) {
+func (f ttsFlags) build(log *slog.Logger) (ports.SpeechSynth, error) {
 	switch f.provider {
 	case "fake":
 		return fake.Speech{}, nil
@@ -450,12 +463,14 @@ func (f ttsFlags) build() (ports.SpeechSynth, error) {
 			q.Model = f.model
 		}
 		q.USDPer1KChars = f.usdPer1K
+		q.Logger = log
 		return q, nil
 	case "elevenlabs":
 		e, err := elevenlabs.New(os.Getenv("ELEVENLABS_API_KEY"), f.model, f.usdPer1K)
 		if err != nil {
 			return nil, fmt.Errorf("-tts elevenlabs: %w", err)
 		}
+		e.Logger = log
 		return e, nil
 	}
 	return nil, fmt.Errorf("-tts %q: want fake, qwen or elevenlabs", f.provider)

@@ -6,13 +6,16 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
+	"rm2video/internal/adapters/logkit"
 	"rm2video/internal/domain"
 	"rm2video/internal/ports"
 )
@@ -23,9 +26,10 @@ import (
 const provider = "ffmpeg/still-aac-v1"
 
 // Assembler is the local ffmpeg. Bin is the executable; empty means
-// "ffmpeg" on PATH.
+// "ffmpeg" on PATH. Logger gets one record per encode; nil means no logging.
 type Assembler struct {
-	Bin string
+	Bin    string
+	Logger *slog.Logger
 }
 
 // New resolves ffmpeg on PATH. A missing binary is an error here, before
@@ -80,7 +84,13 @@ func (a Assembler) Assemble(ctx context.Context, req ports.AssembleRequest) (por
 	cmd := exec.CommandContext(ctx, bin, commandArgs(w, h, total, shots, lines, outPath)...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	start := time.Now()
+	err = cmd.Run()
+	logkit.OrDiscard(a.Logger).LogAttrs(ctx, slog.LevelDebug, "ffmpeg exited",
+		slog.String("provider", provider), slog.Duration("duration", time.Since(start)),
+		slog.Int("exit_code", cmd.ProcessState.ExitCode()),
+		slog.Int("shots", len(shots)), slog.Int("lines", len(lines)), slog.Float64("video_sec", total))
+	if err != nil {
 		if ctx.Err() != nil {
 			return ports.Generated{}, fmt.Errorf("ffmpeg: %w", ctx.Err())
 		}

@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
+	"time"
 
 	"rm2video/internal/ports"
 )
@@ -67,7 +69,9 @@ func (a *Client) run(ctx context.Context, t task) (ports.LLMCall, error) {
 		fail := func(err error) (ports.LLMCall, error) {
 			return call, fmt.Errorf("%s: %s attempt %d: %w", t.step, a.name(), n, err)
 		}
+		start := time.Now()
 		resp, err := a.complete(ctx, t.system, msgs, t.maxTokens)
+		took := time.Since(start)
 		if errors.Is(err, errMaybeBilled) {
 			// Possibly billed, cost unknown: book the attempt's upper bound.
 			in := len(t.system) + len(t.prompt) + requestOverheadTokens + resent
@@ -80,6 +84,10 @@ func (a *Client) run(ctx context.Context, t task) (ports.LLMCall, error) {
 			return fail(err) // not billed: an API error status or no connection
 		}
 		billed := ports.LLMAttempt{CostUSD: a.price.cost(resp.Usage), Rejected: true}
+		a.log.LogAttrs(ctx, slog.LevelDebug, "provider answered",
+			slog.String("provider", a.name()), slog.Int("attempt", n), slog.Duration("duration", took),
+			slog.String("stop_reason", resp.StopReason), slog.Float64("cost_usd", billed.CostUSD),
+			slog.Int("input_tokens", resp.Usage.InputTokens), slog.Int("output_tokens", resp.Usage.OutputTokens))
 		switch resp.StopReason {
 		case "refusal":
 			call.Attempts = append(call.Attempts, billed)
@@ -99,6 +107,9 @@ func (a *Client) run(ctx context.Context, t task) (ports.LLMCall, error) {
 		if !billed.Rejected {
 			return call, nil
 		}
+		// Only the count: a problem may quote the answer.
+		a.log.LogAttrs(ctx, slog.LevelWarn, "answer failed validation", slog.String("provider", a.name()),
+			slog.Int("attempt", n), slog.Int("problems", len(problems)), slog.Bool("retry", n < a.maxAttempts))
 		fb := feedback(problems)
 		msgs = append(msgs, message{Role: "assistant", Content: resp.Content}, userText(fb))
 		resent += resp.Usage.OutputTokens + len(fb) + requestOverheadTokens
@@ -107,8 +118,16 @@ func (a *Client) run(ctx context.Context, t task) (ports.LLMCall, error) {
 	if len(shown) > 3 {
 		shown = shown[:3]
 	}
-	return call, fmt.Errorf("%s: %s: %w after %d attempts: %s",
-		t.step, a.name(), ErrSchema, a.maxAttempts, strings.Join(shown, "; "))
+	quoted := ports.HideFromLog(errors.New(strings.Join(shown, "; ")), countProblems(len(problems)))
+	return call, fmt.Errorf("%s: %s: %w after %d attempts: %w",
+		t.step, a.name(), ErrSchema, a.maxAttempts, quoted)
+}
+
+func countProblems(n int) string {
+	if n == 1 {
+		return "1 validation problem"
+	}
+	return fmt.Sprintf("%d validation problems", n)
 }
 
 // feedback is the retry message: what was wrong and what to send instead.

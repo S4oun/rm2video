@@ -39,7 +39,7 @@ const testEstimate = 0.1
 func gen(out outcome, err error) generation {
 	return generation{
 		estimate: func() (float64, error) { return testEstimate, nil },
-		call: func() (outcome, error) {
+		call: func(context.Context) (outcome, error) {
 			out.Data, out.Provider = []byte("{}"), "prov"
 			return out, err
 		},
@@ -215,7 +215,7 @@ func TestCachedRefusalNamesTheTarget(t *testing.T) {
 		called := false
 		g := generation{
 			estimate: func() (float64, error) { return 0.5, nil },
-			call:     func() (outcome, error) { called = true; return outcome{}, nil },
+			call:     func(context.Context) (outcome, error) { called = true; return outcome{}, nil },
 		}
 		_, _, err := p.cached(context.Background(), newRun(t, 0.1), tc.target, "scenes", "key", g)
 		var be *BudgetError
@@ -237,7 +237,11 @@ func TestRetriesBeyondTheEstimateStopTheNextCall(t *testing.T) {
 	ctx := context.Background()
 	over := generation{
 		estimate: func() (float64, error) { return 0.04, nil },
-		call:     func() (outcome, error) { out := tries(0.04, 0.04, 0.04); out.Data = []byte("{}"); return out, nil },
+		call: func(context.Context) (outcome, error) {
+			out := tries(0.04, 0.04, 0.04)
+			out.Data = []byte("{}")
+			return out, nil
+		},
 	}
 	if _, _, err := p.cached(ctx, run, forChapter("ch1"), "bible", "k1", over); err != nil {
 		t.Fatal(err)
@@ -247,7 +251,10 @@ func TestRetriesBeyondTheEstimateStopTheNextCall(t *testing.T) {
 	}
 	next := generation{
 		estimate: func() (float64, error) { return 0.001, nil },
-		call:     func() (outcome, error) { t.Fatal("the next call must be refused"); return outcome{}, nil },
+		call: func(context.Context) (outcome, error) {
+			t.Fatal("the next call must be refused")
+			return outcome{}, nil
+		},
 	}
 	if _, _, err := p.cached(ctx, run, forChapter("ch1"), "scenes", "k2", next); !errors.Is(err, ErrBudgetExceeded) {
 		t.Fatalf("want ErrBudgetExceeded, got %v", err)
@@ -282,7 +289,7 @@ func TestRejectedResultIsBookedButNotCached(t *testing.T) {
 	calls := 0
 	g := gen(tries(0.01, 0.02), nil)
 	call := g.call
-	g.call = func() (outcome, error) { calls++; return call() }
+	g.call = func(ctx context.Context) (outcome, error) { calls++; return call(ctx) }
 	g.check = func([]byte) error { return errDup }
 	ctx := context.Background()
 
