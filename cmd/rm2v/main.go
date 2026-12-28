@@ -32,7 +32,9 @@
 // (docs/adr/0012-review-loop.md).
 //
 // rm2v manga turns a chapter of a .txt or .docx into manga pages instead of
-// a video: PNG, CBZ and a review sheet (docs/adr/0020-story-to-manga.md).
+// a video: PNG, CBZ and a review sheet (docs/adr/0020-story-to-manga.md). Its
+// storyboard comes from Claude with -storyboarder anthropic, its pages from the
+// typesetter of workers/ml with -composer rm2v-manga; both are fakes by default.
 //
 // -log-level debug|info|warn|error writes structured logs to stderr; they are
 // off by default. stdout carries only the result
@@ -409,7 +411,7 @@ func (f *imageFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.provider, "image", "fake", "image generator: fake | comfyui")
 	fs.StringVar(&f.comfy.URL, "comfyui-url", "http://127.0.0.1:8188", "ComfyUI server for -image comfyui")
 	fs.StringVar(&f.comfy.Checkpoint, "comfyui-checkpoint", "", "checkpoint file in ComfyUI models/checkpoints; required for -image comfyui")
-	fs.StringVar(&f.comfy.WorkflowDir, "comfyui-workflows", "", "directory with charsheet.json, keyframe.json, keyframe_ref.json replacing the built-in workflows")
+	fs.StringVar(&f.comfy.WorkflowDir, "comfyui-workflows", "", "directory with charsheet.json, keyframe.json, keyframe_ref.json (and panel_dual.json for rm2v manga -comfyui-dual) replacing the built-in workflows")
 	fs.DurationVar(&f.comfy.Timeout, "comfyui-timeout", 10*time.Minute, "longest wait for one picture, queue included")
 }
 
@@ -443,13 +445,9 @@ func llmSteps(provider, model string, log *slog.Logger) (ports.StoryAnalyzer, po
 	case "fake":
 		return fake.Analyzer{}, fake.Screenwriter{}, nil
 	case "anthropic":
-		key := os.Getenv("ANTHROPIC_API_KEY")
-		if key == "" {
-			return nil, nil, errors.New("-llm anthropic needs the ANTHROPIC_API_KEY environment variable")
-		}
-		api, err := anthropic.New(anthropic.Config{APIKey: key, Model: model, Logger: log})
+		api, err := claudeAPI("-llm", model, log)
 		if err != nil {
-			return nil, nil, fmt.Errorf("configure Claude API: %w", err)
+			return nil, nil, err
 		}
 		analyzer, err := anthropic.NewAnalyzer(api)
 		if err != nil {
@@ -462,6 +460,19 @@ func llmSteps(provider, model string, log *slog.Logger) (ports.StoryAnalyzer, po
 		return analyzer, writer, nil
 	}
 	return nil, nil, fmt.Errorf("unknown -llm %q: want fake or anthropic", provider)
+}
+
+// claudeAPI is the Claude client for the flag that asked for it.
+func claudeAPI(flagName, model string, log *slog.Logger) (*anthropic.Client, error) {
+	key := os.Getenv("ANTHROPIC_API_KEY")
+	if key == "" {
+		return nil, fmt.Errorf("%s anthropic needs the ANTHROPIC_API_KEY environment variable", flagName)
+	}
+	api, err := anthropic.New(anthropic.Config{APIKey: key, Model: model, Logger: log})
+	if err != nil {
+		return nil, fmt.Errorf("configure Claude API: %w", err)
+	}
+	return api, nil
 }
 
 type ttsFlags struct {

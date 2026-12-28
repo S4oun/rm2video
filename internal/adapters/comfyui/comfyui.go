@@ -57,6 +57,7 @@ const (
 	wfSheet       = "charsheet"
 	wfKeyframe    = "keyframe"
 	wfKeyframeRef = "keyframe_ref"
+	wfDual        = "panel_dual" // only with Config.DualPanel
 )
 
 //go:embed workflows/*.json
@@ -67,8 +68,14 @@ type Config struct {
 	URL        string // e.g. http://127.0.0.1:8188
 	Checkpoint string // file name in ComfyUI's models/checkpoints; required
 	// WorkflowDir, if set, holds charsheet.json, keyframe.json and
-	// keyframe_ref.json that replace the built-in workflows.
+	// keyframe_ref.json that replace the built-in workflows. panel_dual.json
+	// is read, and required there, only if DualPanel is set.
 	WorkflowDir string
+	// DualPanel draws a picture of exactly two characters with a reference
+	// each by panel_dual, which keeps their looks apart. It needs the
+	// ComfyUI-ppm custom node, so it is off by default. A WorkflowDir without
+	// panel_dual.json is then an error.
+	DualPanel bool
 
 	// SheetWidth×SheetHeight, default 1536×1024: several views side by
 	// side. Keyframes take their size from the project's frame format.
@@ -147,6 +154,25 @@ func New(cfg Config) (*Client, error) {
 		c.templates[name] = raw
 		h.Write(raw)
 	}
+	if cfg.DualPanel {
+		dual, err := c.loadTemplate(wfDual)
+		switch {
+		case err == nil:
+			if err := checkTemplate(wfDual, dual); err != nil {
+				return nil, err
+			}
+			c.templates[wfDual] = dual
+			_, _ = fmt.Fprintf(h, "|dual%s|", dualPromptVersion)
+			h.Write(dual)
+		case cfg.WorkflowDir != "" && errors.Is(err, os.ErrNotExist):
+			// It was asked for: drawing by keyframe_ref instead would go
+			// unnoticed until the looks of the two characters mix.
+			return nil, fmt.Errorf("comfyui: panels of two characters need panel_dual.json, which %s does not have; "+
+				"copy it from workers/ml/workflows or turn them off: %w", cfg.WorkflowDir, err)
+		default:
+			return nil, err
+		}
+	}
 	// The name is part of every cache key: another checkpoint, size,
 	// workflow or fixed prompt text must not be served a picture made with
 	// the old one.
@@ -191,54 +217,89 @@ func (c *Client) EstimateCharacterSheet(context.Context, ports.CharacterSheetReq
 // CharacterSheet draws one character from several angles.
 func (c *Client) CharacterSheet(ctx context.Context, req ports.CharacterSheetRequest) (ports.Generated, error) {
 	prompt := sheetPrompt(req)
-	vars := c.vars(prompt, seedOf([]byte(prompt)), c.cfg.SheetWidth, c.cfg.SheetHeight)
+	vars := c.vars(seedOf([]byte(prompt)), c.cfg.SheetWidth, c.cfg.SheetHeight)
+	vars["$prompt"] = prompt
 	return c.run(ctx, wfSheet, vars)
 }
 
-// Keyframe draws one shot. With references it uses the keyframe_ref
-// workflow; several references are joined into one picture first.
+// Keyframe draws one shot. A request with references uses keyframe_ref;
+// several references are joined into one picture first. With
+// Config.DualPanel two characters with a reference each go through
+// panel_dual instead.
 func (c *Client) Keyframe(ctx context.Context, req ports.KeyframeRequest) (ports.Generated, error) {
-	w, h, err := keyframeSize(req.Aspect)
-	if err != nil {
-		return ports.Generated{}, fmt.Errorf("comfyui: shot %s: %w", req.Shot.ID, err)
-	}
-	prompt := keyframePrompt(req)
-	shot, err := json.Marshal(req.Shot)
-	if err != nil {
-		return ports.Generated{}, fmt.Errorf("comfyui: shot %s: %w", req.Shot.ID, err)
-	}
-	// The shot includes its take, so a rejected shot gets a new seed.
-	seedParts := [][]byte{shot, []byte(prompt)}
-	for _, r := range req.References {
-		seedParts = append(seedParts, r.Data)
-	}
-	vars := c.vars(prompt, seedOf(seedParts...), w, h)
-
-	workflow := wfKeyframe
-	if len(req.References) > 0 {
-		ref, err := composeRefs(req.References)
-		if err != nil {
-			return ports.Generated{}, fmt.Errorf("comfyui: shot %s: %w", req.Shot.ID, err)
-		}
-		// run bounds its own HTTP calls; the upload happens before that, so it
-		// takes the same limit on a context of its own.
-		var name string
-		{
-			upCtx, upCancel := context.WithTimeout(ctx, c.cfg.Timeout)
-			defer upCancel()
-			name, err = c.upload(upCtx, ref)
-		}
-		if err != nil {
-			return ports.Generated{}, fmt.Errorf("comfyui: shot %s: %w", req.Shot.ID, err)
-		}
-		vars["$ref_image"] = name
-		workflow = wfKeyframeRef
-	}
-	out, err := c.run(ctx, workflow, vars)
+	out, err := c.keyframe(ctx, req)
 	if err != nil {
 		return ports.Generated{}, fmt.Errorf("shot %s: %w", req.Shot.ID, err)
 	}
 	return out, nil
+}
+
+func (c *Client) keyframe(ctx context.Context, req ports.KeyframeRequest) (ports.Generated, error) {
+	w, h, err := keyframeSize(req.Aspect)
+	if err != nil {
+		return ports.Generated{}, fmt.Errorf("comfyui: %w", err)
+	}
+	shot, err := json.Marshal(req.Shot)
+	if err != nil {
+		return ports.Generated{}, fmt.Errorf("comfyui: encode shot: %w", err)
+	}
+	// The shot includes its take, so a rejected shot gets a new seed.
+	seed := func(prompts ...string) int64 {
+		parts := [][]byte{shot}
+		for _, p := range prompts {
+			parts = append(parts, []byte(p))
+		}
+		for _, r := range req.References {
+			parts = append(parts, r.Data)
+		}
+		return seedOf(parts...)
+	}
+
+	if frame, ok := splitDual(req); ok && c.templates[wfDual] != nil {
+		base, promptLeft, promptRight := frame.prompts(req)
+		names, err := c.uploadAll(ctx, frame.left.ref, frame.right.ref)
+		if err != nil {
+			return ports.Generated{}, err
+		}
+		vars := c.vars(seed(base, promptLeft, promptRight), w, h)
+		vars["$prompt_base"], vars["$prompt_left"], vars["$prompt_right"] = base, promptLeft, promptRight
+		vars["$ref_image_left"], vars["$ref_image_right"] = names[0], names[1]
+		return c.run(ctx, wfDual, vars)
+	}
+
+	prompt := keyframePrompt(req)
+	vars := c.vars(seed(prompt), w, h)
+	vars["$prompt"] = prompt
+	if len(req.References) == 0 {
+		return c.run(ctx, wfKeyframe, vars)
+	}
+	ref, err := composeRefs(req.References)
+	if err != nil {
+		return ports.Generated{}, fmt.Errorf("comfyui: %w", err)
+	}
+	names, err := c.uploadAll(ctx, ref)
+	if err != nil {
+		return ports.Generated{}, err
+	}
+	vars["$ref_image"] = names[0]
+	return c.run(ctx, wfKeyframeRef, vars)
+}
+
+// uploadAll uploads references in order and returns their names. run bounds
+// its own HTTP calls; the uploads happen before that, so together they take
+// the same limit on a context of their own.
+func (c *Client) uploadAll(ctx context.Context, refs ...[]byte) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	defer cancel()
+	names := make([]string, len(refs))
+	for i, ref := range refs {
+		name, err := c.upload(ctx, ref)
+		if err != nil {
+			return nil, fmt.Errorf("comfyui: %w", err)
+		}
+		names[i] = name
+	}
+	return names, nil
 }
 
 // keyframeSize maps a frame format to an SDXL training resolution of about
@@ -255,9 +316,11 @@ func keyframeSize(a domain.AspectRatio) (w, h int, err error) {
 	return 0, 0, fmt.Errorf("unsupported frame format %q", a)
 }
 
-func (c *Client) vars(prompt string, seed int64, w, h int) map[string]any {
+// vars are the placeholders every workflow may use; the caller adds prompts
+// and references.
+func (c *Client) vars(seed int64, w, h int) map[string]any {
 	return map[string]any{
-		"$prompt": prompt, "$negative": negativePrompt, "$checkpoint": c.cfg.Checkpoint,
+		"$negative": negativePrompt, "$checkpoint": c.cfg.Checkpoint,
 		"$seed": seed, "$width": w, "$height": h,
 	}
 }

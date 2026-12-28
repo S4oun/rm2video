@@ -35,11 +35,27 @@ go run ./cmd/rm2v manga -in book.docx -rights own -chapter 2 -reading-dir rtl
 
 Результат — в `out/projects/<id>/manga/chapter-001/`: страницы `pages/page-001.png` с разметкой баблов рядом, `chapter.cbz` и лист ревью `review.html`. Повтор бесплатен. Раскадровка с нарушениями правил манги останавливает запуск до картинок ([ADR-0020](docs/adr/0020-story-to-manga.md)).
 
-Раскадровку и вёрстку пока делают фейки: панель из каждого абзаца, пустые рамки вместо текста в баблах. Картинки панелей рисует `-image comfyui`.
+По умолчанию всё делают фейки: панель из каждого абзаца, пустые рамки вместо текста в баблах. С настоящими адаптерами (Claude, ComfyUI, `rm2v-manga` из `workers/ml`):
+
+```bash
+pip install -e workers/ml            # даёт команду rm2v-manga
+go run ./cmd/rm2v manga -in chapter.txt -rights own -max-usd 5 \
+  -storyboarder anthropic -image comfyui -comfyui-checkpoint animagine-xl-4.0.safetensors -comfyui-dual \
+  -composer rm2v-manga
+```
+
+- `-comfyui-dual` требует узла [ComfyUI-ppm](https://github.com/pamparamm/ComfyUI-ppm) (`AttentionCouplePPM`). Без узла уберите флаг: по умолчанию он выключен ради совместимости с серверами, где узла нет.
+- `-max-usd 5` нужен для `-storyboarder anthropic`: с лимитом по умолчанию (1) запуск может оплатить персонажей и остановиться перед раскадровкой. Если лимит не задан, команда предупредит об этом до запуска.
+- `rm2v-manga` нужен системный шрифт с кириллицей (Arial, DejaVu Sans, Liberation Sans, Noto Sans). Без него запуск остановится на вёрстке; готовые панели останутся в кэше.
 
 | Флаг | Что делает |
 |---|---|
-| `-reading-dir ltr\|rtl` | Направление чтения, по умолчанию `ltr` |
+| `-storyboarder fake\|anthropic` | Кто пишет персонажей и раскадровку. Для `anthropic` нужны `ANTHROPIC_API_KEY` и, по желанию, `-llm-model` |
+| `-composer fake\|rm2v-manga` | Кто верстает страницы. `-manga-bin` — путь к `rm2v-manga` или к Python (`python`, `py`), в котором стоит `workers/ml`; при старте проверяется запуском с `--help` |
+| `-comfyui-dual` | Рисовать панель с двумя персонажами воркфлоу `panel_dual`, чтобы внешность не смешивалась. Нужен узел ComfyUI-ppm ([docs/comfyui.md](docs/comfyui.md#два-персонажа-в-панели)) |
+| `-layout grid\|webtoon` | Раскладка `rm2v-manga`, по умолчанию `grid`. Страница на 5–6 панелей всегда собирается лентой |
+| `-page-style none\|bw_screentone\|color` | Фильтр рисунка `rm2v-manga`. По умолчанию `bw_screentone` для `bw_manga`, `color` для `color_webtoon` |
+| `-reading-dir ltr\|rtl` | Направление чтения, по умолчанию `ltr`. Короткое имя — `-reading` |
 | `-manga-style bw_manga\|color_webtoon` | Стиль, по умолчанию `bw_manga`; `-style` добавляет к нему свои слова |
 | `-illustrations=false` | Не брать картинки из `.docx` как референсы. По умолчанию иллюстрация становится референсом персонажа, если текст рядом называет только его |
 | `-in`, `-out`, `-chapter`, `-rights`, `-max-usd`, `-image`, `-comfyui-*`, `-log-level` | Как у запуска главы |
@@ -112,13 +128,14 @@ internal/
   adapters/
     fake/              офлайн-реализации всех генеративных портов
     fsstore/           хранилище ассетов и проектов на диске
-    anthropic/         StoryAnalyzer и Screenwriter на Claude API
+    anthropic/         StoryAnalyzer, Screenwriter и MangaStoryboarder на Claude API
     qwentts/           озвучка через локальный Qwen3-TTS-воркер
     elevenlabs/        озвучка через ElevenLabs (опционально)
     ttskit/            общее для TTS: длина WAV, голоса, ретраи
     logkit/            общее для логов адаптеров, `logtest` для тестов
     comfyui/           keyframe и листы персонажей на локальном ComfyUI
     ffmpeg/            сборка mp4 системным ffmpeg (H.264 + AAC)
+    mangapage/         вёрстка страниц манги программой rm2v-manga
   archtest/            тест правила зависимостей между слоями
 contracts/             JSON Schema + примеры (Go ⇄ Python ⇄ LLM), go:embed для Go
 workers/ml/            Python: TTS-воркер, порядок чтения панелей, валидация контрактов

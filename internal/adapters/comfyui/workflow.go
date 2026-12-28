@@ -59,16 +59,17 @@ var required = map[string][]string{
 	wfSheet:       {"$prompt"},
 	wfKeyframe:    {"$prompt"},
 	wfKeyframeRef: {"$prompt", "$ref_image"},
+	wfDual:        {"$prompt_base", "$prompt_left", "$prompt_right", "$ref_image_left", "$ref_image_right"},
 }
 
 // checkTemplate fills a template with sample values to catch a broken
 // workflow at startup instead of after the first generation is queued.
 func checkTemplate(name string, raw []byte) error {
 	vars := map[string]any{
-		"$prompt": "p", "$negative": "n", "$checkpoint": "c", "$seed": 1, "$width": 8, "$height": 8,
+		"$negative": "n", "$checkpoint": "c", "$seed": 1, "$width": 8, "$height": 8,
 	}
-	if name == wfKeyframeRef {
-		vars["$ref_image"] = "r.png"
+	for _, p := range required[name] {
+		vars[p] = "x"
 	}
 	used := map[string]bool{}
 	graph, err := fillUsed(raw, vars, used)

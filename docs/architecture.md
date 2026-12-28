@@ -8,7 +8,7 @@
 flowchart LR
   cmd["cmd/*<br/>composition root"] --> adapters
   cmd --> app
-  adapters["internal/adapters/*<br/>fake, fsstore, ffmpeg, anthropic, qwentts, elevenlabs, comfyui, (seedance, kling, s3, postgres…)"] --> ports
+  adapters["internal/adapters/*<br/>fake, fsstore, ffmpeg, anthropic, qwentts, elevenlabs, comfyui, mangapage, (seedance, kling, s3, postgres…)"] --> ports
   adapters --> contracts["contracts<br/>JSON Schema, go:embed"]
   app["internal/app<br/>use cases, кэш, учёт стоимости, роутинг"] --> ports
   ports["internal/ports<br/>интерфейсы"] --> domain
@@ -175,13 +175,15 @@ flowchart TD
 
 Все шаги (`charbible`, `layout`, `charsheet`, `panel`, `page`) идут через `Pipeline.cached`, поэтому лимит, Ledger, журнал и логи работают как у видео, а повтор бесплатен. До прохода линтера ничего не рисуется. Постоянные черты персонажа попадают в каждую панель дословно, реплики в запрос картинки не попадают. Состояние лежит в `projects/<id>/chapter-NNN.manga.json`, `project.json` манга только читает. Взятая оттуда стартовая Bible сохраняется в `chapter-NNN.manga-start.json`, поэтому запуск видео между двумя запусками манги не делает повтор платным.
 
+По умолчанию работают фейки. Настоящие адаптеры: `-storyboarder anthropic` (`internal/adapters/anthropic`), `-image comfyui` (с `-comfyui-dual` панель с двумя персонажами рисует отдельный воркфлоу) и `-composer rm2v-manga` (`internal/adapters/mangapage` запускает программу из `workers/ml`). Их ограничения — в [ADR-0020](adr/0020-story-to-manga.md#адаптеры).
+
 ## Где что будет жить дальше
 
 | Фаза | Что добавляется | Куда |
 |---|---|---|
 | 0 | Image — локальный ComfyUI (`internal/adapters/comfyui`, [ADR-0014](adr/0014-character-sheets-local-images.md)), облачный позже (LLM уже в `internal/adapters/anthropic`, TTS — в `internal/adapters/{qwentts,elevenlabs}` + воркер `workers/ml`, [ADR-0010](adr/0010-local-tts.md)) | `internal/adapters/<provider>` |
 | 0 | Сборка видео через системный ffmpeg ([ADR-0015](adr/0015-ffmpeg-assembler.md)): H.264/AAC, длительность по таймингам кадров. Файл субтитров SRT — из тех же таймингов ([ADR-0016](adr/0016-chapter-srt.md)). Движение T1 и прожиг субтитров — следующий рецепт сборщика | `internal/adapters/ffmpeg`, порт `Assembler`; SRT — `domain.ChapterSRT`, пишет `cmd` |
-| M2 | Адаптеры LLM для `MangaStoryboarder` и компоновщика `manga_page.py` для `PageComposer` (сейчас фейки). Чего компоновщику не хватает — в [ADR-0020](adr/0020-story-to-manga.md#расхождения-с-manga_pagepy) | `internal/adapters/<provider>`, `workers/ml` |
+| M2 | Чего не хватает компоновщику `manga_page.py`: координаты баблов, стили SFX, говорящий за кадром, сетка на 5–6 панелей ([ADR-0020](adr/0020-story-to-manga.md#вёрстка-mangapagecomposer)) | `workers/ml`, `internal/adapters/mangapage` |
 | 1 | Манга: панели, OCR, T0 | `workers/ml` + порт `PanelExtractor` |
 | 2 | I2V-провайдеры, проверка консистентности | `internal/adapters/{seedance,kling,…}`, `workers/ml` |
 | 2 | Temporal вместо in-process пайплайна | см. [ADR-0002](adr/0002-in-process-pipeline-first.md) |
