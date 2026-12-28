@@ -14,6 +14,7 @@
 | IP-Adapter PLUS FACE для SDXL | `models/ipadapter/ip-adapter-plus-face_sdxl_vit-h.safetensors` (папку `ipadapter` нужно создать) |
 | CLIP Vision ViT-H | `models/clip_vision/CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors` |
 | Узел [ComfyUI_IPAdapter_plus](https://github.com/cubiq/ComfyUI_IPAdapter_plus) | `custom_nodes/ComfyUI_IPAdapter_plus` |
+| Узел [ComfyUI-ppm](https://github.com/pamparamm/ComfyUI-ppm), только для `panel_dual.json` | `custom_nodes/ComfyUI-ppm` |
 | Пакеты `qwen-tts` и `torch` с CUDA | отдельное окружение воркера |
 | Веса `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` | кэш Hugging Face |
 
@@ -122,12 +123,53 @@ python -m rm2v_ml.vram tts
 | `charsheet.json` | усиленный негатив; размер 1536×1024 подставляет адаптер |
 | `keyframe.json` | усиленный негатив |
 | `keyframe_ref.json` | усиленный негатив; пресет `PLUS FACE (portraits)`, вес 0.35, `weight_type` `standard` |
+| `panel_dual.json` | встроенного аналога нет: [панель с двумя персонажами](#панель-с-двумя-персонажами) |
 
 **Усиленный негатив** не даёт модели рисовать пузыри и надписи: их добавляет компоновщик страниц. Go-адаптер, как и раньше, подставляет свой текст в `$negative`, а второй узел `CLIPTextEncode` с запретами (`speech bubble`, `comic text`, `sfx` и другие) присоединяется к нему через стандартный `ConditioningConcat`. Действует это только с `-comfyui-workflows workers/ml/workflows`: во встроенных графах адаптера этих узлов нет. Текст графов входит в ключ кэша, поэтому кадры, сделанные прежней версией графов, нарисуются заново.
 
 Те же слова лежат в `rm2v_ml/prompts.py`, тест следит, чтобы они совпадали с графами. Для своего графа без второго узла передайте в `$negative` константу `NEGATIVE_NO_TEXT` или результат `merge_negative(свой_негатив)`: функция добавит недостающие слова без повторов.
 
 PLUS FACE рассчитан на портрет, а адаптер передаёт лист персонажа целиком, где лицо мелкое. Если сходство слабое, подайте вместо листа крупный портрет персонажа.
+
+### Панель с двумя персонажами
+
+`workflows/panel_dual.json` рисует двух персонажей в одном кадре, слева и справа, и не даёт их внешности смешаться. У каждой половины свой промпт (Regional Cross-Attention) и свой референс лица (IP-Adapter с маской).
+
+Go-адаптер этот граф пока не использует: плейсхолдеры `$prompt_base`, `$prompt_left` и другие он не знает. Подставьте значения сами и отправьте граф в `POST /prompt`. `$width`, `$height` и `$seed` должны стать числами, а не строками. Граф проверен живым прогоном на RTX 2060 SUPER (8 ГБ).
+
+Нужны два custom node:
+
+- [ComfyUI_IPAdapter_plus](https://github.com/cubiq/ComfyUI_IPAdapter_plus) — `IPAdapterUnifiedLoader` и `IPAdapterAdvanced`;
+- [ComfyUI-ppm](https://github.com/pamparamm/ComfyUI-ppm) — `AttentionCouplePPM`. Граф написан под версию 1.1.28 (коммит `d0bf869`). Preflight этот узел не проверяет.
+
+| Плейсхолдер | Значение |
+|---|---|
+| `$checkpoint` | имя файла чекпоинта |
+| `$width`, `$height` | размер кадра в пикселях, числа, кратные 8 |
+| `$seed` | seed, число |
+| `$prompt_base` | общий промпт на весь кадр: стиль, место, свет, `2girls` и подобное |
+| `$prompt_left` | персонаж слева |
+| `$prompt_right` | персонаж справа |
+| `$negative` | негативный промпт; запрет пузырей и надписей граф добавляет сам |
+| `$ref_image_left` | референс левого лица, имя файла в `input/` ComfyUI |
+| `$ref_image_right` | референс правого лица |
+
+**Маски** строятся из `$width` и `$height`. Каждая половина — белая полоса, которая заходит за центр на 32 px. Внутренний край полосы растушёван на 64 px, поэтому на шве одна маска плавно сменяет другую. В кадре уже 128 px заход уменьшается до четверти ширины.
+
+```text
+            0        центр−32   центр+32       $width
+base_mask   1111111111111111111111111111111111111111
+левая       11111111111111111 ╲ 00000000000000000000
+правая      00000000000000000 ╱ 11111111111111111111
+```
+
+Одни и те же маски идут в `AttentionCouplePPM` (`mask_1`, `mask_2`) и в `attn_mask` узлов `IPAdapterAdvanced`. `AttentionCouplePPM` нормирует сумму масок, поэтому вне шва общий промпт и промпт персонажа влияют поровну. Если персонажи смешиваются, уменьшите `value` у узла `30` (`base_mask`), но не до нуля.
+
+**Порядок патчей модели:** `IPAdapterUnifiedLoader` → `IPAdapterAdvanced` (левый) → `IPAdapterAdvanced` (правый) → `AttentionCouplePPM` → `KSampler`. В `KSampler.positive` и `base_cond` подаётся один и тот же `$prompt_base`: этого требует узел.
+
+**IP-Adapter:** вес 0.35 и `end_at` 1.0, как в `keyframe_ref.json`. Вес небольшой, а мелкие черты лица прорисовываются на последних шагах, поэтому раньше времени референс не отключается. Если лица выходят жёсткими или копируют ракурс референса, попробуйте `end_at` 0.85.
+
+**Известное ограничение.** Судя по исходникам узлов, когда ComfyUI считает позитив и негатив одним батчем, `AttentionCouplePPM` добавляет в батч строки регионов, а IP-Adapter об этом не знает, и строка общего промпта получает пустой эмбеддинг вместо лица. Тогда референс действует примерно вдвое слабее. Если сходство слабое, поднимите `weight` у обоих узлов или уменьшите `base_mask`.
 
 ## Страницы манги
 
