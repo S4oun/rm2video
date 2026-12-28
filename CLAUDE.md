@@ -10,6 +10,7 @@
 | Тесты Go / Python | `make test-go` / `make test-py` |
 | Линтеры | `make lint` |
 | Прогнать пайплайн на демо-главе | `make demo` (нужен `ffmpeg` в `PATH`; mp4 — `out/<id>.mp4`) |
+| Ревью кадров | `go run ./cmd/rm2v review sheet\|reject\|regen -project <id>` ([ADR-0012](docs/adr/0012-review-loop.md)) |
 | Обновить примеры контрактов | `make contracts` |
 
 Прежде чем сказать, что задача готова, запусти `make check`. Если что-то падает, работа не закончена.

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"rm2video/internal/domain"
@@ -150,6 +151,12 @@ func single(out ports.Generated, err error) (outcome, error) {
 // every generation, the LLM steps included, is cached by a
 // content-addressed key.
 //
+// A chapter whose scenes were saved is continued from them: neither LLM step
+// runs, takes are kept, and shots a reviewer approved or rejected are left as
+// they are. The other shots go through the cache again, so a changed voice or
+// style redoes only what it affects. RegenerateRejected makes the new takes.
+// See docs/adr/0012-review-loop.md.
+//
 // A provider call whose estimate would take the run past MaxUSD is not
 // made; RunChapter returns an error matching ErrBudgetExceeded. If rendering
 // fails, Result.Ledger still lists what was already spent, and the assets
@@ -185,24 +192,40 @@ func (p *Pipeline) RunChapter(ctx context.Context, proj domain.Project, index in
 	if err := ch.Validate(); err != nil {
 		return Result{}, err // an empty chapter would be billed for nothing
 	}
-	if !(p.TargetSec >= 0) || math.IsInf(p.TargetSec, 1) { // also rejects NaN
-		return Result{}, fmt.Errorf("%w (got %v)", ErrInvalidTarget, p.TargetSec)
+	if err := p.checkTarget(); err != nil {
+		return Result{}, err
+	}
+	saved, err := p.continueChapter(ctx, &proj, index)
+	if err != nil {
+		return Result{}, err
 	}
 
 	run, err := p.startRun(ctx, b, proj, index)
 	if err != nil {
 		return Result{}, err
 	}
-	res, err := p.runChapter(ctx, run, proj, ch, index)
+	var res Result
+	if saved != nil {
+		res, err = p.renderChapter(ctx, run, proj, ch.ID, index, saved)
+	} else {
+		res, err = p.planChapter(ctx, run, proj, ch, index)
+	}
 	res.RunID = run.record.ID
 	return res, p.finishRun(ctx, run, err)
 }
 
-// runChapter is RunChapter after the run is recorded.
-func (p *Pipeline) runChapter(
+func (p *Pipeline) checkTarget() error {
+	if !(p.TargetSec >= 0) || math.IsInf(p.TargetSec, 1) { // also rejects NaN
+		return fmt.Errorf("%w (got %v)", ErrInvalidTarget, p.TargetSec)
+	}
+	return nil
+}
+
+// planChapter runs the LLM steps of a chapter that has no saved scenes and
+// renders what they planned.
+func (p *Pipeline) planChapter(
 	ctx context.Context, run *runState, proj domain.Project, ch domain.Chapter, index int,
 ) (Result, error) {
-	run.refs, run.aspect = map[string][]byte{}, proj.Aspect
 	// The LLM steps never see reference images: a redrawn sheet must not
 	// invalidate the bible and scenes of the next chapter (ADR-0014).
 	bible, err := p.extractBible(ctx, run, ch, proj.Bible.WithoutRefImages())
@@ -226,12 +249,27 @@ func (p *Pipeline) runChapter(
 	if err := domain.ValidatePlan(scenes, proj.Bible); err != nil {
 		return Result{Ledger: run.ledger}, fmt.Errorf("screenwriter output: %w", err)
 	}
+	return p.renderChapter(ctx, run, proj, ch.ID, index, scenes)
+}
+
+// renderChapter voices every planned shot, draws every shot it voiced, cuts
+// the chapter and saves it. Shots in any other status keep their assets and
+// go into the cut as they are. Nothing is saved if a step fails.
+func (p *Pipeline) renderChapter(
+	ctx context.Context, run *runState, proj domain.Project, chapterID string, index int, scenes []domain.Scene,
+) (Result, error) {
+	run.refs, run.aspect = map[string][]byte{}, proj.Aspect
+	// characterSheets writes into the bible, which may be the caller's.
+	proj.Bible.Characters = slices.Clone(proj.Bible.Characters)
 
 	// Every shot is voiced before any is drawn: speech fixes the durations,
 	// and a chapter that runs over its target stops here, before the
 	// expensive steps (docs/adr/0009-voice-first.md).
 	for i := range scenes {
 		for j := range scenes[i].Shots {
+			if scenes[i].Shots[j].Status != domain.ShotPlanned {
+				continue
+			}
 			if err := p.voice(ctx, run, proj.Voices, &scenes[i].Shots[j]); err != nil {
 				return Result{Ledger: run.ledger}, fmt.Errorf("voice shot %s: %w", scenes[i].Shots[j].ID, err)
 			}
@@ -246,11 +284,14 @@ func (p *Pipeline) runChapter(
 	}
 	// Sheets are a project step: after the chapter passed the length check,
 	// before the first keyframe that uses them (docs/adr/0014-character-sheets-local-images.md).
-	if err := p.characterSheets(ctx, run, proj.ID, &proj.Bible, scenes); err != nil {
+	if err := p.characterSheets(ctx, run, proj.ID, &proj.Bible, toDraw(scenes)); err != nil {
 		return Result{Ledger: run.ledger, Runtime: runtime}, err
 	}
 	for i := range scenes {
 		for j := range scenes[i].Shots {
+			if scenes[i].Shots[j].Status != domain.ShotVoiced {
+				continue
+			}
 			if err := p.renderShot(ctx, run, proj.Bible, &scenes[i].Shots[j]); err != nil {
 				return Result{Ledger: run.ledger, Runtime: runtime}, fmt.Errorf("render shot %s: %w", scenes[i].Shots[j].ID, err)
 			}
@@ -260,7 +301,7 @@ func (p *Pipeline) runChapter(
 
 	// The video is a chapter step: it costs nothing local, and it is not
 	// part of any shot's CostUSD. A rerun takes the same file from the cache.
-	videoKey, err := p.assemble(ctx, run, ch.ID, scenes)
+	videoKey, err := p.assemble(ctx, run, chapterID, scenes)
 	if err != nil {
 		return Result{Ledger: run.ledger, Runtime: runtime}, fmt.Errorf("assemble chapter: %w", err)
 	}

@@ -215,8 +215,16 @@ type AssetStore interface {
 	Put(ctx context.Context, key string, data []byte, contentType string) error
 }
 
-// ProjectRepository persists projects and their scenes.
+// ErrNotFound is what ProjectRepository loads return, wrapped, for a project
+// or chapter that was never saved. Any other load error means saved state
+// exists but cannot be read, and must not be taken for a fresh start.
+var ErrNotFound = errors.New("not found")
+
+// ProjectRepository persists projects and their scenes. A load returns what
+// the last save wrote (docs/adr/0012-review-loop.md).
 type ProjectRepository interface {
 	SaveProject(ctx context.Context, p domain.Project) error
 	SaveScenes(ctx context.Context, projectID string, chapterIndex int, scenes []domain.Scene) error
+	LoadProject(ctx context.Context, projectID string) (domain.Project, error)
+	LoadScenes(ctx context.Context, projectID string, chapterIndex int) ([]domain.Scene, error)
 }

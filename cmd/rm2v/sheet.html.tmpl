@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ревью: {{.Title}}, глава {{.Chapter}}</title>
+<style>
+:root { color-scheme: light dark; }
+body { max-width: 1200px; margin: 0 auto; padding: 16px; font: 15px/1.45 system-ui, sans-serif; }
+code { display: block; padding: 6px 8px; border-radius: 6px; background: #8882; font: 12px/1.4 Consolas, monospace;
+  user-select: all; overflow-wrap: anywhere; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 16px; margin-top: 16px; }
+article { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid #8886; border-radius: 10px; }
+article.rejected { border: 2px solid #d33; }
+.picture { aspect-ratio: {{.Aspect}}; width: 100%; object-fit: contain; background: #8882; }
+div.picture { display: flex; align-items: center; justify-content: center; }
+h2 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+.muted { opacity: .7; font-size: 13px; }
+.rejected .status { color: #d33; font-weight: 600; }
+p { margin: 0; }
+audio { width: 100%; height: 32px; }
+</style>
+</head>
+<body>
+<h1>{{.Title}}, глава {{.Chapter}}</h1>
+<p>Кадров: {{len .Shots}}, отклонено: {{.Rejected}}. Чтобы отклонить кадр, выполните команду под ним. Новые дубли всех отклонённых кадров делает команда ниже; добавьте к ней флаги, с которыми запускалась глава (<b>-style</b>, <b>-image</b>, <b>-tts</b> и другие).</p>
+<code>{{.Regen}}</code>
+<p class="muted">Обновить лист:</p>
+<code>{{.Refresh}}</code>
+<main class="grid">
+{{- range .Shots}}
+<article id="{{.ID}}"{{if .Rejected}} class="rejected"{{end}}>
+  {{if .Image}}<img class="picture" src="{{.Image}}" alt="Кадр {{.ID}}" loading="lazy">{{else}}<div class="picture">нет картинки</div>{{end}}
+  <h2>{{.ID}}</h2>
+  <p class="muted"><span class="status">{{.Status}}</span> · дубль {{.Take}} · {{.Tier}} · {{.DurationSec}} с · {{printf "$%.4f" .CostUSD}}{{if .Clip}} · <a href="{{.Clip}}">клип</a>{{end}}</p>
+  <p>{{.Action}}</p>
+  {{- range .Lines}}
+  <p><b>{{.Speaker}}:</b> {{.Text}}</p>
+  {{- if .Audio}}<audio src="{{.Audio}}" controls preload="none"></audio>{{end}}
+  {{- end}}
+  {{- if .RejectWith}}
+  <p class="muted">Отклонить:</p>
+  <code>{{.RejectWith}}</code>
+  {{- end}}
+</article>
+{{- end}}
+</main>
+</body>
+</html>

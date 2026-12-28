@@ -26,6 +26,10 @@
 // the ffmpeg on PATH from those stills and the voice-over
 // (docs/adr/0015-ffmpeg-assembler.md). Subtitles for the same line timings
 // are written next to it as <out>/<id>.srt (docs/adr/0016-chapter-srt.md).
+//
+// Running a saved chapter again continues its scenes. rm2v review shows the
+// shots, marks bad ones as rejected and makes new takes of them
+// (docs/adr/0012-review-loop.md).
 package main
 
 import (
@@ -35,6 +39,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/signal"
@@ -58,59 +63,115 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	err := dispatch(ctx, os.Args[1:], os.Stdout)
+	stop()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "rm2v:", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
-	in := flag.String("in", "", "path to a ranobe .txt file")
-	out := flag.String("out", "out", "output directory for assets and project files")
-	chapter := flag.Int("chapter", 1, "chapter index to render")
-	mode := flag.String("mode", string(domain.ModeDramatization), "recap | dramatization")
-	style := flag.String("style", "modern seinen anime, clean line art", "visual style prompt")
-	rights := flag.String("rights", "", "required: basis for adapting the source: own | licensed | public_domain")
-	aspect := flag.String("aspect", string(domain.AspectVertical), "frame format: 9:16 | 16:9 | 1:1")
-	maxUSD := flag.Float64("max-usd", 1, "spending limit for this run in USD; cache hits are free")
-	imageProvider := flag.String("image", "fake", "image generator: fake | comfyui")
-	var comfy comfyui.Config
-	flag.StringVar(&comfy.URL, "comfyui-url", "http://127.0.0.1:8188", "ComfyUI server for -image comfyui")
-	flag.StringVar(&comfy.Checkpoint, "comfyui-checkpoint", "", "checkpoint file in ComfyUI models/checkpoints; required for -image comfyui")
-	flag.StringVar(&comfy.WorkflowDir, "comfyui-workflows", "", "directory with charsheet.json, keyframe.json, keyframe_ref.json replacing the built-in workflows")
-	flag.DurationVar(&comfy.Timeout, "comfyui-timeout", 10*time.Minute, "longest wait for one picture, queue included")
-	targetSec := flag.Float64("target-sec", 60,
-		"intended video length of the chapter in seconds: given to the screenwriter, and a chapter that voices longer than it by over 10% is not drawn; 0 disables both")
-	acceptLength := flag.Bool("accept-length", false,
-		"render a chapter that voices more than 10% past -target-sec; the script and speech come from the cache")
-	llmProvider := flag.String("llm", "fake", "LLM for the story bible and scenes: fake | anthropic (key from $ANTHROPIC_API_KEY)")
-	llmModel := flag.String("llm-model", anthropic.DefaultModel, "Claude model for -llm anthropic")
-	voices := flag.String("voices", "", `voice cast file: {"narrator": "<voice>", "characters": {"<character id>": "<voice>"}}`)
-	var tf ttsFlags
-	flag.StringVar(&tf.provider, "tts", "fake", "speech provider: fake | qwen | elevenlabs (key from $ELEVENLABS_API_KEY)")
-	flag.StringVar(&tf.url, "tts-url", "http://127.0.0.1:8090", "qwen: address of the local TTS worker")
-	flag.StringVar(&tf.model, "tts-model", "", "model id; qwen: must be the model the worker loaded")
-	flag.Float64Var(&tf.usdPer1K, "tts-usd-per-1k-chars", 0,
-		"price per 1000 characters for the budget; qwen: your GPU cost (default 0); elevenlabs: required, what your plan bills, at least the list price")
-	flag.Parse()
+// dispatch runs a review command, or the chapter run for anything else.
+func dispatch(ctx context.Context, args []string, stdout io.Writer) error {
+	if len(args) > 0 && args[0] == "review" {
+		return review(ctx, args[1:], stdout)
+	}
+	return run(ctx, args, stdout)
+}
 
-	images, err := newImages(*imageProvider, comfy)
+// renderFlags are the settings of everything that renders shots: the chapter
+// run and review regen. They are not saved with the project.
+type renderFlags struct {
+	style         string
+	maxUSD        float64
+	imageProvider string
+	comfy         comfyui.Config
+	targetSec     float64
+	acceptLength  bool
+	tts           ttsFlags
+}
+
+func (f *renderFlags) register(fs *flag.FlagSet) {
+	fs.StringVar(&f.style, "style", "modern seinen anime, clean line art", "visual style prompt")
+	fs.Float64Var(&f.maxUSD, "max-usd", 1, "spending limit for this run in USD; cache hits are free")
+	fs.StringVar(&f.imageProvider, "image", "fake", "image generator: fake | comfyui")
+	fs.StringVar(&f.comfy.URL, "comfyui-url", "http://127.0.0.1:8188", "ComfyUI server for -image comfyui")
+	fs.StringVar(&f.comfy.Checkpoint, "comfyui-checkpoint", "", "checkpoint file in ComfyUI models/checkpoints; required for -image comfyui")
+	fs.StringVar(&f.comfy.WorkflowDir, "comfyui-workflows", "", "directory with charsheet.json, keyframe.json, keyframe_ref.json replacing the built-in workflows")
+	fs.DurationVar(&f.comfy.Timeout, "comfyui-timeout", 10*time.Minute, "longest wait for one picture, queue included")
+	fs.Float64Var(&f.targetSec, "target-sec", 60,
+		"intended video length of the chapter in seconds: given to the screenwriter, and a chapter that voices longer than it by over 10% is not drawn; 0 disables both")
+	fs.BoolVar(&f.acceptLength, "accept-length", false,
+		"render a chapter that voices more than 10% past -target-sec; the script and speech come from the cache")
+	fs.StringVar(&f.tts.provider, "tts", "fake", "speech provider: fake | qwen | elevenlabs (key from $ELEVENLABS_API_KEY)")
+	fs.StringVar(&f.tts.url, "tts-url", "http://127.0.0.1:8090", "qwen: address of the local TTS worker")
+	fs.StringVar(&f.tts.model, "tts-model", "", "model id; qwen: must be the model the worker loaded")
+	fs.Float64Var(&f.tts.usdPer1K, "tts-usd-per-1k-chars", 0,
+		"price per 1000 characters for the budget; qwen: your GPU cost (default 0); elevenlabs: required, what your plan bills, at least the list price")
+}
+
+// pipeline wires the chosen providers to store. The LLM steps are left
+// unset: only the chapter run has them. Phase 0 wiring: fake providers unless
+// a real one was chosen by flag.
+func (f *renderFlags) pipeline(store *fsstore.Store) (*app.Pipeline, error) {
+	images, err := newImages(f.imageProvider, f.comfy)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	assembler, err := ffmpeg.New()
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("video assembler: %w", err)
 	}
-	speech, err := tf.build()
+	speech, err := f.tts.build()
 	if err != nil {
-		return err
+		return nil, err
 	}
+	return &app.Pipeline{
+		Images:    images,
+		Video:     app.NewVideoRouter(fake.Video{}),
+		Speech:    speech,
+		Assembler: assembler,
+		Store:     store,
+		Repo:      store,
+		Style:     f.style,
+		MaxUSD:    f.maxUSD,
+		Runs:      store,
+		Clock:     sysclock.Clock{},
+
+		TargetSec:    f.targetSec,
+		AcceptLength: f.acceptLength,
+	}, nil
+}
+
+func run(ctx context.Context, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("rm2v", flag.ExitOnError)
+	fs.Usage = func() {
+		_, _ = fmt.Fprintf(fs.Output(), "Usage: rm2v -in <file.txt> -rights <basis> [flags]\n%s\nFlags of the chapter run:\n", reviewUsage)
+		fs.PrintDefaults()
+	}
+	in := fs.String("in", "", "path to a ranobe .txt file")
+	out := fs.String("out", "out", "output directory for assets and project files")
+	chapter := fs.Int("chapter", 1, "chapter index to render")
+	mode := fs.String("mode", string(domain.ModeDramatization), "recap | dramatization")
+	rights := fs.String("rights", "", "required: basis for adapting the source: own | licensed | public_domain")
+	aspect := fs.String("aspect", string(domain.AspectVertical), "frame format: 9:16 | 16:9 | 1:1")
+	llmProvider := fs.String("llm", "fake", "LLM for the story bible and scenes: fake | anthropic (key from $ANTHROPIC_API_KEY)")
+	llmModel := fs.String("llm-model", anthropic.DefaultModel, "Claude model for -llm anthropic")
+	voices := fs.String("voices", "", `voice cast file: {"narrator": "<voice>", "characters": {"<character id>": "<voice>"}}`)
+	var rf renderFlags
+	rf.register(fs)
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("parse flags: %w", err)
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q; the only command is review", fs.Arg(0))
+	}
+
 	cast, err := loadCast(*voices)
 	if err != nil {
 		return err
 	}
-
 	if *in == "" {
 		return fmt.Errorf("-in is required")
 	}
@@ -135,101 +196,139 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
-	analyzer, writer, err := llmSteps(*llmProvider, *llmModel)
+	p, err := rf.pipeline(store)
 	if err != nil {
 		return err
 	}
-	// Phase 0 wiring: fake providers unless a real one was chosen by flag.
-	p := &app.Pipeline{
-		Analyzer:  analyzer,
-		Writer:    writer,
-		Images:    images,
-		Video:     app.NewVideoRouter(fake.Video{}),
-		Speech:    speech,
-		Assembler: assembler,
-		Store:     store,
-		Repo:      store,
-		Style:     *style,
-		MaxUSD:    *maxUSD,
-		Runs:      store,
-		Clock:     sysclock.Clock{},
-
-		TargetSec:    *targetSec,
-		AcceptLength: *acceptLength,
+	p.Analyzer, p.Writer, err = llmSteps(*llmProvider, *llmModel)
+	if err != nil {
+		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-
+	continued := noteSavedScenes(ctx, store, proj.ID, *chapter)
 	res, err := p.RunChapter(ctx, proj, *chapter)
 	if err != nil {
-		if res.RunID != "" {
-			fmt.Fprintf(os.Stderr, "rm2v: run recorded in %s\n",
-				filepath.Join(*out, "projects", proj.ID, "runs", res.RunID+".json"))
-		}
-		if spent := res.Ledger.Total(); spent > 0 {
-			fmt.Fprintf(os.Stderr, "rm2v: spent $%.4f of the $%.4f limit before stopping\n", spent, *maxUSD)
-		}
-		if errors.Is(err, app.ErrBudgetExceeded) {
-			fmt.Fprintln(os.Stderr, "rm2v: paid assets are cached; rerun with a higher -max-usd to pay only for the rest")
-			var be *app.BudgetError
-			if errors.As(err, &be) {
-				// Estimates are worst cases: for an LLM step every retry at
-				// full max_tokens, about $1-2 per step on claude-opus-5-5.
-				fmt.Fprintf(os.Stderr, "rm2v: step %s alone may cost up to $%.2f (worst case, the bill is usually far lower); -max-usd %.2f or more lets it run\n",
-					be.Step, be.EstimateUSD, math.Ceil((be.SpentUSD+be.EstimateUSD)*100)/100)
-			}
-		}
-		if errors.Is(err, domain.ErrOverTarget) {
-			fmt.Fprintf(os.Stderr, "rm2v: the voiced chapter runs %.1fs against a target of %.0fs; nothing was drawn"+
-				"\nrm2v: to render it as it is, rerun with the same flags plus -accept-length: the script and speech come from the cache"+
-				"\nrm2v: changing -target-sec asks the screenwriter for a new script, which is paid again\n",
-				res.Runtime.TotalSec, res.Runtime.TargetSec)
-		}
-		if errors.Is(err, domain.ErrRightsRequired) {
-			fmt.Fprintln(os.Stderr, "rm2v: pass -rights own | licensed | public_domain; nothing was sent to providers")
-		}
-		if errors.Is(err, ports.ErrContentPolicy) {
-			fmt.Fprintln(os.Stderr, "rm2v: the provider declined the content; retrying the same input will not help")
-		}
+		explainStop(*out, proj.ID, res, rf.maxUSD, continued, err)
 		return fmt.Errorf("run chapter %d: %w", *chapter, err)
 	}
 
-	videoPath, err := writeVideo(ctx, store, *out, proj.ID, res.VideoKey)
+	videoPath, srtPath, err := writeChapter(ctx, store, *out, res)
 	if err != nil {
 		return err
 	}
-	srtPath, err := writeSubtitles(*out, proj.ID, domain.ChapterSRT(res.Scenes))
+	return writeJSON(stdout, chapterSummary(res, *chapter, rf.maxUSD, videoPath, srtPath, *llmProvider, continued))
+}
+
+// noteSavedScenes tells the user that the chapter is continued rather than
+// planned, since -llm and the text no longer matter then, and reports whether
+// it is. Unreadable scenes are left for the run itself to refuse.
+func noteSavedScenes(ctx context.Context, store *fsstore.Store, projectID string, chapter int) bool {
+	scenes, err := store.LoadScenes(ctx, projectID, chapter)
 	if err != nil {
-		return err
+		return false
 	}
-	llmFirstTry, llmCalls := res.Ledger.FirstTry(app.StepBible, app.StepScenes)
-	summary := map[string]any{
+	path, err := store.ScenesPath(projectID, chapter)
+	if err != nil {
+		return false
+	}
+	fmt.Fprintf(os.Stderr, "rm2v: continuing the saved scenes of chapter %d; no LLM step runs. To plan it anew, delete %s"+
+		"\nrm2v: if no other chapter is saved, delete project.json next to it too: it holds the Story Bible, which a new plan can extend but not drop characters from."+
+		" If others are saved, keep it: they cannot be continued without it\n", chapter, path)
+	if n := countRejected(scenes); n > 0 {
+		fmt.Fprintf(os.Stderr, "rm2v: %d rejected shots keep their old take; rm2v review regen makes the new ones\n", n)
+	}
+	return true
+}
+
+// explainStop prints what a stopped run spent and how to go on.
+func explainStop(out, projectID string, res app.Result, maxUSD float64, continued bool, err error) {
+	if res.RunID != "" {
+		fmt.Fprintf(os.Stderr, "rm2v: run recorded in %s\n",
+			filepath.Join(out, "projects", projectID, "runs", res.RunID+".json"))
+	}
+	if spent := res.Ledger.Total(); spent > 0 {
+		fmt.Fprintf(os.Stderr, "rm2v: spent $%.4f of the $%.4f limit before stopping\n", spent, maxUSD)
+	}
+	if errors.Is(err, app.ErrBudgetExceeded) {
+		fmt.Fprintln(os.Stderr, "rm2v: paid assets are cached; rerun with a higher -max-usd to pay only for the rest")
+		var be *app.BudgetError
+		if errors.As(err, &be) {
+			// Estimates are worst cases: for an LLM step every retry at
+			// full max_tokens, about $1-2 per step on claude-opus-5-5.
+			fmt.Fprintf(os.Stderr, "rm2v: step %s alone may cost up to $%.2f (worst case, the bill is usually far lower); -max-usd %.2f or more lets it run\n",
+				be.Step, be.EstimateUSD, math.Ceil((be.SpentUSD+be.EstimateUSD)*100)/100)
+		}
+	}
+	if errors.Is(err, domain.ErrOverTarget) {
+		fmt.Fprintf(os.Stderr, "rm2v: the voiced chapter runs %.1fs against a target of %.0fs; nothing was drawn"+
+			"\nrm2v: to render it as it is, rerun with the same flags plus -accept-length: the script and speech come from the cache\n",
+			res.Runtime.TotalSec, res.Runtime.TargetSec)
+		if !continued {
+			fmt.Fprintln(os.Stderr, "rm2v: changing -target-sec asks the screenwriter for a new script, which is paid again")
+		}
+	}
+	if errors.Is(err, domain.ErrRightsRequired) {
+		fmt.Fprintln(os.Stderr, "rm2v: give the chapter run -rights own | licensed | public_domain; nothing was sent to providers")
+	}
+	if errors.Is(err, ports.ErrContentPolicy) {
+		fmt.Fprintln(os.Stderr, "rm2v: the provider declined the content; retrying the same input will not help")
+	}
+}
+
+// runSummary is what the chapter run and review regen both report.
+func runSummary(res app.Result, chapter int, maxUSD float64, video, subtitles string) map[string]any {
+	return map[string]any{
 		"project":    res.Project.ID,
 		"run":        res.RunID,
-		"chapter":    *chapter,
-		"characters": len(res.Project.Bible.Characters),
-		"scenes":     len(res.Scenes),
+		"chapter":    chapter,
 		"spent_usd":  res.Ledger.Total(),
 		"total_sec":  res.Runtime.TotalSec,
 		"target_sec": res.Runtime.TargetSec,
-		"limit_usd":  *maxUSD,
+		"limit_usd":  maxUSD,
 		"cache_hits": res.Ledger.CacheHits(),
 		"steps":      len(res.Ledger.Entries),
-		"video":      videoPath,
-		"subtitles":  srtPath,
-		"llm":        *llmProvider,
-		// LLM calls made in this run and how many were accepted on the
-		// first attempt (phase 0 criterion; the ledger has every attempt).
-		"llm_calls":     llmCalls,
-		"llm_first_try": llmFirstTry,
+		"video":      video,
+		"subtitles":  subtitles,
 	}
-	enc := json.NewEncoder(os.Stdout)
+}
+
+// chapterSummary is what the chapter run reports. continued means the scenes
+// were saved by an earlier run, so llm, the provider chosen by flag, was not
+// called and did not write them.
+func chapterSummary(res app.Result, chapter int, maxUSD float64, video, subtitles, llm string, continued bool) map[string]any {
+	llmFirstTry, llmCalls := res.Ledger.FirstTry(app.StepBible, app.StepScenes)
+	summary := runSummary(res, chapter, maxUSD, video, subtitles)
+	summary["characters"] = len(res.Project.Bible.Characters)
+	summary["scenes"] = len(res.Scenes)
+	summary["llm"] = llm
+	summary["continued"] = continued
+	// LLM calls made in this run and how many were accepted on the
+	// first attempt (phase 0 criterion; the ledger has every attempt).
+	summary["llm_calls"] = llmCalls
+	summary["llm_first_try"] = llmFirstTry
+	return summary
+}
+
+func writeJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(summary); err != nil {
+	if err := enc.Encode(v); err != nil {
 		return fmt.Errorf("write summary: %w", err)
 	}
 	return nil
+}
+
+// writeChapter puts the finished chapter, mp4 and srt, into dir.
+func writeChapter(ctx context.Context, store ports.AssetStore, dir string, res app.Result) (video, subtitles string, err error) {
+	video, err = writeVideo(ctx, store, dir, res.Project.ID, res.VideoKey)
+	if err != nil {
+		return "", "", err
+	}
+	subtitles, err = writeSubtitles(dir, res.Project.ID, domain.ChapterSRT(res.Scenes))
+	if err != nil {
+		return "", "", err
+	}
+	return video, subtitles, nil
 }
 
 // writeVideo copies the assembled mp4 out of the store to <dir>/<project>.mp4,

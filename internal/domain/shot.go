@@ -195,12 +195,34 @@ func (s Shot) Rendered() bool {
 	return false
 }
 
+// Reviewed reports whether a reviewer has decided on the shot. A run leaves
+// such a shot exactly as it is: an approval is final, and a rejected shot
+// waits for its retake (docs/adr/0012-review-loop.md).
+func (s Shot) Reviewed() bool {
+	return s.Status == ShotApproved || s.Status == ShotRejected
+}
+
+// Replay takes a saved shot nobody has reviewed back to planned at the same
+// take, so a continued run walks it through its steps again. With unchanged
+// inputs every step is a cache hit and the shot ends where it was; a recast
+// voice or a new style redoes just what it affects. It is not a retake: Take
+// stays. A reviewed shot is not replayed.
+func (s *Shot) Replay() error {
+	if s.Reviewed() {
+		return invalidf("shot %s is %s and is not replayed", s.ID, s.Status)
+	}
+	s.dropGenerated()
+	s.Status = ShotPlanned
+	return nil
+}
+
 func (s *Shot) move(to ShotStatus) error {
 	if !s.canMove(to) {
 		return invalidf("shot %s (%s): transition %s -> %s is not allowed", s.ID, s.Tier, s.Status, to)
 	}
 	if s.Status == ShotRejected && to == ShotPlanned {
-		s.startRetake()
+		s.Take++
+		s.dropGenerated()
 	}
 	s.Status = to
 	return nil
@@ -223,11 +245,9 @@ func (s Shot) canMove(to ShotStatus) bool {
 	return true
 }
 
-// startRetake bumps the take and drops generated assets and line timings.
-// Source panels and reference images are inputs, not outputs, so they are
-// kept.
-func (s *Shot) startRetake() {
-	s.Take++
+// dropGenerated drops generated assets and line timings. Source panels and
+// reference images are inputs, not outputs, so they are kept.
+func (s *Shot) dropGenerated() {
 	s.Dialogue = slices.Clone(s.Dialogue)
 	for i := range s.Dialogue {
 		s.Dialogue[i].AudioKey, s.Dialogue[i].StartSec, s.Dialogue[i].DurationSec = "", 0, 0
@@ -315,6 +335,26 @@ func (s Shot) MarshalJSON() ([]byte, error) {
 		return nil, fmt.Errorf("marshal shot %s: %w", s.ID, err)
 	}
 	return b, nil
+}
+
+// ValidateSaved checks scenes read back from storage: a valid plan whose
+// shots are in known states. A damaged file must stop the run instead of
+// being rendered or overwritten.
+func ValidateSaved(scenes []Scene, b StoryBible) error {
+	if err := ValidatePlan(scenes, b); err != nil {
+		return err
+	}
+	for _, sc := range scenes {
+		for _, s := range sc.Shots {
+			if _, ok := allowed[s.Status]; !ok {
+				return invalidf("shot %s: unknown status %q", s.ID, s.Status)
+			}
+			if s.Take < 0 {
+				return invalidf("shot %s: negative take %d", s.ID, s.Take)
+			}
+		}
+	}
+	return nil
 }
 
 // ValidatePlan checks a chapter's shot list: at least one scene, every

@@ -183,13 +183,22 @@ func TestKeyframeCacheKeyDependsOnReferences(t *testing.T) {
 			if err := p.Store.Put(ctx, userRef, []byte("aki v1"), "image/png"); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := p.RunChapter(ctx, withBible(tc.first), 1); err != nil {
+			first, err := p.RunChapter(ctx, withBible(tc.first), 1)
+			if err != nil {
 				t.Fatal(err)
 			}
 			if tc.before != nil {
 				tc.before(t, p)
 			}
-			res, err := newPipeline(t, root).RunChapter(ctx, withBible(tc.second), 1)
+			// The user edits Аки in the bible the first run saved.
+			proj := project()
+			proj.Bible = first.Project.Bible
+			proj.Bible.Characters = append([]domain.Character(nil), proj.Bible.Characters...)
+			proj.Bible.Characters[0].Appearance = tc.second.Appearance
+			if len(tc.second.RefImages) > 0 {
+				proj.Bible.Characters[0].RefImages = tc.second.RefImages
+			}
+			res, err := newPipeline(t, root).RunChapter(ctx, proj, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -470,7 +479,7 @@ func TestRedrawnSheetsKeepNextChapterLLMCached(t *testing.T) {
 	first := run("modern seinen anime", 1, domain.StoryBible{})
 	run("modern seinen anime", 2, first.Project.Bible)
 
-	restyled := run("watercolor shoujo", 1, domain.StoryBible{})
+	restyled := run("watercolor shoujo", 1, first.Project.Bible)
 	if reflect.DeepEqual(restyled.Project.Bible, first.Project.Bible) {
 		t.Fatal("a new style must redraw the sheets")
 	}
@@ -478,6 +487,7 @@ func TestRedrawnSheetsKeepNextChapterLLMCached(t *testing.T) {
 		t.Fatal("the restyled bible must differ in reference images only")
 	}
 
+	forgetSaved(t, root) // chapter 2 is planned again instead of continued
 	res := run("watercolor shoujo", 2, restyled.Project.Bible)
 	for _, step := range []string{app.StepBible, app.StepScenes} {
 		got := entries(res.Ledger, step)

@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"rm2video/internal/domain"
+	"rm2video/internal/ports"
 )
 
 // Store keeps assets under <root>/assets and projects under <root>/projects.
@@ -30,7 +31,9 @@ func New(root string) (*Store, error) {
 	return &Store{root: root}, nil
 }
 
-func (s *Store) assetPath(key string) (string, error) {
+// AssetPath is the file that holds the asset under key. The app reads assets
+// through AssetStore; the CLI links the review sheet to these files.
+func (s *Store) AssetPath(key string) (string, error) {
 	if key == "" || strings.Contains(key, "..") || filepath.IsAbs(key) {
 		return "", fmt.Errorf("invalid asset key %q", key)
 	}
@@ -38,7 +41,7 @@ func (s *Store) assetPath(key string) (string, error) {
 }
 
 func (s *Store) Exists(_ context.Context, key string) (bool, error) {
-	p, err := s.assetPath(key)
+	p, err := s.AssetPath(key)
 	if err != nil {
 		return false, err
 	}
@@ -50,7 +53,7 @@ func (s *Store) Exists(_ context.Context, key string) (bool, error) {
 }
 
 func (s *Store) Get(_ context.Context, key string) ([]byte, error) {
-	p, err := s.assetPath(key)
+	p, err := s.AssetPath(key)
 	if err != nil {
 		return nil, err
 	}
@@ -58,20 +61,87 @@ func (s *Store) Get(_ context.Context, key string) ([]byte, error) {
 }
 
 func (s *Store) Put(_ context.Context, key string, data []byte, _ string) error {
-	p, err := s.assetPath(key)
+	p, err := s.AssetPath(key)
 	if err != nil {
 		return err
 	}
 	return writeAtomic(p, data)
 }
 
+// ProjectDir is the directory of one project. The id becomes a single path
+// element, so it cannot point outside the store root.
+func (s *Store) ProjectDir(projectID string) (string, error) {
+	if projectID == "." || !filepath.IsLocal(projectID) || strings.ContainsAny(projectID, `/\`) {
+		return "", fmt.Errorf("invalid project id %q", projectID)
+	}
+	return filepath.Join(s.root, "projects", projectID), nil
+}
+
+// ScenesPath is the file that holds the saved scenes of one chapter.
+func (s *Store) ScenesPath(projectID string, chapterIndex int) (string, error) {
+	dir, err := s.ProjectDir(projectID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, fmt.Sprintf("chapter-%03d.scenes.json", chapterIndex)), nil
+}
+
 func (s *Store) SaveProject(_ context.Context, p domain.Project) error {
-	return s.writeJSON(filepath.Join(s.root, "projects", p.ID, "project.json"), p)
+	dir, err := s.ProjectDir(p.ID)
+	if err != nil {
+		return err
+	}
+	return s.writeJSON(filepath.Join(dir, "project.json"), p)
+}
+
+// LoadProject reads what SaveProject wrote. A project that was never saved
+// is ports.ErrNotFound.
+func (s *Store) LoadProject(_ context.Context, projectID string) (domain.Project, error) {
+	dir, err := s.ProjectDir(projectID)
+	if err != nil {
+		return domain.Project{}, err
+	}
+	var p domain.Project
+	if err := readJSON(filepath.Join(dir, "project.json"), &p); err != nil {
+		return domain.Project{}, err
+	}
+	return p, nil
 }
 
 func (s *Store) SaveScenes(_ context.Context, projectID string, chapterIndex int, scenes []domain.Scene) error {
-	name := fmt.Sprintf("chapter-%03d.scenes.json", chapterIndex)
-	return s.writeJSON(filepath.Join(s.root, "projects", projectID, name), scenes)
+	path, err := s.ScenesPath(projectID, chapterIndex)
+	if err != nil {
+		return err
+	}
+	return s.writeJSON(path, scenes)
+}
+
+// LoadScenes reads what SaveScenes wrote. A chapter that was never saved is
+// ports.ErrNotFound.
+func (s *Store) LoadScenes(_ context.Context, projectID string, chapterIndex int) ([]domain.Scene, error) {
+	path, err := s.ScenesPath(projectID, chapterIndex)
+	if err != nil {
+		return nil, err
+	}
+	var scenes []domain.Scene
+	if err := readJSON(path, &scenes); err != nil {
+		return nil, err
+	}
+	return scenes, nil
+}
+
+func readJSON(path string, v any) error {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: %s", ports.ErrNotFound, path)
+	}
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(b, v); err != nil {
+		return fmt.Errorf("decode %s: %w", path, err)
+	}
+	return nil
 }
 
 func (s *Store) writeJSON(path string, v any) error {
