@@ -13,6 +13,7 @@ from rm2v_ml.manga_page import (
     PageStyle,
     PanelSpec,
     Rect,
+    Side,
     font_loader,
     layout_panels,
     load_spec,
@@ -35,6 +36,10 @@ def contains(outer: Rect, inner: Rect) -> bool:
         outer.left <= inner.left < inner.right <= outer.right
         and outer.top <= inner.top < inner.bottom <= outer.bottom
     )
+
+
+def is_black(page: Image.Image, x: int, y: int) -> bool:
+    return page.getpixel((x, y)) == (0, 0, 0)
 
 
 def make_image(path: Path, size: tuple[int, int] = (40, 30), color: str = "red") -> Path:
@@ -103,6 +108,62 @@ def test_overlays_stay_inside_panel_without_overlap(count: int) -> None:
         # Bubbles alternate sides, starting opposite the captions.
         on_right = [o.rect.left - box.left > box.right - o.rect.right for o in overlays[2:]]
         assert on_right == [True, False, True, False]
+
+
+@pytest.mark.parametrize("narration", [(), ("Ночь.",)])
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_side_places_bubble_and_leans_tail_to_the_middle(
+    tmp_path: Path, side: Side, narration: tuple[str, ...]
+) -> None:
+    lines = (Dialogue("Кто здесь?", side=side), Dialogue("Я.", side=side))
+    panel = PanelSpec(make_image(tmp_path / "p.png"), narration, lines)
+    box = layout_panels(1, STYLE)[0]
+    page = render_page(PageSpec((panel,)), STYLE, font_loader())
+    area = box.inset(STYLE.border + STYLE.gutter // 2)
+    for bubble in place_overlays(panel, box, STYLE, font_loader())[len(narration) :]:
+        rect = bubble.rect
+        if side == "left":
+            assert rect.left == area.left and bubble.tail_shift > 0
+        else:
+            assert rect.right == area.right and bubble.tail_shift < 0
+        # The lowest black pixels are the tip: it is drawn on the same side.
+        tail = range(rect.bottom - 1, bubble.body.bottom - 1, -1)
+        rows = ([x for x in range(rect.left, rect.right) if is_black(page, x, y)] for y in tail)
+        tip = next(row for row in rows if row)
+        middle = (rect.left + rect.right) / 2
+        assert all((x > middle) == (side == "left") for x in tip)
+
+
+def test_explicit_side_does_not_move_other_bubbles() -> None:
+    box = layout_panels(1, STYLE)[0]
+    texts = ("Раз.", "Два.", "Три.", "Четыре.")
+    auto = PanelSpec(Path("p"), (), tuple(Dialogue(t) for t in texts))
+    # The second bubble is on the right by default.
+    mixed = PanelSpec(
+        Path("p"), (), tuple(Dialogue(t, side="left" if t == "Два." else None) for t in texts)
+    )
+    before = place_overlays(auto, box, STYLE, font_loader())
+    after = place_overlays(mixed, box, STYLE, font_loader())
+    assert [a == b for a, b in zip(before, after, strict=True)] == [True, False, True, True]
+
+
+def test_side_is_read_from_the_spec(tmp_path: Path) -> None:
+    make_image(tmp_path / "p.png")
+    dialogue = [{"text": "А", "side": "left"}, {"text": "Б", "side": "right"}, {"text": "В"}]
+    pages = load_spec(write_spec(tmp_path, [{"image": "p.png", "dialogue": dialogue}]))
+    assert [line.side for line in pages[0].panels[0].dialogue] == ["left", "right", None]
+
+
+@pytest.mark.parametrize("side", ["center", "Left", "", None, 1, True, ["left"], {}])
+def test_bad_side_is_rejected(tmp_path: Path, side: object) -> None:
+    make_image(tmp_path / "p.png")
+    panels: list[dict[str, object]] = [
+        {"image": "p.png"},
+        {"image": "p.png", "dialogue": [{"text": "А", "side": side}]},
+    ]
+    where = r"pages\[0\]\.panels\[1\]\.dialogue\[0\]\.side: "
+    with pytest.raises(MangaPageError, match=where):
+        load_spec(write_spec(tmp_path, panels))
 
 
 def test_font_shrinks_for_long_text() -> None:

@@ -5,12 +5,17 @@ The input is a JSON file, image paths are relative to it (or to --images-dir):
     {"pages": [{"panels": [{
         "image": "panel-1.png",
         "narration": ["..."],
-        "dialogue": [{"speaker": "...", "text": "..."}]
+        "dialogue": [{"speaker": "...", "text": "...", "side": "left"}]
     }]}]}
 
 A page holds 1 to 4 panels, given in reading order: top to bottom and LEFT TO
 RIGHT inside a row. This differs from Japanese manga (see reading_order.py),
 because the text is Russian or English. Speaker names are not printed.
+
+"side" is optional: "left" or "right" puts the bubble on that side of the
+panel, with the tail leaning towards the panel's middle. Without it bubbles
+alternate sides by their position in the list; a "side" on one bubble does not
+move the others.
 
 Run: python -m rm2v_ml.manga_page --spec pages.json --out DIR
 """
@@ -26,6 +31,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
+from typing import Literal
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
@@ -58,6 +64,7 @@ TEXT_HEIGHT_BUDGETS = (0.5, 1.0)
 
 Font = ImageFont.FreeTypeFont | ImageFont.ImageFont
 FontLoader = Callable[[int], Font]
+Side = Literal["left", "right"]
 
 
 class MangaPageError(Exception):
@@ -89,6 +96,7 @@ class Rect:
 class Dialogue:
     text: str
     speaker: str = ""
+    side: Side | None = None  # None: placed automatically
 
 
 @dataclass(frozen=True)
@@ -175,6 +183,17 @@ def _string(value: object, where: str) -> str:
     return unicodedata.normalize("NFC", value).strip()
 
 
+def _parse_side(line: dict[str, object], where: str) -> Side | None:
+    if "side" not in line:
+        return None
+    value = line["side"]
+    if value == "left":
+        return "left"
+    if value == "right":
+        return "right"
+    raise MangaPageError(f'{where}: expected "left" or "right", got {value!r}')
+
+
 def _parse_panel(value: object, images_dir: Path, where: str) -> PanelSpec:
     raw = _object(value, where)
     name = raw.get("image")
@@ -193,7 +212,8 @@ def _parse_panel(value: object, images_dir: Path, where: str) -> PanelSpec:
         at = f"{where}.dialogue[{i}]"
         line = _object(item, at)
         text = _string(line.get("text"), f"{at}.text")
-        dialogue.append(Dialogue(text, _string(line.get("speaker", ""), f"{at}.speaker")))
+        speaker = _string(line.get("speaker", ""), f"{at}.speaker")
+        dialogue.append(Dialogue(text, speaker, _parse_side(line, f"{at}.side")))
     return PanelSpec(
         image,
         tuple(text for text in narration if text),
@@ -342,19 +362,20 @@ def _stack_overlays(panel: PanelSpec, area: Rect, load: FontLoader, size: int) -
     """Stack all text of the panel from the top of area, ignoring its bottom.
 
     One item per level, so nothing can overlap: captions on the left, then
-    bubbles alternating sides, starting opposite the captions.
+    bubbles alternating sides, starting opposite the captions. A bubble with an
+    explicit side goes there and still counts as one step of the alternation.
     """
     font = load(size)
     line_height = _line_height(font)
     pad_x, pad_y = _padding(size)
     gap = max(2, size // 3)
-    items = [(text, False) for text in panel.narration]
-    items += [(line.text, True) for line in panel.dialogue]
+    items: list[tuple[str, bool, Side | None]] = [(text, False, None) for text in panel.narration]
+    items += [(line.text, True, line.side) for line in panel.dialogue]
 
     overlays: list[Overlay] = []
     top = area.top
-    on_right = bool(panel.narration)
-    for text, is_bubble in items:
+    auto_right = bool(panel.narration)
+    for text, is_bubble, side in items:
         share = BUBBLE_WIDTH if is_bubble else CAPTION_WIDTH
         lines = wrap_text(text, font, int(area.width * share) - 2 * pad_x)
         text_width = math.ceil(max(font.getlength(line) for line in lines))
@@ -363,11 +384,12 @@ def _stack_overlays(panel: PanelSpec, area: Rect, load: FontLoader, size: int) -
         tail = round(size * 0.7) if is_bubble else 0
         height = len(lines) * line_height + 2 * pad_y + tail
 
+        on_right = auto_right if side is None else side == "right"
         left = area.right - width if is_bubble and on_right else area.left
         shift = 0
         if is_bubble:
             shift = round(size * 0.5) * (-1 if on_right else 1)  # towards the panel's middle
-            on_right = not on_right
+            auto_right = not auto_right
         overlays.append(
             Overlay(
                 Rect(left, top, left + width, top + height),
