@@ -51,15 +51,33 @@ func openBibleFiles(path, outDir string, files bibleFiles) (*sharedBible, error)
 	if err != nil {
 		return nil, err
 	}
+	logPath, err := bibleLogPath(path, outDir)
+	if err != nil {
+		return nil, err
+	}
+	b := &sharedBible{path: path, logPath: logPath, loaded: loaded, lockWait: defaultLockWait, files: files}
+	b.loadedLog, err = b.log() // a damaged one must not wait for the end of a paid run
+	return b, err
+}
+
+// bibleLogPath is where outDir keeps the log of the bible at path.
+func bibleLogPath(path, outDir string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return nil, fmt.Errorf("-bible %s: %w", path, err)
+		return "", fmt.Errorf("-bible %s: %w", path, err)
 	}
 	h := sha256.Sum256([]byte(abs))
 	name := strings.TrimSuffix(filepath.Base(abs), filepath.Ext(abs)) + "-" + hex.EncodeToString(h[:6]) + ".json"
-	b := &sharedBible{path: path, logPath: filepath.Join(outDir, "bibles", name), loaded: loaded, lockWait: defaultLockWait, files: files}
-	b.loadedLog, err = b.log() // a damaged one must not wait for the end of a paid run
-	return b, err
+	return filepath.Join(outDir, "bibles", name), nil
+}
+
+// readCanonLog reads the log of the bible at path without opening the bible.
+func readCanonLog(path, outDir string, files bibleFiles) (domain.CanonLog, error) {
+	logPath, err := bibleLogPath(path, outDir)
+	if err != nil {
+		return domain.CanonLog{}, err
+	}
+	return (&sharedBible{path: path, logPath: logPath, files: files}).log()
 }
 
 // begin tells which chapter is drawn and finds what the log knows about it.

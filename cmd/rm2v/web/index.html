@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Manga Studio — RM2Video</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script defer src="/assets/app.js"></script>
+</head>
+<body>
+  <aside class="sidebar" aria-label="Проекты и главы">
+    <header class="brand">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      <h1>Manga Studio</h1>
+    </header>
+
+    <section class="side-section" aria-labelledby="projects-title">
+      <div class="side-head">
+        <h2 id="projects-title">Проекты</h2>
+        <button type="button" class="quiet" id="refresh">Обновить</button>
+      </div>
+      <ul class="nav-list" id="projects"></ul>
+      <details class="side-form" id="project-details">
+        <summary>Новый проект</summary>
+        <form id="project-form" novalidate>
+          <label>Название
+            <input name="title" maxlength="200" autocomplete="off">
+          </label>
+          <label>ID <span class="optional">необязательно</span>
+            <input name="id" maxlength="64" autocomplete="off" spellcheck="false" placeholder="a-z, 0-9, дефис">
+          </label>
+          <label>Права на исходник
+            <select name="rights">
+              <option value="" selected>— выберите основание прав —</option>
+              <option value="own">Моё произведение (own)</option>
+              <option value="licensed">Есть лицензия (licensed)</option>
+              <option value="public_domain">Общественное достояние (public_domain)</option>
+            </select>
+          </label>
+          <p class="form-error" role="alert" hidden></p>
+          <button type="submit" class="primary">Создать проект</button>
+        </form>
+      </details>
+    </section>
+
+    <section class="side-section" id="chapters-section" aria-labelledby="chapters-title" hidden>
+      <div class="side-head"><h2 id="chapters-title">Главы</h2></div>
+      <ul class="nav-list" id="chapters"></ul>
+      <details class="side-form" id="chapter-details">
+        <summary>Загрузить главу</summary>
+        <form id="chapter-form" novalidate>
+          <label>Файл .txt, .docx или .epub
+            <input type="file" name="file" accept=".txt,.docx,.epub">
+          </label>
+          <label>Заголовок <span class="optional">необязательно</span>
+            <input name="title" maxlength="200" autocomplete="off" placeholder="Возьмём из текста">
+          </label>
+          <label>Номер главы в файле <span class="optional">необязательно</span>
+            <input type="number" name="chapter" min="0" step="1" placeholder="1">
+          </label>
+          <label>Права на этот файл
+            <select name="rights">
+              <option value="" selected>— выберите основание прав —</option>
+              <option value="own">Моё произведение (own)</option>
+              <option value="licensed">Есть лицензия (licensed)</option>
+              <option value="public_domain">Общественное достояние (public_domain)</option>
+            </select>
+          </label>
+          <p class="form-error" role="alert" hidden></p>
+          <button type="submit" class="primary">Загрузить главу</button>
+        </form>
+      </details>
+    </section>
+  </aside>
+
+  <main id="main">
+    <div class="notice" id="notice" role="alert" hidden>
+      <p id="notice-text"></p>
+      <button type="button" class="quiet" id="notice-close">Закрыть</button>
+    </div>
+
+    <section class="empty" id="welcome">
+      <h2 id="welcome-title">Выберите проект</h2>
+      <p id="welcome-text">Откройте проект слева или создайте новый, затем загрузите главу.</p>
+    </section>
+
+    <div id="workspace" hidden>
+      <header class="work-head">
+        <div>
+          <p class="crumb" id="crumb"></p>
+          <h2 id="work-title"></h2>
+        </div>
+        <span class="badge" id="work-status" hidden></span>
+      </header>
+
+      <section class="job" id="job" aria-live="polite" aria-label="Текущая джоба" hidden></section>
+
+      <details class="generate" id="generate-details">
+        <summary>Генерация главы</summary>
+        <form id="generate-form" novalidate>
+          <div class="fields">
+            <label>Стиль манги
+              <select name="manga_style">
+                <option value="bw_manga">Ч/Б манга (скринтон)</option>
+                <option value="color_webtoon">Цветной вебтун</option>
+              </select>
+            </label>
+            <label>Направление чтения
+              <select name="reading_dir">
+                <option value="ltr">Слева направо (ltr)</option>
+                <option value="rtl">Справа налево (rtl)</option>
+              </select>
+            </label>
+            <label>Раскладка просмотра
+              <select name="layout" id="layout-select">
+                <option value="grid">Сетка страниц (grid)</option>
+                <option value="webtoon">Вертикальная лента (webtoon)</option>
+              </select>
+            </label>
+            <label>Бюджет, $
+              <input type="number" name="max_usd" min="0" step="any" value="1">
+            </label>
+            <label class="wide">Доп. стиль <span class="optional">необязательно</span>
+              <input name="style" maxlength="500" autocomplete="off" placeholder="Например: мягкий свет, тонкая линия">
+            </label>
+          </div>
+          <label class="check"><input type="checkbox" name="illustrations" checked> Использовать иллюстрации из файла как референсы</label>
+          <label class="check"><input type="checkbox" name="discard_edits"> Отбросить ручные правки панелей</label>
+          <p class="hint" id="generate-hint" hidden></p>
+          <p class="form-error" role="alert" hidden></p>
+          <button type="submit" class="primary" data-job-action>Сгенерировать</button>
+        </form>
+      </details>
+
+      <div class="tabs" role="tablist" aria-label="Разделы">
+        <button type="button" role="tab" id="tab-reader" aria-controls="panel-reader" data-tab="reader">Ридер</button>
+        <button type="button" role="tab" id="tab-editor" aria-controls="panel-editor" data-tab="editor">Редактор панелей</button>
+        <button type="button" role="tab" id="tab-bible" aria-controls="panel-bible" data-tab="bible">CharacterBible</button>
+        <button type="button" role="tab" id="tab-jobs" aria-controls="panel-jobs" data-tab="jobs">Джобы</button>
+      </div>
+
+      <section role="tabpanel" id="panel-reader" aria-labelledby="tab-reader" hidden>
+        <div class="toolbar">
+          <div class="segmented" role="group" aria-label="Режим ридера">
+            <button type="button" data-layout="grid">Сетка</button>
+            <button type="button" data-layout="webtoon">Вебтун</button>
+          </div>
+          <a class="button" id="cbz" download hidden>Скачать CBZ</a>
+        </div>
+        <div id="reader"></div>
+      </section>
+
+      <section role="tabpanel" id="panel-editor" aria-labelledby="tab-editor" hidden>
+        <div class="toolbar" id="editor-toolbar">
+          <label class="inline">Бюджет одной операции, $
+            <input type="number" id="edit-budget" min="0" step="any" value="1">
+          </label>
+        </div>
+        <div id="editor"></div>
+      </section>
+
+      <section role="tabpanel" id="panel-bible" aria-labelledby="tab-bible" hidden>
+        <div id="bible"></div>
+      </section>
+
+      <section role="tabpanel" id="panel-jobs" aria-labelledby="tab-jobs" hidden>
+        <div class="toolbar">
+          <label class="inline">Показать
+            <select id="jobs-scope">
+              <option value="chapter">джобы главы</option>
+              <option value="project">джобы проекта</option>
+            </select>
+          </label>
+        </div>
+        <div id="jobs"></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

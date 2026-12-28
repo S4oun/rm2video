@@ -80,12 +80,14 @@ go run ./cmd/rm2v manga edit-balloon -project demo -panel 2 -balloon 1 -text "Т
 
 `-panel` — id панели из `review.html` или её номер в главе с 1. Повторите флаги картинок, стиля и вёрстки исходного запуска (`-image`, `-comfyui-*`, `-style`, `-composer`, `-layout`, `-page-style`): остальная глава берётся из кэша, а если ключи не совпали, команда остановится до платных вызовов. Раскадровщик не вызывается. Новый запуск `rm2v manga` по той же главе стёр бы такие правки, поэтому без `-discard-edits` он останавливается.
 
-### HTTP API
+### Веб-студия и HTTP API
 
 ```bash
 go run ./cmd/rm2v serve                                          # http://127.0.0.1:8080, фейки, $0
 go run ./cmd/rm2v serve -cors-origin http://localhost:3000 -log-level info
 ```
+
+Откройте напечатанный адрес в браузере: на `/` работает Manga Studio. В ней можно создать проект и загрузить главу (права нужно выбрать явно), запустить генерацию и следить за джобой, читать страницы сеткой или лентой, скачать CBZ, править баблы и SFX (0 GPU), перерисовать панель (1 GPU) и посмотреть CharacterBible. Интерфейс встроен в бинарник (`cmd/rm2v/web`), Node и сеть ему не нужны.
 
 Сервис делает то же, что `rm2v manga`, для веб-клиента: глава загружается файлом, рисуется джобой, страницы отдаются по HTTP ([ADR-0021](docs/adr/0021-http-api-serve.md)). Аутентификации нет, поэтому не открывайте его наружу. Когда сервер готов, он печатает в stdout строку `{"listening":"http://..."}`. Ctrl-C останавливает его и отменяет джобы; оплаченное остаётся в кэше.
 
@@ -113,6 +115,8 @@ curl -s -OJ $API/projects/demo-web/chapters/ch001/chapter.cbz
 | `GET /jobs/{jobId}` | Статус джобы: `queued`, `running`, `succeeded`, `failed`, `canceled`; `stage`, `run`, `spent_usd`, `limit_usd`, `cache_hits`, `error` |
 | `GET /projects/{projectId}/jobs`, `GET {ch}/jobs` | Джобы проекта или главы |
 | `GET /projects/{projectId}/bible` | Персонажи проекта, общие для глав |
+| `GET /projects/{projectId}/bible/log` | `canon_log`: какие главы и в каком порядке дополняли персонажей и кого добавили |
+| `GET {ch}/panels` | Страницы и панели отрисованной главы с номерами, баблами и SFX — то, что принимают `regen` и `edit-balloon`. До генерации `409 chapter_not_drawn` |
 | `GET {ch}/pages`, `GET {ch}/pages/{page}` | Список страниц; PNG по номеру или имени `page-001` |
 | `GET {ch}/chapter.cbz` | Архив главы |
 
@@ -192,7 +196,7 @@ go run ./cmd/rm2v -in testdata/demo.txt -rights own -log-level info > summary.js
 ## Структура
 
 ```
-cmd/rm2v/              CLI и HTTP API (serve), composition root
+cmd/rm2v/              CLI, HTTP API (serve) и веб-студия (web/), composition root
 internal/
   domain/              модель и инварианты (Project, StoryBible, Scene, Shot)
   ports/               интерфейсы к внешнему миру

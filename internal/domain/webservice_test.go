@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -111,5 +112,37 @@ func TestIllustrationsForChapter(t *testing.T) {
 	got := IllustrationsForChapter([]Illustration{at(0), at(2), at(3), at(4), at(3, 4)}, 3, 1)
 	if want := []Illustration{at(0), at(0), at(1), at(1)}; !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v", got)
+	}
+}
+
+func TestNewChapterPanels(t *testing.T) {
+	long := strings.Repeat("ж", 500)
+	panel := func(id string, page int) MangaPanel { return MangaPanel{PanelID: id, PageNumber: page} }
+	second := panel("b", 1)
+	second.Action, second.ContinuityAnchor = long, "hidden"
+	second.Characters = []PanelCharacter{{ID: "char-1", Slot: PanelLeft}}
+	second.Balloons = []Balloon{
+		{Type: BalloonShout, SpeakerID: "char-1", Text: "later", Order: 5}, {Type: BalloonNarration, Text: "first", Order: 2},
+	}
+	second.SFX = []SFX{{Text: "bam"}, {Text: "tick"}}
+	got := NewChapterPanels("ch007", MangaChapter{ChapterID: "other", Pages: []MangaPage{
+		{PageNumber: 1, ReadingDir: ReadRTL, Style: StyleBWManga, Panels: []MangaPanel{panel("a", 1), second}},
+		{PageNumber: 2, ReadingDir: ReadRTL, Style: StyleBWManga, Panels: []MangaPanel{panel("c", 2)}},
+	}})
+	if got.ChapterID != "ch007" || got.ReadingDir != ReadRTL || got.MangaStyle != StyleBWManga || got.Pages[1].Panels[0].Number != 3 {
+		t.Errorf("chapter %+v", got)
+	}
+	b := got.Pages[0].Panels[1]
+	// An index is the order of the balloon, not its place in the list.
+	if b.Balloons[0] != (BalloonInfo{Index: 2, Kind: BalloonNarration, Text: "first"}) || b.Balloons[1].Index != 5 ||
+		b.SFX[1] != (SFXInfo{Index: 2, Text: "tick"}) || len(b.Characters) != 1 || b.Characters[0] != "char-1" {
+		t.Errorf("panel %+v", b)
+	}
+	if b.Action != strings.Repeat("ж", 200)+"…" {
+		t.Errorf("action %q", b.Action)
+	}
+	raw, err := json.Marshal(got)
+	if err != nil || strings.Contains(string(raw), "null") || strings.Contains(string(raw), "hidden") {
+		t.Errorf("%s, %v", raw, err)
 	}
 }
