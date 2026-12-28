@@ -1,11 +1,12 @@
-"""Composes manga pages: panel images on a grid, speech bubbles, caption boxes.
+"""Composes manga pages: panel images on a grid, bubbles, captions, sound effects.
 
 The input is a JSON file, image paths are relative to it (or to --images-dir):
 
     {"pages": [{"panels": [{
         "image": "panel-1.png",
         "narration": ["..."],
-        "dialogue": [{"speaker": "...", "text": "...", "side": "left"}]
+        "dialogue": [{"speaker": "...", "text": "...", "side": "left"}],
+        "sfx": ["..."]
     }]}]}
 
 A page holds 1 to 4 panels, given in reading order: top to bottom and, by
@@ -36,6 +37,12 @@ Text without a position goes to the corner where it hides the least art, see
 PanelArt. Equal corners are taken from top-left on (top-right in "rtl"); bubbles
 prefer to alternate sides by their place in the list, and a "side" on one of
 them does not change the preference of the others.
+
+"sfx" is optional: null, a string, or a list of strings and objects {"text",
+"style", "anchor", "position"}, which includes the items of manga_chapter in
+/contracts. "position", or else an "anchor" that names a corner, pins the sound
+effect; any other anchor means automatic placement, "style" is ignored. Sound
+effects are placed last and never cover captions or bubbles, see place_sfx.
 
 Run: python -m rm2v_ml.manga_page --spec pages.json --out DIR
 """
@@ -81,6 +88,16 @@ SYSTEM_FONTS = (
     "NotoSans-Regular.ttf",
     "Arial.ttf",
 )
+# For sound effects. Without any of these the regular font is thickened.
+BOLD_SYSTEM_FONTS = (
+    "arialbd.ttf",
+    "segoeuib.ttf",
+    "seguisb.ttf",
+    "DejaVuSans-Bold.ttf",
+    "LiberationSans-Bold.ttf",
+    "NotoSans-Bold.ttf",
+    "Arial Bold.ttf",
+)
 
 BLACK = (0, 0, 0)
 WHITE = (255, 255, 255)
@@ -90,6 +107,9 @@ BUBBLE_WIDTH = 0.62
 # Text shrinks to take at most this share of the panel's height, and covers more
 # of the art only when even the smallest font does not fit there.
 TEXT_HEIGHT_BUDGETS = (0.5, 1.0)
+
+SFX_FONT_SCALE = 1.8  # largest sound effect, relative to the largest dialogue font
+SFX_GRID_STEPS = 8  # places tried for a sound effect along each side of the panel
 
 # Automatic placement: the cost of covering a box is a weighted sum of these
 # measures, each from 0 to 1. See PanelArt.
@@ -153,6 +173,9 @@ class Rect:
     def inset(self, by: int) -> Rect:
         return Rect(self.left + by, self.top + by, self.right - by, self.bottom - by)
 
+    def moved(self, dx: int, dy: int) -> Rect:
+        return Rect(self.left + dx, self.top + dy, self.right + dx, self.bottom + dy)
+
 
 @dataclass(frozen=True)
 class Narration:
@@ -169,10 +192,17 @@ class Dialogue:
 
 
 @dataclass(frozen=True)
+class Sfx:
+    text: str
+    position: Position | None = None  # None: placed automatically
+
+
+@dataclass(frozen=True)
 class PanelSpec:
     image: Path
     narration: tuple[Narration | str, ...] = ()  # a string has no position
     dialogue: tuple[Dialogue, ...] = ()
+    sfx: tuple[Sfx | str, ...] = ()  # a string has no position
 
 
 @dataclass(frozen=True)
@@ -239,6 +269,15 @@ class Overlay:
         if self.tail_up:
             return Rect(r.left, r.top + self.tail_height, r.right, r.bottom)
         return Rect(r.left, r.top, r.right, r.bottom - self.tail_height)
+
+
+@dataclass(frozen=True)
+class SfxOverlay:
+    """A placed sound effect. rect covers everything drawn, outline included."""
+
+    rect: Rect
+    text: str
+    font_size: int
 
 
 # --- Spec -------------------------------------------------------------------
@@ -311,6 +350,39 @@ def _parse_dialogue(value: object, where: str) -> Dialogue:
     return Dialogue(text, speaker, side, position)
 
 
+def _parse_sfx_item(value: object, where: str) -> Sfx:
+    if isinstance(value, str):
+        return Sfx(_string(value, where))
+    if not isinstance(value, dict):
+        raise MangaPageError(f"{where}: expected a string or an object")
+    unknown = sorted(set(value) - {"text", "style", "anchor", "position"})
+    if unknown:
+        raise MangaPageError(
+            f"{where}.{unknown[0]}: unknown field, expected text, style, anchor or position"
+        )
+    text = _string(value.get("text"), f"{where}.text")
+    _string(value.get("style", ""), f"{where}.style")  # checked, but not used yet
+    position = _parse_position(value, f"{where}.position")
+    # The contract allows any text here; only the name of a corner has a meaning.
+    anchor_text = _string(value.get("anchor", ""), f"{where}.anchor")
+    anchor = next((p for p in POSITIONS if p == anchor_text), None)
+    if position is not None and anchor is not None and position != anchor:
+        raise MangaPageError(f'{where}.position: "{position}" contradicts anchor "{anchor}"')
+    return Sfx(text, position or anchor)
+
+
+def _parse_sfx(value: object, where: str) -> tuple[Sfx, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        items = [_parse_sfx_item(value, where)]
+    elif isinstance(value, list):
+        items = [_parse_sfx_item(item, f"{where}[{i}]") for i, item in enumerate(value)]
+    else:
+        raise MangaPageError(f"{where}: expected a string, a list or null")
+    return tuple(item for item in items if item.text)
+
+
 def _parse_panel(value: object, images_dir: Path, where: str) -> PanelSpec:
     raw = _object(value, where)
     name = raw.get("image")
@@ -332,6 +404,7 @@ def _parse_panel(value: object, images_dir: Path, where: str) -> PanelSpec:
         image,
         tuple(item for item in narration if item.text),
         tuple(line for line in dialogue if line.text),
+        _parse_sfx(raw.get("sfx"), f"{where}.sfx"),
     )
 
 
@@ -485,6 +558,30 @@ def font_loader(path: Path | None = None) -> FontLoader:
         return ImageFont.load_default(size) if source is None else ImageFont.truetype(source, size)
 
     return load
+
+
+def sfx_font_loader(path: Path | None = None) -> FontLoader:
+    """Like font_loader, but prefers a bold system font. A given path is used as is."""
+    if path is None:
+        for name in BOLD_SYSTEM_FONTS:
+            try:
+                return font_loader(Path(ImageFont.truetype(name, 10).path))
+            except OSError:
+                continue
+    return font_loader(path)
+
+
+def _is_bold(font: Font) -> bool:
+    if not isinstance(font, ImageFont.FreeTypeFont):
+        return False
+    style = (font.getname()[1] or "").lower()
+    return any(word in style for word in ("bold", "black", "heavy"))
+
+
+def _sfx_strokes(font: Font, size: int) -> tuple[int, int]:
+    """Widths around the letters: white that fakes a bold font, all with the outline."""
+    thicken = 0 if _is_bold(font) else max(1, round(size / 24))
+    return thicken, thicken + max(2, round(size / 8))
 
 
 def wrap_text(text: str, font: Font, max_width: float) -> list[str]:
@@ -746,14 +843,7 @@ def _placement_cost(
         else:
             cost += WEIGHT_ORDER * bottom_items  # they come earlier but are read later
         if art is not None:
-            cost += art.cost(
-                Rect(
-                    rect.left - inner.left,
-                    rect.top - inner.top,
-                    rect.right - inner.left,
-                    rect.bottom - inner.top,
-                )
-            )
+            cost += art.cost(rect.moved(-inner.left, -inner.top))
     return round(cost, 9)
 
 
@@ -842,6 +932,117 @@ def place_overlays(
     )
 
 
+def _sfx_bbox(text: str, font: Font, size: int) -> tuple[int, int, int, int]:
+    """Box of the drawn text, outline included, relative to the drawing origin."""
+    _, stroke = _sfx_strokes(font, size)
+    left, top, right, bottom = font.getbbox(text, stroke_width=stroke)
+    return math.floor(left), math.floor(top), math.ceil(right), math.ceil(bottom)
+
+
+def _corner_rect(corner: Position, width: int, height: int, area: Rect) -> Rect:
+    left = area.left if _side_of(corner) == "left" else area.right - width
+    top = area.top if corner.startswith("top") else area.bottom - height
+    return Rect(left, top, left + width, top + height)
+
+
+def _free_spots(
+    width: int, height: int, area: Rect, occupied: Sequence[Rect], gap: int, rtl: bool
+) -> list[Rect]:
+    """Places for a box inside area, at least gap away from the occupied ones.
+
+    Corners come first, then a coarse grid with the middles of the edges. The
+    grid also has lines right beside the occupied boxes, so that if the box fits
+    anywhere at all, at least one place is found.
+    """
+    last_left, last_top = area.right - width, area.bottom - height
+    if last_left < area.left or last_top < area.top:
+        return []
+    steps = range(SFX_GRID_STEPS + 1)
+    lefts = [area.left + (last_left - area.left) * i // SFX_GRID_STEPS for i in steps]
+    tops = [area.top + (last_top - area.top) * i // SFX_GRID_STEPS for i in steps]
+    if rtl:
+        lefts.reverse()
+    for r in occupied:
+        lefts += [x for x in (r.left - gap - width, r.right + gap) if area.left <= x <= last_left]
+        tops += [y for y in (r.top - gap - height, r.bottom + gap) if area.top <= y <= last_top]
+
+    corners = RIGHT_FIRST if rtl else POSITIONS
+    spots = [_corner_rect(corner, width, height, area) for corner in corners]
+    spots += [Rect(x, y, x + width, y + height) for y in tops for x in lefts]
+    return [
+        spot
+        for spot in dict.fromkeys(spots)
+        if not any(
+            spot.left < r.right + gap
+            and r.left < spot.right + gap
+            and spot.top < r.bottom + gap
+            and r.top < spot.bottom + gap
+            for r in occupied
+        )
+    ]
+
+
+def place_sfx(
+    panel: PanelSpec,
+    box: Rect,
+    style: PageStyle,
+    load: FontLoader,
+    overlays: Sequence[Overlay] = (),
+    image: Image.Image | None = None,
+    reading_direction: ReadingDirection = "ltr",
+) -> list[SfxOverlay]:
+    """Place the panel's sound effects, one line each, around its captions and bubbles.
+
+    A pinned item goes to its corner or, if that is taken, to the free place
+    nearest to it. The others then go where they hide the least art; on a blank
+    panel, to the first free corner. All items of a panel share the largest font
+    size at which each of them finds a place. The result keeps the spec's order.
+    """
+    if not panel.sfx:
+        return []
+    inner = box.inset(style.border)
+    area = box.inset(style.border + style.gutter // 2)
+    gap = max(2, style.gutter // 2)
+    art = None if image is None else PanelArt(image)
+    entries = [Sfx(entry) if isinstance(entry, str) else entry for entry in panel.sfx]
+    texts = [" ".join(entry.text.split()) for entry in entries]
+    # Pinned items choose first; the sort is stable.
+    order = sorted(range(len(entries)), key=lambda i: entries[i].position is None)
+
+    def hidden_art(spot: Rect) -> float:
+        return 0.0 if art is None else round(art.cost(spot.moved(-inner.left, -inner.top)), 9)
+
+    def place_all(size: int) -> dict[int, Rect] | None:
+        font = load(size)
+        occupied = [overlay.rect for overlay in overlays]
+        rects: dict[int, Rect] = {}
+        for i in order:
+            left, top, right, bottom = _sfx_bbox(texts[i], font, size)
+            width, height = max(1, right - left), max(1, bottom - top)
+            spots = _free_spots(width, height, area, occupied, gap, reading_direction == "rtl")
+            if not spots:
+                return None
+            pin = entries[i].position
+            if pin is None:
+                rects[i] = min(spots, key=hidden_art)
+            else:
+                goal = _corner_rect(pin, width, height, area)
+                rects[i] = min(
+                    spots, key=lambda s: math.hypot(s.left - goal.left, s.top - goal.top)
+                )
+            occupied.append(rects[i])
+        return rects
+
+    for size in range(round(style.font_max * SFX_FONT_SCALE), style.font_min - 1, -1):
+        rects = place_all(size)
+        if rects is not None:
+            return [SfxOverlay(rects[i], text, size) for i, text in enumerate(texts)]
+    raise MangaPageError(
+        f"no room for sfx in the panel with {panel.image.name}: it does not fit beside "
+        f"the other text even at {style.font_min} px; shorten or remove some text"
+    )
+
+
 # --- Drawing ----------------------------------------------------------------
 
 
@@ -892,8 +1093,25 @@ def _draw_overlay(
         y += _line_height(font)
 
 
-def render_page(page: PageSpec, style: PageStyle, load: FontLoader) -> Image.Image:
-    """Draw one page. A webtoon page takes only the width from style."""
+def _draw_sfx(draw: ImageDraw.ImageDraw, sfx: SfxOverlay, load: FontLoader) -> None:
+    """White letters with a thick black outline: readable on any art."""
+    font = load(sfx.font_size)
+    thicken, stroke = _sfx_strokes(font, sfx.font_size)
+    left, top, _, _ = _sfx_bbox(sfx.text, font, sfx.font_size)
+    origin = (sfx.rect.left - left, sfx.rect.top - top)
+    for color, width in ((BLACK, stroke), (WHITE, thicken)):
+        draw.text(origin, sfx.text, font=font, fill=color, stroke_width=width, stroke_fill=color)
+
+
+def render_page(
+    page: PageSpec, style: PageStyle, load: FontLoader, load_sfx: FontLoader | None = None
+) -> Image.Image:
+    """Draw one page. A webtoon page takes only the width from style.
+
+    load_sfx gives the font of sound effects, see sfx_font_loader; the default
+    is load, thickened if it is not bold.
+    """
+    load_sfx = load_sfx or load
     if page.layout == "webtoon":
         # Images are read again below: keeping them all in memory costs more.
         sizes = [_open_image(panel.image).size for panel in page.panels]
@@ -908,15 +1126,22 @@ def render_page(page: PageSpec, style: PageStyle, load: FontLoader) -> Image.Ima
         if page.style != "none":
             image = apply_screentone(image, page.style)
         overlays = place_overlays(panel, box, style, load, image, page.reading_direction)
+        effects = place_sfx(panel, box, style, load_sfx, overlays, image, page.reading_direction)
         draw.rectangle((box.left, box.top, box.right - 1, box.bottom - 1), fill=BLACK)
         canvas.paste(image, (inner.left, inner.top))
         for overlay in overlays:
             _draw_overlay(draw, overlay, load, style.outline)
+        for effect in effects:
+            _draw_sfx(draw, effect, load_sfx)
     return canvas
 
 
 def render_pages(
-    pages: list[PageSpec], out_dir: Path, style: PageStyle, load: FontLoader
+    pages: list[PageSpec],
+    out_dir: Path,
+    style: PageStyle,
+    load: FontLoader,
+    load_sfx: FontLoader | None = None,
 ) -> list[Path]:
     """Write page-01.png, page-02.png, ... and return their paths."""
     targets = [out_dir / f"page-{i:02d}.png" for i in range(1, len(pages) + 1)]
@@ -927,7 +1152,7 @@ def render_pages(
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
         for page, target in zip(pages, targets, strict=True):
-            render_page(page, style, load).save(target)
+            render_page(page, style, load, load_sfx).save(target)
     except OSError as e:
         raise MangaPageError(f"write pages to {out_dir}: {e}") from e
     return targets
@@ -974,7 +1199,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         has_grid = any(page.layout == "grid" for page in pages)
         style = PageStyle.for_page(args.width, args.height if has_grid else args.width)
-        written = render_pages(pages, args.out, style, font_loader(args.font))
+        has_sfx = any(panel.sfx for page in pages for panel in page.panels)
+        load_sfx = sfx_font_loader(args.font) if has_sfx else None
+        written = render_pages(pages, args.out, style, font_loader(args.font), load_sfx)
     except MangaPageError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
