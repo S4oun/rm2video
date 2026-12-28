@@ -124,7 +124,7 @@ func TestMangaFromEpub(t *testing.T) {
 	}
 	dir := t.TempDir()
 	in := write(t, filepath.Join(dir, "book.epub"), book.Bytes())
-	s := runManga(t, "-in", in, "-out", filepath.Join(dir, "out"), "-chapter", "2")
+	s := runManga(t, "-in", in, "-out", filepath.Join(dir, "out"), "-chapter", "2", "-refcrop-bin", "off")
 	if html := read(t, s.Sheet); s.Illustrations != 1 || !strings.Contains(html, "референс: Рен") || !strings.Contains(html, "Аки вышла") {
 		t.Errorf("summary %+v", s)
 	}

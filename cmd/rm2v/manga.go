@@ -11,14 +11,18 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"rm2video/internal/adapters/anthropic"
+	"rm2video/internal/adapters/claudecli"
 	"rm2video/internal/adapters/fake"
 	"rm2video/internal/adapters/fsstore"
 	"rm2video/internal/adapters/mangapage"
+	"rm2video/internal/adapters/refcrop"
 	"rm2video/internal/adapters/sysclock"
 	"rm2video/internal/app"
 	"rm2video/internal/domain"
@@ -44,6 +48,9 @@ type mangaFlags struct {
 	maxUSD                 float64
 	images                 imageFlags
 	storyboarder, llmModel string
+	claudeBin              string
+	claudeTimeout          time.Duration
+	refcropBin             string
 	pages                  composerFlags
 	logLevel               *string
 }
@@ -65,8 +72,16 @@ func (f *mangaFlags) registerProviders(fs *flag.FlagSet) {
 	// Only here: a video keyframe must not start to need another custom node.
 	fs.BoolVar(&f.images.comfy.DualPanel, "comfyui-dual", false,
 		"draw a panel of two characters with the panel_dual workflow; needs the ComfyUI-ppm custom node")
-	fs.StringVar(&f.storyboarder, "storyboarder", "fake", "who writes the character bible and the pages: fake | anthropic (key from $ANTHROPIC_API_KEY)")
-	fs.StringVar(&f.llmModel, "llm-model", anthropic.DefaultModel, "Claude model for -storyboarder anthropic")
+	fs.StringVar(&f.storyboarder, "storyboarder", fakeBoard, "who writes the character bible and the pages: fake | anthropic (key from $ANTHROPIC_API_KEY) | "+
+		"claude-cli (the claude program of Claude Code, signed in with a subscription: $0 per call)")
+	fs.StringVar(&f.llmModel, "llm-model", anthropic.DefaultModel,
+		"Claude model for -storyboarder anthropic; claude-cli uses the default model of the subscription unless this flag is given")
+	fs.StringVar(&f.claudeBin, "claude-bin", claudecli.DefaultBin, "claude executable for -storyboarder claude-cli")
+	fs.DurationVar(&f.claudeTimeout, "claude-timeout", claudecli.DefaultTimeout,
+		"how long -storyboarder claude-cli waits for one answer of claude, e.g. 45m for a long chapter")
+	fs.StringVar(&f.refcropBin, "refcrop-bin", "",
+		"rm2v-refcrop executable that cuts portraits out of the illustrations, or a Python with workers/ml; off uses whole pictures (default: "+
+			refcrop.DefaultBin+" if it is installed)")
 	f.pages.register(fs)
 	f.logLevel = registerLogLevel(fs)
 }
@@ -145,7 +160,7 @@ func manga(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	board, err := newStoryboarder(mf.storyboarder, mf.llmModel, log)
+	board, err := mf.buildStoryboarder(ctx, fs, log)
 	if err != nil {
 		return err
 	}
@@ -206,6 +221,13 @@ func manga(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 	p.Storyboarder = board
+	// Looking for the default tool starts Python: not without a reason. One
+	// named by flag is always checked.
+	if mf.refcropBin != "" || len(doc.Illustrations) > 0 {
+		if p.RefCropper, err = mf.buildRefCropper(ctx, log); err != nil {
+			return err
+		}
+	}
 	if mf.storyboarder == "anthropic" && !isSet(fs, "max-usd") {
 		fmt.Fprint(os.Stderr, defaultLimitWarning(mf.maxUSD))
 	}
@@ -234,12 +256,27 @@ func manga(ctx context.Context, args []string, stdout io.Writer) error {
 	if err := errors.Join(bibleErr, err); err != nil {
 		return err
 	}
+	if res.CropFailures > 0 {
+		fmt.Fprintf(os.Stderr, "rm2v: rm2v-refcrop failed on %d illustrations, they are used whole; -log-level error tells why\n"+
+			"rm2v: the next run tries again; once it succeeds, the panels of those characters are redrawn, one time and at the usual price\n", res.CropFailures)
+	}
 	summary := mangaSummaryOf(id, res, mf.maxUSD, files)
 	summary["illustrations"] = len(doc.Illustrations)
+	summary["portraits"] = countPortraits(res.Illustrations)
 	if bible != nil {
 		summary["bible"] = *biblePath
 	}
 	return writeJSON(stdout, summary)
+}
+
+func countPortraits(ills []domain.Illustration) int {
+	n := 0
+	for _, ill := range ills {
+		if ill.Portrait != "" {
+			n++
+		}
+	}
+	return n
 }
 
 // mangaSummaryOf is what every manga command reports.
@@ -294,11 +331,63 @@ func defaultLimitWarning(maxUSD float64) string {
 		"-max-usd 5 is usually enough, the bill is usually far lower\n", maxUSD)
 }
 
-// newStoryboarder picks the MangaStoryboarder. As with -llm, a key in the
+// buildStoryboarder makes the chosen storyboarder. claude-cli needs more than
+// a name: it is a program, and its default model is not that of the API.
+func (f *mangaFlags) buildStoryboarder(ctx context.Context, fs *flag.FlagSet, log *slog.Logger) (ports.MangaStoryboarder, error) {
+	if f.storyboarder != claudeCLI {
+		for _, name := range []string{"claude-bin", "claude-timeout"} {
+			if isSet(fs, name) {
+				return nil, fmt.Errorf("-%s needs -storyboarder claude-cli", name)
+			}
+		}
+		return newStoryboarder(f.storyboarder, f.llmModel, log)
+	}
+	if f.claudeTimeout <= 0 {
+		return nil, fmt.Errorf("-claude-timeout %s: want more than 0", f.claudeTimeout)
+	}
+	cfg := claudecli.Config{Bin: f.claudeBin, Timeout: f.claudeTimeout, Logger: log}
+	if isSet(fs, "llm-model") {
+		cfg.Model = f.llmModel
+	}
+	s, err := claudecli.New(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("-storyboarder claude-cli (see -claude-bin): %w", err)
+	}
+	return s, nil
+}
+
+// buildRefCropper returns nil if illustrations are to be used whole. Nobody
+// asked for the default tool, so without it the run goes on; one named by flag
+// must work.
+func (f *mangaFlags) buildRefCropper(ctx context.Context, log *slog.Logger) (ports.RefCropper, error) {
+	if f.refcropBin == "off" {
+		return nil, nil
+	}
+	c, err := refcrop.New(ctx, refcrop.Config{Bin: f.refcropBin, Logger: log})
+	switch {
+	case err == nil:
+		return c, nil
+	case f.refcropBin != "":
+		return nil, fmt.Errorf("-refcrop-bin: %w", err)
+	case ctx.Err() != nil:
+		return nil, fmt.Errorf("look for rm2v-refcrop: %w", ctx.Err())
+	case !errors.Is(err, exec.ErrNotFound):
+		fmt.Fprintf(os.Stderr, "rm2v: illustrations are used whole, the installed rm2v-refcrop does not work: %v\n", err)
+	}
+	return nil, nil
+}
+
+// Values of -storyboarder for packages claudecli and fake.
+const (
+	claudeCLI = "claude-cli"
+	fakeBoard = "fake"
+)
+
+// newStoryboarder picks a MangaStoryboarder that is no program. As with -llm, a key in the
 // environment alone never switches the paid one on.
 func newStoryboarder(name, model string, log *slog.Logger) (ports.MangaStoryboarder, error) {
 	switch name {
-	case "fake":
+	case fakeBoard:
 		return fake.Storyboarder{}, nil
 	case "anthropic":
 		api, err := claudeAPI("-storyboarder", model, log)
@@ -311,7 +400,11 @@ func newStoryboarder(name, model string, log *slog.Logger) (ports.MangaStoryboar
 		}
 		return s, nil
 	}
-	return nil, fmt.Errorf("unknown -storyboarder %q: want fake or anthropic", name)
+	return nil, unknownStoryboarder(name)
+}
+
+func unknownStoryboarder(name string) error {
+	return fmt.Errorf("unknown -storyboarder %q: want fake, anthropic or claude-cli", name)
 }
 
 // composerFlags choose the PageComposer and set it up.
@@ -509,8 +602,7 @@ func mangaSheet(ctx context.Context, store *fsstore.Store, dir string, proj doma
 		for _, c := range res.Bible.Characters {
 			// References of a -bible win over new pictures, so being shown
 			// is not enough.
-			used := slices.ContainsFunc(c.ReferenceImages, func(r domain.AssetRef) bool { return strings.HasSuffix(r.Key, "/"+ill.SHA256) })
-			if used && slices.ContainsFunc(shown[c.ID], func(o domain.Illustration) bool { return o.ID == ill.ID }) {
+			if ill.ReferenceOf(c) && slices.ContainsFunc(shown[c.ID], func(o domain.Illustration) bool { return o.ID == ill.ID }) {
 				iv.Characters = append(iv.Characters, c.Name)
 			}
 		}

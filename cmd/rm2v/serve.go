@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"rm2video/internal/adapters/fake"
 	"rm2video/internal/adapters/fsstore"
 	"rm2video/internal/adapters/sysclock"
 	"rm2video/internal/app"
@@ -198,9 +199,15 @@ func isLoopback(addr net.Addr) bool {
 // service wires the chosen providers. They are built once, so a wrong flag is
 // an error at the start and not of the first job.
 func (f *serveFlags) service(ctx context.Context, fs *flag.FlagSet, log *slog.Logger) (*app.MangaService, error) {
-	board, err := newStoryboarder(f.manga.storyboarder, f.manga.llmModel, log)
+	board, err := f.manga.buildStoryboarder(ctx, fs, log)
 	if err != nil {
 		return nil, err
+	}
+	// The fake costs nothing, so a request may always choose it. A paid one is
+	// there only if the command line named it.
+	boards, names := map[string]ports.MangaStoryboarder{f.manga.storyboarder: board}, []string{f.manga.storyboarder}
+	if f.manga.storyboarder != fakeBoard {
+		boards[fakeBoard], names = fake.Storyboarder{}, append(names, fakeBoard)
 	}
 	images, err := f.manga.images.build(log)
 	if err != nil {
@@ -212,25 +219,34 @@ func (f *serveFlags) service(ctx context.Context, fs *flag.FlagSet, log *slog.Lo
 			return nil, err
 		}
 	}
+	cropper, err := f.manga.buildRefCropper(ctx, log)
+	if err != nil {
+		return nil, err
+	}
 	store, err := fsstore.New(f.manga.out)
 	if err != nil {
 		return nil, fmt.Errorf("open store: %w", err)
 	}
-	return newService(store, f.manga.out, log, func(s domain.MangaSettings, maxUSD float64) (*app.Pipeline, error) {
+	return newService(store, f.manga.out, log, func(s domain.MangaSettings, storyboarder string, maxUSD float64) (*app.Pipeline, error) {
+		board, ok := boards[storyboarder]
+		if !ok {
+			return nil, unknownStoryboarder(storyboarder)
+		}
 		p := mangaPipeline(store, images, composers[s.MangaStyle], log, s.Style, maxUSD)
-		p.Storyboarder = board
+		p.Storyboarder, p.RefCropper = board, cropper
 		return p, nil
-	}, f.manga.style, f.workers), nil
+	}, names, f.manga.style, f.workers), nil
 }
 
 func newService(
 	store *fsstore.Store, out string, log *slog.Logger,
-	pipeline func(domain.MangaSettings, float64) (*app.Pipeline, error), style string, workers int,
+	pipeline func(domain.MangaSettings, string, float64) (*app.Pipeline, error), storyboarders []string, style string, workers int,
 ) *app.MangaService {
 	return &app.MangaService{
 		Projects: store, JobStore: store, Manga: store, Runs: store, Clock: sysclock.Clock{}, Logger: log,
-		Parse:       parseChapter,
-		NewPipeline: pipeline,
+		Parse:         parseChapter,
+		NewPipeline:   pipeline,
+		Storyboarders: storyboarders,
 		OpenCanon: func(ctx context.Context, projectID string, ch domain.Chapter, storyboarder string) (app.Canon, error) {
 			return openProjectCanon(ctx, store, out, projectID, ch, storyboarder)
 		},

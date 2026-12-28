@@ -197,9 +197,10 @@ func sameRefs(a, b []AssetRef) bool {
 	return slices.EqualFunc(a, b, func(x, y AssetRef) bool { return x.Key == y.Key })
 }
 
-// replaced reports whether the chapter had to draw old anew. A run keeps to
-// the references it is given, so if none of them is left in made, all their
-// files were gone from the store.
+// replaced reports whether the chapter has other references for old. A run
+// keeps to those it is given, so if none of them is left in made, all their
+// files were gone from the store, or portraits were cut out of the whole
+// pictures they were.
 func replaced(old MangaCharacter, made CharacterBible) bool {
 	c, _ := made.Character(old.ID)
 	return len(old.ReferenceImages) > 0 && len(c.ReferenceImages) > 0 &&

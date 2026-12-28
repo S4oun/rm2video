@@ -81,7 +81,7 @@ func TestWebUIUnknownFiles(t *testing.T) {
 		wantError(t, target, w, http.StatusNotFound, app.CodeNotFound)
 		wantWebHeaders(t, target, w)
 	}
-	for _, target := range []string{"/healthz", "/api/v1/projects"} {
+	for _, target := range []string{"/healthz", "/api/v1/projects", "/api/v1/config"} {
 		w := a.get(target)
 		if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "application/json") {
 			t.Errorf("%s: %d %v", target, w.Code, w.Header())
@@ -180,6 +180,26 @@ func TestWebUIHasNoUnsafeCode(t *testing.T) {
 	for _, choice := range rights {
 		if strings.Count(choice, "selected") != 1 {
 			t.Errorf("rights are chosen in advance: %s", choice)
+		}
+	}
+}
+
+// The options come from the service: one written in the page could offer a
+// storyboarder that is not there.
+func TestWebUIStoryboarder(t *testing.T) {
+	a := newTestAPI(t, t.TempDir())
+	index, script := a.get("/").Body.String(), a.get("/assets/app.js").Body.String()
+	_, form, _ := strings.Cut(index, `<form id="generate-form"`)
+	form, _, _ = strings.Cut(form, "</form>")
+	if !regexp.MustCompile(`<label>Раскадровщик\s*<select name="storyboarder" id="storyboarder-select" disabled></select>\s*</label>`).MatchString(form) {
+		t.Errorf("the form has no empty choice of storyboarders:\n%s", form)
+	}
+	for _, want := range []string{
+		"api('/config')", "document.createElement('option')", "option.textContent = ", "body.storyboarder = fields.storyboarder.value",
+		"'claude-cli': 'Claude CLI ($0 по подписке)'", "anthropic: 'Anthropic API'", "fake: 'Заглушка (fake, тест)'",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("app.js has no %s", want)
 		}
 	}
 }

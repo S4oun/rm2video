@@ -115,8 +115,12 @@ type MangaService struct {
 	Logger   *slog.Logger // nil drops everything
 
 	Parse ParseChapter
-	// NewPipeline returns a pipeline for one job.
-	NewPipeline func(s domain.MangaSettings, maxUSD float64) (*Pipeline, error)
+	// NewPipeline returns a pipeline for one job. storyboarder is one of
+	// Storyboarders.
+	NewPipeline func(s domain.MangaSettings, storyboarder string, maxUSD float64) (*Pipeline, error)
+	// Storyboarders are the names a request may choose from, the default
+	// first. Without them every job gets the name "".
+	Storyboarders []string
 	// OpenCanon opens the canon of a project for a run of ch.
 	OpenCanon func(ctx context.Context, projectID string, ch domain.Chapter, storyboarder string) (Canon, error)
 	// CanonLog reads which chapters extended the canon of a project. A canon
@@ -394,11 +398,22 @@ func (s *MangaService) CBZ(ctx context.Context, projectID, chapterID string) ([]
 // GenerateRequest asks to draw a whole chapter.
 type GenerateRequest struct {
 	Settings domain.MangaSettings
-	MaxUSD   float64
+	// Storyboarder is one of MangaService.Storyboarders, or empty for the
+	// default.
+	Storyboarder string
+	MaxUSD       float64
 	// DiscardEdits as in MangaRequest.
 	DiscardEdits bool
 	// Illustrations uses the pictures of the document as references.
 	Illustrations bool
+}
+
+// DefaultStoryboarder is the one of a request that names none.
+func (s *MangaService) DefaultStoryboarder() string {
+	if len(s.Storyboarders) == 0 {
+		return ""
+	}
+	return s.Storyboarders[0]
 }
 
 // Generate queues a job that draws a chapter.
@@ -409,6 +424,12 @@ func (s *MangaService) Generate(ctx context.Context, projectID, chapterID string
 	}
 	if err := errors.Join(req.Settings.Validate(), checkLimit(req.MaxUSD)); err != nil {
 		return domain.Job{}, invalid(err)
+	}
+	if req.Storyboarder == "" {
+		req.Storyboarder = s.DefaultStoryboarder()
+	} else if !slices.Contains(s.Storyboarders, req.Storyboarder) {
+		return domain.Job{}, refuse(CodeInvalidRequest, "storyboarder %.40q is not available in this service: want one of %s",
+			req.Storyboarder, strings.Join(s.Storyboarders, ", "))
 	}
 	if !ch.HasSource() {
 		return domain.Job{}, refuse(CodeNoSource, "chapter %s was not uploaded here, so there is no text to draw", chapterID)
@@ -545,7 +566,7 @@ func (s *MangaService) change(
 				}
 				settings.MangaStyle, settings.ReadingDir = saved.Chapter.Pages[0].Style, saved.Chapter.Pages[0].ReadingDir
 			}
-			p, err := s.NewPipeline(settings, maxUSD)
+			p, err := s.NewPipeline(settings, s.DefaultStoryboarder(), maxUSD)
 			if err != nil {
 				return MangaResult{}, fmt.Errorf("set up the pipeline: %w", err)
 			}
@@ -584,7 +605,7 @@ func (s *MangaService) generate(
 	proj := domain.Project{
 		ID: web.ID, Title: web.Title, Source: domain.SourceRanobe, Rights: web.RightsTo(ch), Chapters: []domain.Chapter{text},
 	}
-	p, err := s.NewPipeline(req.Settings, req.MaxUSD)
+	p, err := s.NewPipeline(req.Settings, req.Storyboarder, req.MaxUSD)
 	if err != nil {
 		return MangaResult{}, fmt.Errorf("set up the pipeline: %w", err)
 	}
@@ -605,6 +626,10 @@ func (s *MangaService) generate(
 
 	res, err := p.RunManga(ctx, proj, run)
 	ctx = context.WithoutCancel(ctx)
+	if res.CropFailures > 0 {
+		s.logger().LogAttrs(ctx, slog.LevelWarn, "portraits not cut out, whole illustrations are used; the next generate tries again",
+			slog.String("project", web.ID), slog.Int("chapter", ch.Index), slog.String("run", res.RunID), slog.Int("illustrations", res.CropFailures))
+	}
 	if err != nil {
 		if errors.Is(err, domain.ErrMixedCast) {
 			err = ports.HideFromLog(canon.Explain(ctx, err), domain.ErrMixedCast.Error())

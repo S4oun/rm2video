@@ -21,12 +21,16 @@ const (
 	StepLayout         = "layout"
 	StepPanel          = "panel"
 	StepPage           = "page"
+	StepRefCrop        = "refcrop"
 )
 
 // Prefixes of assets that are not the result of a step.
 const (
 	illustrationPrefix = "illustration/"
 	balloonsPrefix     = "balloons/"
+	// A record under the hash of a portrait has the hash of the picture the
+	// portrait was cut from.
+	portraitSourcePrefix = "refcrop-source/"
 )
 
 // MaxLayoutRevisions is how many times the storyboarder is asked to fix a
@@ -73,6 +77,9 @@ type MangaResult struct {
 	domain.MangaAdaptation
 	Ledger Ledger
 	RunID  string // empty if the run was refused before it was recorded
+	// CropFailures is how many illustrations are used whole because
+	// Pipeline.RefCropper failed on them.
+	CropFailures int
 }
 
 // RunManga turns a chapter into manga pages: a character bible, a layout of
@@ -144,7 +151,7 @@ func (p *Pipeline) RunManga(ctx context.Context, proj domain.Project, req MangaR
 	}
 	run.refs = map[string][]byte{}
 	made, err := p.withMangaStyle(req.Style).adaptManga(ctx, run, proj.ID, ch, prev, start, lastTakes, req)
-	res := MangaResult{MangaAdaptation: made, Ledger: run.ledger, RunID: run.record.ID}
+	res := MangaResult{MangaAdaptation: made, Ledger: run.ledger, RunID: run.record.ID, CropFailures: run.cropFailures}
 	return res, p.finishRun(ctx, run, err)
 }
 
@@ -287,7 +294,7 @@ func (p *Pipeline) adaptManga(
 		return domain.MangaAdaptation{}, fmt.Errorf("write manga layout: %w", err)
 	}
 
-	canonical, err := p.chooseReferences(ctx, &bible, req, ch.Index)
+	canonical, portraits, err := p.chooseReferences(ctx, run, &bible, req, ch)
 	if err != nil {
 		return domain.MangaAdaptation{}, err
 	}
@@ -297,6 +304,7 @@ func (p *Pipeline) adaptManga(
 	}
 	for i := range out.Illustrations {
 		out.Illustrations[i].Data = nil // it is in the store if it is used
+		out.Illustrations[i].Portrait = portraits[out.Illustrations[i].ID]
 	}
 	images, err := p.drawPanels(ctx, run, projectID, &bible, canonical, layout, out.PanelAssets)
 	if err != nil {
@@ -433,43 +441,197 @@ func lintError(when string, violations []domain.LintViolation) error {
 }
 
 // chooseReferences gives characters the illustrations of the source as
-// references. They replace those of an earlier run, so a changed document
-// changes the references too. Storing them is not a generation: nothing is
-// made or paid for.
+// references, or the portraits Pipeline.RefCropper cuts out of them. They
+// replace those of an earlier run, so a changed document changes the
+// references too. Storing a whole picture is not a generation: nothing is made
+// or paid for. portraits holds the asset keys of the portraits by illustration
+// id.
 //
 // With a canon there is no earlier run to replace: a character that has
 // references there, generated sheets included, keeps exactly those, whatever
-// this document shows. canonical is the set of such ids; they need no sheet.
+// this document shows. The one exception is a whole picture of this document
+// that a portrait can replace, see betterRefs. canonical is the set of such
+// ids; they need no sheet.
 // A character whose only references are gone from the store is not in it, and
 // gets a new sheet.
 func (p *Pipeline) chooseReferences(
-	ctx context.Context, bible *domain.CharacterBible, req MangaRequest, chapter int,
-) (canonical map[string]bool, err error) {
-	of := bible.IllustrationsOf(req.Illustrations, chapter)
-	canonical = map[string]bool{}
+	ctx context.Context, run *runState, bible *domain.CharacterBible, req MangaRequest, ch domain.Chapter,
+) (canonical map[string]bool, portraits map[string]string, err error) {
+	of := bible.IllustrationsOf(req.Illustrations, ch.Index)
+	canonical, portraits = map[string]bool{}, map[string]string{}
 	for i := range bible.Characters {
 		c := &bible.Characters[i]
 		if req.Canon != nil {
 			if known, _ := req.Canon.Character(c.ID); len(known.ReferenceImages) > 0 {
 				if c.ReferenceImages, err = p.storedRefs(ctx, known.ReferenceImages); err != nil {
-					return nil, fmt.Errorf("references of character %s: %w", c.ID, err)
+					return nil, nil, fmt.Errorf("references of character %s: %w", c.ID, err)
+				}
+				if c.ReferenceImages, err = p.betterRefs(ctx, run, ch.ID, c.ReferenceImages, req.Illustrations); err != nil {
+					return nil, nil, fmt.Errorf("references of character %s: %w", c.ID, err)
+				}
+				if err = p.linkPortraits(ctx, c.ReferenceImages, req.Illustrations, portraits); err != nil {
+					return nil, nil, fmt.Errorf("references of character %s: %w", c.ID, err)
 				}
 				canonical[c.ID] = len(c.ReferenceImages) > 0
 				continue
 			}
 		}
 		c.ReferenceImages = slices.DeleteFunc(c.ReferenceImages, func(r domain.AssetRef) bool {
-			return strings.HasPrefix(r.Key, illustrationPrefix)
+			return strings.HasPrefix(r.Key, illustrationPrefix) || strings.HasPrefix(r.Key, StepRefCrop+"/")
 		})
 		for _, ill := range of[c.ID] {
-			key := illustrationPrefix + sum(ill.Data)
-			if err := p.Store.Put(ctx, key, ill.Data, ill.ContentType); err != nil {
-				return nil, fmt.Errorf("store illustration %s: %w", ill.ID, err)
+			key, err := p.cropPortrait(ctx, run, ch.ID, ill)
+			if err != nil {
+				return nil, nil, fmt.Errorf("crop illustration %s: %w", ill.ID, err)
+			}
+			if key != "" {
+				portraits[ill.ID] = key
+			} else {
+				key = illustrationPrefix + sum(ill.Data)
+				if err := p.Store.Put(ctx, key, ill.Data, ill.ContentType); err != nil {
+					return nil, nil, fmt.Errorf("store illustration %s: %w", ill.ID, err)
+				}
 			}
 			c.ReferenceImages = append(c.ReferenceImages, domain.AssetRef{Kind: domain.AssetRefImage, Key: key})
 		}
 	}
-	return canonical, nil
+	return canonical, portraits, nil
+}
+
+// betterRefs looks for portraits in references of a canon that are whole
+// pictures: an earlier run may have kept them only because the cropper failed
+// or was not there. It touches nothing but illustrations of this document, and
+// only if all references of the character came from illustrations. A character
+// with a sheet, or with a picture somebody chose, keeps what it has. Portraits
+// may stand among the references: of two pictures the cropper may have failed
+// on one.
+func (p *Pipeline) betterRefs(
+	ctx context.Context, run *runState, chapterID string,
+	refs []domain.AssetRef, ills []domain.Illustration,
+) ([]domain.AssetRef, error) {
+	if p.RefCropper == nil {
+		return refs, nil
+	}
+	whole := map[string]domain.Illustration{}
+	for _, ill := range ills {
+		whole[illustrationPrefix+sum(ill.Data)] = ill
+	}
+	for _, ref := range refs {
+		if _, ok := whole[ref.Key]; !ok && !strings.HasPrefix(ref.Key, StepRefCrop+"/") {
+			return refs, nil
+		}
+	}
+	out := slices.Clone(refs)
+	for i, ref := range refs {
+		ill, ok := whole[ref.Key]
+		if !ok {
+			continue
+		}
+		key, err := p.cropPortrait(ctx, run, chapterID, ill)
+		if err != nil {
+			return nil, fmt.Errorf("crop illustration %s: %w", ill.ID, err)
+		}
+		if key != "" {
+			out[i].Key = key
+		}
+	}
+	return out, nil
+}
+
+// linkPortraits adds to portraits those of refs that were cut out of
+// illustrations of this document, in this run or an earlier one. It goes by
+// the records of cropPortrait, so it needs no cropper, and the one that cut
+// them may have had another name. It changes no reference.
+func (p *Pipeline) linkPortraits(
+	ctx context.Context, refs []domain.AssetRef, ills []domain.Illustration, portraits map[string]string,
+) error {
+	for _, ref := range refs {
+		hash, ok := strings.CutPrefix(ref.Key, StepRefCrop+"/")
+		if !ok {
+			continue
+		}
+		record := portraitSourcePrefix + hash
+		ok, err := p.Store.Exists(ctx, record)
+		if err != nil {
+			return fmt.Errorf("look up %s: %w", record, err)
+		}
+		if !ok {
+			continue
+		}
+		source, err := p.Store.Get(ctx, record)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", record, err)
+		}
+		for _, ill := range ills {
+			if sum(ill.Data) == string(source) {
+				portraits[ill.ID] = ref.Key
+			}
+		}
+	}
+	return nil
+}
+
+// noPortrait is cached for a picture that does not have exactly one head, so
+// a rerun does not look for it again.
+type noPortrait struct {
+	Faces int `json:"faces"`
+}
+
+// cropPortrait returns the asset key of the portrait cut out of an
+// illustration. The key is empty if the whole picture is to be used: there is
+// no cropper, it found no head or several, or it failed. A better reference is
+// not worth a chapter whose storyboard is paid for, so a failure of the tool
+// is only counted and logged. It is not cached either: the next run tries
+// again, and a portrait then replaces the picture and redraws the panels of
+// the character. See "Временный сбой" in docs/adr/0020-story-to-manga.md.
+// A stopped run and a failing store are errors.
+//
+// The hash in the key of a portrait does not tell the picture, so that is
+// recorded next to it, for linkPortraits.
+func (p *Pipeline) cropPortrait(ctx context.Context, run *runState, chapterID string, ill domain.Illustration) (string, error) {
+	if p.RefCropper == nil {
+		return "", nil
+	}
+	req := ports.CropRequest{Image: ill.Data}
+	keyMaterial := struct {
+		Cropper string
+		Image   string
+	}{p.RefCropper.Name(), sum(ill.Data)}
+	var toolErr error
+	data, key, err := p.cached(ctx, run, forChapter(chapterID), StepRefCrop, keyMaterial, generation{
+		provider: p.RefCropper.Name(),
+		estimate: func() (float64, error) { return p.RefCropper.EstimateCrop(ctx, req) },
+		call: func(ctx context.Context) (outcome, error) {
+			out, err := p.RefCropper.Crop(ctx, req)
+			if err == nil && out.Faces == 1 {
+				if _, pngErr := png.DecodeConfig(bytes.NewReader(out.Data)); pngErr != nil {
+					err = fmt.Errorf("the portrait is not a PNG: %w", pngErr)
+				}
+			}
+			if err == nil && out.Faces != 1 {
+				out.ContentType = "application/json"
+				out.Data, err = json.Marshal(noPortrait{Faces: out.Faces})
+			}
+			toolErr = err
+			return single(out.Generated, err)
+		},
+	})
+	if err != nil {
+		if toolErr != nil && ctx.Err() == nil {
+			run.cropFailures++
+			return "", nil
+		}
+		return "", err
+	}
+	if json.Valid(data) { // noPortrait: a PNG is not JSON
+		return "", nil
+	}
+	// After a cache hit too: a run may have been stopped before this line.
+	record := portraitSourcePrefix + strings.TrimPrefix(key, StepRefCrop+"/")
+	if err := p.Store.Put(ctx, record, []byte(sum(ill.Data)), "text/plain"); err != nil {
+		return "", fmt.Errorf("store %s: %w", record, err)
+	}
+	return key, nil
 }
 
 // storedRefs returns those of refs whose pictures are in the store.

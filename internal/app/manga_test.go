@@ -4,6 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"image"
@@ -13,12 +15,14 @@ import (
 	"math"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"rm2video/internal/adapters/fake"
 	"rm2video/internal/adapters/fsstore"
+	"rm2video/internal/adapters/logkit/logtest"
 	"rm2video/internal/app"
 	"rm2video/internal/domain"
 	"rm2video/internal/ports"
@@ -633,5 +637,431 @@ func TestMangaIsSavedForTheNextRun(t *testing.T) {
 	// The video's state is not touched.
 	if files, _ := filepath.Glob(filepath.Join(root, "projects", "demo", "project.json")); len(files) != 0 {
 		t.Error("the manga run wrote project.json")
+	}
+}
+
+// cropper is a RefCropper that finds the given number of heads.
+type cropper struct {
+	faces int
+	data  []byte
+	err   error
+	only  []byte // the picture err is about; nil means all
+	calls int
+	onRun func()
+}
+
+func (*cropper) Name() string { return "test-cropper/v1" }
+
+func (*cropper) EstimateCrop(context.Context, ports.CropRequest) (float64, error) { return 0, nil }
+
+func (c *cropper) Crop(_ context.Context, req ports.CropRequest) (ports.Portrait, error) {
+	c.calls++
+	err := c.err
+	if c.only != nil && !bytes.Equal(req.Image, c.only) {
+		err = nil
+	}
+	if c.onRun != nil {
+		c.onRun()
+	}
+	return ports.Portrait{Generated: ports.Generated{Data: c.data, ContentType: "image/png", Provider: c.Name()}, Faces: c.faces}, err
+}
+
+func illustrated() app.MangaRequest {
+	req := mangaRequest()
+	req.Illustrations = []domain.Illustration{
+		{ID: "ill-001", SHA256: "aa", ContentType: "image/png", Data: tinyPNG("art"), Anchors: []domain.IllustrationAnchor{{Near: "Рен стоит у ворот."}}},
+		{ID: "ill-002", SHA256: "bb", ContentType: "image/png", Data: tinyPNG("x"), Anchors: []domain.IllustrationAnchor{{Near: "Обложка"}}},
+	}
+	return req
+}
+
+func TestPortraitsBecomeReferences(t *testing.T) {
+	face := tinyPNG("face")
+	tests := []struct {
+		name     string
+		crop     cropper
+		portrait bool // otherwise the whole picture is used
+		failures int
+		reruns   int // cropper calls after a second run
+	}{
+		{"one head", cropper{faces: 1, data: face}, true, 0, 1},
+		{"no head", cropper{}, false, 0, 1},
+		{"two heads", cropper{faces: 2}, false, 0, 1},
+		{"the tool fails", cropper{err: ports.HideFromLog(errors.New("bad МАРКЕР"), "exit code 1")}, false, 1, 2},
+		{"not a picture", cropper{faces: 1, data: []byte("GIF")}, false, 1, 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, images := mangaPipeline(t, t.TempDir())
+			var rec logtest.Recorder
+			p.Logger, p.RefCropper = rec.Logger(), &tc.crop
+			res, err := p.RunManga(context.Background(), project(), illustrated())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.crop.calls != 1 || res.CropFailures != tc.failures {
+				t.Errorf("%d calls, want one, for the assigned picture; %d failures", tc.crop.calls, res.CropFailures)
+			}
+			ren, _ := res.Bible.Character("char-2")
+			if len(ren.ReferenceImages) != 1 || ren.ReferenceImages[0].Kind != domain.AssetRefImage {
+				t.Fatalf("references %+v", ren.ReferenceImages)
+			}
+			key, want, prefix := ren.ReferenceImages[0].Key, tinyPNG("art"), "illustration/"
+			if tc.portrait {
+				want, prefix = face, app.StepRefCrop+"/"
+			}
+			if !strings.HasPrefix(key, prefix) || (res.Illustrations[0].Portrait == key) != tc.portrait || res.Illustrations[1].Portrait != "" {
+				t.Errorf("reference %s, illustrations %+v", key, res.Illustrations)
+			}
+			seen := 0
+			for _, r := range images.panels {
+				for _, ref := range r.References {
+					if ref.CharacterID == "char-2" {
+						seen++
+						if !bytes.Equal(ref.Data, want) {
+							t.Error("a panel got another picture")
+						}
+					}
+				}
+			}
+			if seen == 0 || len(images.sheets) != 1 {
+				t.Errorf("%d panels with the reference, %d sheets", seen, len(images.sheets))
+			}
+			for _, r := range rec.Records("") {
+				if strings.Contains(r.String(), "МАРКЕР") || strings.Contains(r.String(), "у ворот") {
+					t.Errorf("the log carries text: %v", r)
+				}
+			}
+
+			again, err := p.RunManga(context.Background(), project(), illustrated())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.crop.calls != tc.reruns || again.Ledger.Total() != 0 || !reflect.DeepEqual(again.MangaAdaptation, res.MangaAdaptation) {
+				t.Errorf("rerun: %d calls, $%v", tc.crop.calls, again.Ledger.Total())
+			}
+			// The saved chapter can be changed without the cropper.
+			p.RefCropper = nil
+			if _, _, err := p.RegenMangaPanel(context.Background(), "demo", app.MangaRegenRequest{Chapter: 1, Panel: "1"}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+// A failure of the tool is the one case where equal inputs give other
+// references: it is not cached, so the run after the repair gets the portrait.
+// Without a cropper (-refcrop-bin off) the whole picture stays.
+func TestCropFailureIsRetriedByTheNextRun(t *testing.T) {
+	face, whole := tinyPNG("face"), tinyPNG("art")
+	broken := errors.New("exit code 1")
+	type step struct {
+		name     string
+		cropper  *cropper // nil means off
+		failures int
+		want     []byte // the reference the panels are drawn with
+		redrawn  bool
+	}
+	tests := []struct {
+		name  string
+		steps []step
+	}{
+		{"recovers", []step{
+			{"fails", &cropper{err: broken}, 1, whole, true},
+			{"still fails", &cropper{err: broken}, 1, whole, false},
+			{"works", &cropper{faces: 1, data: face}, 0, face, true},
+			{"fails again, but the portrait is cached", &cropper{err: broken}, 0, face, false},
+		}},
+		{"switched off", []step{
+			{"fails", &cropper{err: broken}, 1, whole, true},
+			{"off", nil, 0, whole, false},
+			{"off again", nil, 0, whole, false},
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, board, images := mangaPipeline(t, t.TempDir())
+			for _, st := range tc.steps {
+				p.RefCropper = nil
+				if st.cropper != nil {
+					p.RefCropper = st.cropper
+				}
+				images.panels = nil
+				res, err := p.RunManga(context.Background(), project(), illustrated())
+				if err != nil {
+					t.Fatalf("%s: %v", st.name, err)
+				}
+				if res.CropFailures != st.failures {
+					t.Errorf("%s: %d failures, want %d", st.name, res.CropFailures, st.failures)
+				}
+				ren, _ := res.Bible.Character("char-2")
+				if len(ren.ReferenceImages) != 1 {
+					t.Fatalf("%s: references %+v", st.name, ren.ReferenceImages)
+				}
+				got, err := p.Store.Get(context.Background(), ren.ReferenceImages[0].Key)
+				if err != nil || !bytes.Equal(got, st.want) {
+					t.Errorf("%s: another reference, %v", st.name, err)
+				}
+				if redrawn := len(images.panels) > 0; redrawn != st.redrawn {
+					t.Errorf("%s: %d panels drawn, want some: %v", st.name, len(images.panels), st.redrawn)
+				}
+			}
+			if len(board.casts) != 1 || len(board.layouts) != 1 {
+				t.Errorf("the storyboard is paid for again: %d and %d calls", len(board.casts), len(board.layouts))
+			}
+		})
+	}
+}
+
+// With a shared bible (rm2v serve, -bible) the saved references win, but a
+// whole picture that is there only for want of a portrait is no choice of
+// anybody: the run after the repair replaces it, as without a shared bible.
+func TestCropFailureIsRetriedWithASharedBible(t *testing.T) {
+	face, art, second := tinyPNG("face"), tinyPNG("art"), tinyPNG("second")
+	broken := errors.New("exit code 1")
+	works := cropper{faces: 1, data: face}
+	type step struct {
+		name     string
+		cropper  *cropper // nil means off
+		calls    int
+		failures int
+		want     [][]byte // references of the character
+		redrawn  bool     // otherwise the run is free and all cache hits
+	}
+	tests := []struct {
+		name   string
+		two    bool // both pictures show the character
+		frozen bool // the bible stays as the first run left it
+		steps  []step
+	}{
+		{"recovers", false, false, []step{
+			{"fails", &cropper{err: broken}, 1, 1, [][]byte{art}, true},
+			{"still fails", &cropper{err: broken}, 1, 1, [][]byte{art}, false},
+			{"repaired", &works, 1, 0, [][]byte{face}, true},
+			{"rerun", &cropper{err: broken}, 0, 0, [][]byte{face}, false},
+			{"off", nil, 0, 0, [][]byte{face}, false},
+		}},
+		{"the bible is not updated", false, true, []step{
+			{"fails", &cropper{err: broken}, 1, 1, [][]byte{art}, true},
+			{"repaired", &cropper{faces: 1, data: face}, 1, 0, [][]byte{face}, true},
+			{"the portrait is cached", &cropper{err: broken}, 0, 0, [][]byte{face}, false},
+		}},
+		{"one of two pictures fails", true, false, []step{
+			{"fails", &cropper{faces: 1, data: face, err: broken, only: second}, 2, 1, [][]byte{face, second}, true},
+			{"repaired", &cropper{faces: 1, data: tinyPNG("other")}, 1, 0, [][]byte{face, tinyPNG("other")}, true},
+			{"rerun", &cropper{err: broken}, 0, 0, [][]byte{face, tinyPNG("other")}, false},
+		}},
+		{"no head", false, false, []step{
+			{"fails", &cropper{err: broken}, 1, 1, [][]byte{art}, true},
+			{"repaired", &cropper{}, 1, 0, [][]byte{art}, false},
+			{"the answer is cached", &cropper{err: broken}, 0, 0, [][]byte{art}, false},
+		}},
+		{"switched off", false, false, []step{
+			{"fails", &cropper{err: broken}, 1, 1, [][]byte{art}, true},
+			{"off", nil, 0, 0, [][]byte{art}, false},
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, images := mangaPipeline(t, t.TempDir())
+			var (
+				bible domain.CharacterBible
+				log   domain.CanonLog
+			)
+			for i, st := range tc.steps {
+				p.RefCropper = nil
+				if st.cropper != nil {
+					p.RefCropper = st.cropper
+				}
+				images.panels, images.sheets = nil, nil
+				req := illustrated()
+				if tc.two {
+					req.Illustrations[1].Data, req.Illustrations[1].Anchors[0].Near = second, "Рен один"
+				}
+				ch, err := log.Resume(domain.CanonChapter{ProjectID: "demo", ChapterIndex: 1, ChapterSHA256: "x", Storyboarder: "x"}, bible)
+				if err != nil {
+					t.Fatal(err)
+				}
+				canon := ch.CanonFor(bible)
+				req.Canon, req.CanonStart = &canon, ch.Start
+				res, err := p.RunManga(context.Background(), project(), req)
+				if err != nil {
+					t.Fatalf("%s: %v", st.name, err)
+				}
+				if i == 0 || !tc.frozen {
+					if bible, log, err = log.Extend(ch, bible, bible, res.Bible); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if res.CropFailures != st.failures || st.cropper != nil && st.cropper.calls != st.calls {
+					t.Errorf("%s: %d failures, want %d; cropper %+v, want %d calls", st.name, res.CropFailures, st.failures, st.cropper, st.calls)
+				}
+				ren, _ := res.Bible.Character("char-2")
+				var got [][]byte
+				for _, ref := range ren.ReferenceImages {
+					data, err := p.Store.Get(context.Background(), ref.Key)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got = append(got, data)
+				}
+				if !reflect.DeepEqual(got, st.want) {
+					t.Errorf("%s: other references: %+v", st.name, ren.ReferenceImages)
+				}
+				// Reference i is of illustration i, in every case above.
+				for i, ref := range ren.ReferenceImages {
+					want := ""
+					if strings.HasPrefix(ref.Key, "refcrop/") {
+						want = ref.Key
+					}
+					if got := res.Illustrations[i].Portrait; got != want {
+						t.Errorf("%s: portrait %q of illustration %d, want %q", st.name, got, i, want)
+					}
+				}
+				if redrawn := len(images.panels) > 0; redrawn != st.redrawn || redrawn != (res.Ledger.Total() > 0) {
+					t.Errorf("%s: %d panels drawn for $%v, want some: %v", st.name, len(images.panels), res.Ledger.Total(), st.redrawn)
+				}
+				if hits := res.Ledger.CacheHits(); !st.redrawn && st.calls == 0 && hits != len(res.Ledger.Entries) {
+					t.Errorf("%s: %d cache hits of %d steps", st.name, hits, len(res.Ledger.Entries))
+				}
+			}
+		})
+	}
+}
+
+// A rerun with a shared bible finds the portrait there instead of the picture,
+// and still tells which illustration it was cut from.
+func TestPortraitKeepsItsIllustrationWithASharedBible(t *testing.T) {
+	for name, second := range map[string]*cropper{
+		"cropper on":  {err: errors.New("must not be called")},
+		"cropper off": nil,
+	} {
+		for _, chosen := range []bool{false, true} { // a picture of the author next to the portrait
+			t.Run(fmt.Sprintf("%s, chosen picture %v", name, chosen), func(t *testing.T) {
+				ctx := context.Background()
+				p, _, images := mangaPipeline(t, t.TempDir())
+				p.RefCropper = &cropper{faces: 1, data: tinyPNG("face")}
+				req := illustrated()
+				req.Canon = &domain.CharacterBible{}
+				first, err := p.RunManga(ctx, project(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				link := first.Illustrations[0].Portrait
+				if link == "" || first.Illustrations[1].Portrait != "" {
+					t.Fatalf("first run: %+v", first.Illustrations)
+				}
+
+				canon := first.Bible
+				if chosen {
+					if err := p.Store.Put(ctx, "mine/ren.png", tinyPNG("mine"), "image/png"); err != nil {
+						t.Fatal(err)
+					}
+					for i := range canon.Characters {
+						if c := &canon.Characters[i]; c.ID == "char-2" {
+							c.ReferenceImages = append(slices.Clone(c.ReferenceImages), domain.AssetRef{Kind: domain.AssetRefImage, Key: "mine/ren.png"})
+						}
+					}
+				}
+				p.RefCropper = nil
+				if second != nil {
+					p.RefCropper = second
+				}
+				images.panels = nil
+				req = illustrated()
+				req.Canon, req.CanonStart = &canon, &domain.CharacterBible{}
+				res, err := p.RunManga(ctx, project(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				saved, err := p.LoadManga(ctx, "demo", 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, ills := range [][]domain.Illustration{res.Illustrations, saved.Illustrations} {
+					if ills[0].Portrait != link || ills[1].Portrait != "" {
+						t.Errorf("portraits %q and %q, want %q and none", ills[0].Portrait, ills[1].Portrait, link)
+					}
+				}
+				got, _ := res.Bible.Character("char-2")
+				want, _ := canon.Character("char-2")
+				if !reflect.DeepEqual(got.ReferenceImages, want.ReferenceImages) {
+					t.Errorf("references %+v, want %+v", got.ReferenceImages, want.ReferenceImages)
+				}
+				if res.CropFailures != 0 || second != nil && second.calls != 0 || !chosen && len(images.panels) != 0 {
+					t.Errorf("%d crop failures, cropper %+v, %d panels redrawn", res.CropFailures, second, len(images.panels))
+				}
+			})
+		}
+	}
+}
+
+// References of a shared bible that did not come from this document stay, and
+// the cropper is not even asked.
+func TestCropLeavesChosenReferences(t *testing.T) {
+	art := illustrated().Illustrations[0]
+	h := sha256.Sum256(art.Data)
+	whole := "illustration/" + hex.EncodeToString(h[:])
+	for name, keys := range map[string][]string{
+		"sheet":                      {"charsheet/a"},
+		"chosen by the user":         {"mine/ren.png"},
+		"picture of another book":    {"illustration/other"},
+		"portrait":                   {"refcrop/a"},
+		"chosen next to the picture": {whole, "mine/ren.png"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, _, _ := mangaPipeline(t, t.TempDir())
+			crop := &cropper{faces: 1, data: tinyPNG("face")}
+			p.RefCropper = crop
+			ren := domain.MangaCharacter{ID: "char-2", Name: "Рен"}
+			for _, key := range keys {
+				if err := p.Store.Put(context.Background(), key, tinyPNG("kept"), "image/png"); err != nil {
+					t.Fatal(err)
+				}
+				ren.ReferenceImages = append(ren.ReferenceImages, domain.AssetRef{Kind: domain.AssetRefImage, Key: key})
+			}
+			req := illustrated()
+			req.Canon = &domain.CharacterBible{Characters: []domain.MangaCharacter{{ID: "char-1", Name: "Аки"}, ren}}
+			res, err := p.RunManga(context.Background(), project(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := res.Bible.Character("char-2"); crop.calls != 0 || !reflect.DeepEqual(got.ReferenceImages, ren.ReferenceImages) {
+				t.Errorf("%d calls, references %+v", crop.calls, got.ReferenceImages)
+			}
+		})
+	}
+}
+
+// The next chapter chooses the references anew: a portrait of an earlier
+// document does not pile up next to them.
+func TestPortraitsAreReplaced(t *testing.T) {
+	p, _, _ := mangaPipeline(t, t.TempDir())
+	p.RefCropper = &cropper{faces: 1, data: tinyPNG("face")}
+	proj := project()
+	proj.Chapters = append(proj.Chapters, domain.Chapter{ID: "demo-ch002", Index: 2, Text: "Рен вышел во двор.\nРен ждал.\nСнег шёл до ночи."})
+	if _, err := p.RunManga(context.Background(), proj, illustrated()); err != nil {
+		t.Fatal(err)
+	}
+	p.RefCropper = nil
+	req := illustrated()
+	req.Chapter = 2
+	res, err := p.RunManga(context.Background(), proj, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ren, _ := res.Bible.Character("char-2"); len(ren.ReferenceImages) != 1 || !strings.HasPrefix(ren.ReferenceImages[0].Key, "illustration/") {
+		t.Errorf("references %+v", ren.ReferenceImages)
+	}
+}
+
+func TestCanceledCropStopsTheRun(t *testing.T) {
+	p, _, images := mangaPipeline(t, t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p.RefCropper = &cropper{err: context.Canceled, onRun: cancel}
+	res, err := p.RunManga(ctx, project(), illustrated())
+	if !errors.Is(err, context.Canceled) || res.CropFailures != 0 || len(images.panels) != 0 {
+		t.Errorf("got %v, %d failures, %d panels", err, res.CropFailures, len(images.panels))
 	}
 }

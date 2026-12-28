@@ -12,6 +12,9 @@ const STATUSES = { queued: 'в очереди', running: 'выполняется
 const STAGES = { queued: 'ожидание', running: 'работает пайплайн', exporting: 'запись файлов', done: 'завершено' };
 const CHAPTER_STATUSES = { uploaded: 'загружена', drawn: 'отрисована' };
 const BALLOONS = { speech: 'реплика', thought: 'мысль', shout: 'крик', whisper: 'шёпот', narration: 'рассказчик' };
+const STORYBOARDERS = {
+  'claude-cli': 'Claude CLI ($0 по подписке)', anthropic: 'Anthropic API', fake: 'Заглушка (fake, тест)',
+};
 const TRAITS = {
   hair: 'Волосы', eyes: 'Глаза', outfit: 'Одежда', build: 'Телосложение', marks: 'Приметы', notes: 'Заметки', tags: 'Теги',
 };
@@ -30,6 +33,7 @@ const HINTS = {
 const RIGHTS_MISSING = 'Выберите основание прав: без него исходник нельзя обработать.';
 
 const state = {
+  storyboarder: '', // the default of the service, empty until it is known
   projects: [],
   project: null, // with its chapters
   chapterId: '',
@@ -148,6 +152,22 @@ function formError(form, message, field) {
 const chapter = () => (state.project ? state.project.chapters.find((c) => c.id === state.chapterId) : undefined);
 const isFinal = (job) => ['succeeded', 'failed', 'canceled'].includes(job.status);
 const isBusy = () => state.submitting || state.loading || state.poller !== null;
+
+/** Reads who can write the storyboard. A choice of the user stays while it is offered. */
+async function loadConfig() {
+  const { storyboarder, storyboarders } = await api('/config');
+  const select = $('storyboarder-select');
+  const chosen = select.value === state.storyboarder ? storyboarder : select.value;
+  state.storyboarder = storyboarder;
+  select.replaceChildren(...storyboarders.map((name) => {
+    const option = document.createElement('option');
+    option.value = name;
+    option.textContent = STORYBOARDERS[name] || name;
+    return option;
+  }));
+  select.value = storyboarders.includes(chosen) ? chosen : storyboarder;
+  select.disabled = false;
+}
 
 async function loadProjects() {
   state.projects = (await api('/projects')).projects || [];
@@ -875,6 +895,8 @@ async function generate(fields) {
     illustrations: fields.illustrations.checked,
     discard_edits: fields.discard_edits.checked,
   };
+  // Empty until /config is read: then the service takes its default.
+  if (fields.storyboarder.value) body.storyboarder = fields.storyboarder.value;
   if (fields.style.value.trim()) body.style = fields.style.value.trim();
   const view = state.view;
   const sent = formSettings();
@@ -893,7 +915,7 @@ async function refreshAll() {
   clearNotice();
   state.version += 1;
   try {
-    await loadProjects();
+    await Promise.all([loadProjects(), loadConfig()]);
     if (state.project) await refresh();
   } catch (err) {
     notify(err);
@@ -929,6 +951,16 @@ function wire() {
 
 async function start() {
   wire();
+  const config = settle(loadConfig());
+  await openAddress();
+  // Last, because opening a project clears the notice. An error shown already
+  // most likely has the same cause.
+  const { error } = await config;
+  if (error && $('notice').hidden) notify(error);
+}
+
+/** Opens what the address names. */
+async function openAddress() {
   const [projectId, chapterId, tab] = readAddress();
   try {
     await loadProjects();

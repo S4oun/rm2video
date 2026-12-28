@@ -340,3 +340,46 @@ func TestStoryboarderLogsCarryNoText(t *testing.T) {
 		}
 	}
 }
+
+// Both ways to reach Claude share these rules: SDXL reads only English, the
+// reader of a Russian chapter only Russian.
+func TestMangaPromptsRules(t *testing.T) {
+	m, err := NewMangaPrompts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	chars, err := m.CharacterBible(charsRequest(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout, err := m.Layout(layoutRequest(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name   string
+		prompt StructuredPrompt
+		want   []string
+	}{
+		{"characters", chars, []string{"first person", `"я"`, "Рассказчик", "A pronoun is never a name", "in English whatever the language", "Danbooru tags", "Illustrious"}},
+		{"layout", layout, []string{"in English whatever the language", "this very moment of the chapter", "knows no names", "Russian for a Russian chapter", "first-person narrator", "mood"}},
+	}
+	for _, tc := range tests {
+		for _, want := range tc.want {
+			if !strings.Contains(tc.prompt.System, want) {
+				t.Errorf("%s: the system prompt misses %q", tc.name, want)
+			}
+		}
+		if !strings.Contains(tc.prompt.User, "Ты опять опоздала") || strings.Contains(tc.prompt.System, "Ты опять опоздала") {
+			t.Errorf("%s: the chapter belongs in the user prompt only", tc.name)
+		}
+		if !json.Valid(tc.prompt.Schema) || tc.prompt.Check("{}") == nil {
+			t.Errorf("%s: no schema or no check", tc.name)
+		}
+	}
+	bad := layoutRequest(t)
+	bad.Style = "oil"
+	if _, err := m.Layout(bad, nil); err == nil {
+		t.Error("an unknown style is accepted")
+	}
+}

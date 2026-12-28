@@ -83,6 +83,32 @@ type PageComposer interface {
 	Compose(ctx context.Context, req ComposeRequest) (ComposedPage, error)
 }
 
+// CropRequest is one illustration of the source document.
+type CropRequest struct {
+	Image []byte // PNG or JPEG
+}
+
+// Portrait is what a RefCropper found. Generated.Data is a PNG of the head and
+// shoulders, set only if Faces is 1: with several heads nobody can tell whose
+// portrait is wanted.
+type Portrait struct {
+	Generated
+	Faces int // heads found; more than one may be reported as 2
+}
+
+// RefCropper cuts the portrait of a character out of an illustration, for the
+// image generator to take the face from. A picture without a head is a result,
+// not an error.
+//
+// Name identifies the tool and its settings and is part of the cache key.
+// EstimateCrop must not be lower than what Crop will be billed; a local tool
+// bills nothing.
+type RefCropper interface {
+	Name() string
+	EstimateCrop(ctx context.Context, req CropRequest) (float64, error)
+	Crop(ctx context.Context, req CropRequest) (Portrait, error)
+}
+
 // MangaRepository persists what a manga run made of a chapter. LoadManga
 // returns ErrNotFound, wrapped, for a chapter that was never saved, and so
 // does LoadMangaStart. The start is kept apart from the result: it is saved

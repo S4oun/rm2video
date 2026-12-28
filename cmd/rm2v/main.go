@@ -33,8 +33,11 @@
 //
 // rm2v manga turns a chapter of a .txt, .docx or .epub into manga pages instead of
 // a video: PNG, CBZ and a review sheet (docs/adr/0020-story-to-manga.md). Its
-// storyboard comes from Claude with -storyboarder anthropic, its pages from the
-// typesetter of workers/ml with -composer rm2v-manga; both are fakes by default. rm2v manga regen redraws
+// storyboard comes from Claude with -storyboarder anthropic (the API) or
+// claude-cli (the claude program and its subscription), its pages from the
+// typesetter of workers/ml with -composer rm2v-manga; both are fakes by
+// default. If rm2v-refcrop of workers/ml is installed, it cuts portraits out of
+// the illustrations of the document. rm2v manga regen redraws
 // one panel of a saved chapter, rm2v manga edit-balloon changes its lettering.
 //
 // rm2v serve offers the same manga steps to a web client over HTTP: upload a

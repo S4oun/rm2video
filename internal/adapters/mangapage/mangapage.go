@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"rm2video/internal/adapters/logkit"
+	"rm2video/internal/adapters/prockit"
 	"rm2video/internal/domain"
 	"rm2video/internal/ports"
 )
@@ -146,7 +147,7 @@ func (c *Composer) probe(parent context.Context, timeout time.Duration) error {
 		return fmt.Errorf("rm2v-manga: run %s: %w", c.command[0], err)
 	case res.exitCode != 0:
 		return fmt.Errorf("rm2v-manga: %s --help failed; install it with %s: exit code %d: %s",
-			command, install, res.exitCode, cmp.Or(tail(res.stderr), "no error output"))
+			command, install, res.exitCode, cmp.Or(prockit.Tail(res.stderr), "no error output"))
 	}
 	return nil
 }
@@ -162,16 +163,10 @@ func newComposer(cfg Config, r runner) (*Composer, error) {
 	if !c.style.Valid() {
 		return nil, fmt.Errorf("rm2v-manga: unknown page style %q (want %s, %s or %s)", c.style, StyleNone, StyleBWScreentone, StyleColor)
 	}
-	if isPython(cfg.Bin) {
+	if prockit.IsPython(cfg.Bin) {
 		c.command = append(c.command, "-m", module)
 	}
 	return c, nil
-}
-
-// isPython tells an interpreter from the tool itself by its file name.
-func isPython(bin string) bool {
-	name := strings.TrimSuffix(strings.ToLower(filepath.Base(bin)), ".exe")
-	return name == "py" || strings.HasPrefix(name, "python")
 }
 
 // Name identifies the recipe: the tool, its settings and the page size.
@@ -312,7 +307,7 @@ func (c *Composer) run(ctx context.Context, number int, page pageSpec, specPath,
 	case res.exitCode != 0:
 		// The tool may quote a balloon it could not fit.
 		code := fmt.Sprintf("exit code %d", res.exitCode)
-		return ports.HideFromLog(errors.New(code+": "+cmp.Or(tail(res.stderr), "no error output")), code)
+		return ports.HideFromLog(errors.New(code+": "+cmp.Or(prockit.Tail(res.stderr), "no error output")), code)
 	}
 	return c.checkWarnings(ctx, number, res.stderr)
 }
@@ -407,15 +402,4 @@ func describe(page domain.MangaPage, given pageSpec) (json.RawMessage, error) {
 		return nil, fmt.Errorf("encode balloons layout: %w", err)
 	}
 	return raw, nil
-}
-
-// tail is the end of the tool's error output: a Python traceback has the
-// reason in its last line.
-func tail(s string) string {
-	const most = 1000
-	s = strings.TrimSpace(s)
-	if len(s) > most {
-		s = s[len(s)-most:]
-	}
-	return strings.ToValidUTF8(s, "")
 }

@@ -27,7 +27,7 @@ func newMangaChange(name string) *mangaChange {
 	c.flags.register(c.fs)
 	c.fs.Usage = func() {
 		_, _ = fmt.Fprintf(c.fs.Output(), "Usage:\n%s\nRepeat the image, style and composer flags of the run that drew the chapter: "+
-			"everything else comes from the cache.\n-storyboarder and -llm-model are accepted for that, but no storyboarder is called.\n"+
+			"everything else comes from the cache.\n-storyboarder, -llm-model, -claude-bin, -claude-timeout and -refcrop-bin are accepted for that, but none of these tools is called.\n"+
 			"-reading and -manga-style default to those of the chapter.\n\nFlags of manga %s:\n", mangaUsage, name)
 		c.fs.PrintDefaults()
 	}
@@ -47,8 +47,8 @@ func (c *mangaChange) parse(args []string) error {
 	if c.panel == "" {
 		return errors.New("-panel is required")
 	}
-	if name := c.flags.storyboarder; name != "fake" && name != "anthropic" {
-		return fmt.Errorf("unknown -storyboarder %q: want fake or anthropic", name)
+	if name := c.flags.storyboarder; name != fakeBoard && name != "anthropic" && name != claudeCLI {
+		return unknownStoryboarder(name)
 	}
 	return c.flags.checkDual()
 }

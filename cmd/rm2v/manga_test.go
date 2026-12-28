@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"image"
 	"image/png"
 	"io"
 	"os"
@@ -26,6 +25,7 @@ type mangaSummary struct {
 	CacheHits     int      `json:"cache_hits"`
 	Steps         int      `json:"steps"`
 	Illustrations int      `json:"illustrations"`
+	Portraits     int      `json:"portraits"`
 	Pages         []string `json:"pages"`
 	CBZ           string   `json:"cbz"`
 	Sheet         string   `json:"sheet"`
@@ -114,42 +114,9 @@ func TestMangaFromText(t *testing.T) {
 }
 
 func TestMangaFromDocx(t *testing.T) {
-	var pic, doc bytes.Buffer
-	if err := png.Encode(&pic, image.NewGray(image.Rect(0, 0, 2, 2))); err != nil {
-		t.Fatal(err)
-	}
-	const ns = `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ` +
-		`xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"`
-	var body strings.Builder
-	for _, line := range strings.Split("Рен.\n<pic>\nГлава 1\nКогда Аки вышла, её уже ждал Рен.\nОна ждала, и Рен молчал.\nУтро было тихим, и Аки молчала.", "\n") {
-		if line == "<pic>" {
-			body.WriteString(`<w:p><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p>`)
-			continue
-		}
-		body.WriteString(`<w:p><w:r><w:t>` + line + `</w:t></w:r></w:p>`)
-	}
-	zw := zip.NewWriter(&doc)
-	for name, data := range map[string]string{
-		"word/document.xml": `<w:document ` + ns + `><w:body>` + body.String() + `</w:body></w:document>`,
-		"word/_rels/document.xml.rels": `<Relationships><Relationship Id="rId1" Target="media/a.png" ` +
-			`Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"/></Relationships>`,
-		"word/media/a.png": pic.String(),
-	} {
-		w, err := zw.Create(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := w.Write([]byte(data)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-
 	dir := t.TempDir()
-	in, out := write(t, filepath.Join(dir, "book.DOCX"), doc.Bytes()), filepath.Join(dir, "out")
-	s := runManga(t, "-in", in, "-out", out)
+	in, out := write(t, filepath.Join(dir, "book.DOCX"), illustratedDocx(t)), filepath.Join(dir, "out")
+	s := runManga(t, "-in", in, "-out", out, "-refcrop-bin", "off")
 	if html := read(t, s.Sheet); s.Illustrations != 1 || !strings.Contains(html, "референс: Рен") || !strings.Contains(html, "assets/illustration/") {
 		t.Errorf("the illustration did not become a reference: %+v", s)
 	}
@@ -189,6 +156,11 @@ func TestMangaRefusesBadArguments(t *testing.T) {
 		{"directions disagree", []string{"-in", txt, "-reading", "rtl", "-reading-dir", "ltr"}, "-reading rtl contradicts -reading-dir ltr"},
 		{"storyboarder", []string{"-in", txt, "-storyboarder", "gpt"}, `unknown -storyboarder "gpt"`},
 		{"storyboarder without a key", []string{"-in", txt, "-storyboarder", "anthropic"}, "-storyboarder anthropic needs the ANTHROPIC_API_KEY"},
+		{"claude without the CLI", []string{"-in", txt, "-claude-bin", "claude"}, "-claude-bin needs -storyboarder claude-cli"},
+		{"timeout without the CLI", []string{"-in", txt, "-claude-timeout", "5m"}, "-claude-timeout needs -storyboarder claude-cli"},
+		{"no time for claude", []string{"-in", txt, "-storyboarder", "claude-cli", "-claude-timeout", "0s"}, "-claude-timeout 0s: want more than 0"},
+		{"claude is not installed", []string{"-in", txt, "-storyboarder", "claude-cli", "-claude-bin", filepath.Join(dir, "none")}, "-claude-bin"},
+		{"portrait finder is not installed", []string{"-in", txt, "-out", out, "-rights", "own", "-refcrop-bin", filepath.Join(dir, "none")}, "-refcrop-bin"},
 		{"composer", []string{"-in", txt, "-composer", "latex"}, `unknown -composer "latex"`},
 		{"composer is not installed", []string{"-in", txt, "-composer", "rm2v-manga", "-manga-bin", filepath.Join(dir, "none")}, "-manga-bin"},
 		{"layout", []string{"-in", txt, "-layout", "spiral"}, `unknown -layout "spiral"`},

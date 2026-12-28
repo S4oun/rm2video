@@ -249,6 +249,17 @@ type Illustration struct {
 	ContentType string               `json:"content_type"` // image/png or image/jpeg
 	Data        []byte               `json:"-"`
 	Anchors     []IllustrationAnchor `json:"anchors"`
+	// Portrait is the asset key of the face cut out of the picture, if it
+	// became a reference in place of the whole picture.
+	Portrait string `json:"portrait,omitempty"`
+}
+
+// ReferenceOf reports whether c has the picture, or the portrait cut out of
+// it, among its references.
+func (ill Illustration) ReferenceOf(c MangaCharacter) bool {
+	return slices.ContainsFunc(c.ReferenceImages, func(r AssetRef) bool {
+		return strings.HasSuffix(r.Key, "/"+ill.SHA256) || ill.Portrait != "" && r.Key == ill.Portrait
+	})
 }
 
 // IllustrationAnchor is one place an illustration stands in the document.

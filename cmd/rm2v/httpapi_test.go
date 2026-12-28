@@ -119,9 +119,33 @@ type testAPI struct {
 
 const allowedOrigin = "http://localhost:3000"
 
+// namedBoard is a storyboarder with a name of its own that counts its layouts.
+type namedBoard struct {
+	fake.Storyboarder
+	name    string
+	layouts atomic.Int32
+}
+
+func (b *namedBoard) Name() string { return b.name }
+
+func (b *namedBoard) WriteLayout(ctx context.Context, req ports.LayoutRequest) (domain.MangaChapter, ports.LLMCall, error) {
+	b.layouts.Add(1)
+	return b.Storyboarder.WriteLayout(ctx, req)
+}
+
 // newTestAPI is the service over fakes, writing to out.
 func newTestAPI(t *testing.T, out string) *testAPI {
 	t.Helper()
+	return newTestAPIWith(t, out, &namedBoard{name: fakeBoard})
+}
+
+// newTestAPIWith offers the given storyboarders, the default first.
+func newTestAPIWith(t *testing.T, out string, boards ...*namedBoard) *testAPI {
+	t.Helper()
+	byName, names := map[string]*namedBoard{}, []string{}
+	for _, b := range boards {
+		byName[b.name], names = b, append(names, b.name)
+	}
 	store, err := fsstore.New(out)
 	if err != nil {
 		t.Fatal(err)
@@ -135,11 +159,11 @@ func newTestAPI(t *testing.T, out string) *testAPI {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.svc = newService(store, out, log, func(s domain.MangaSettings, maxUSD float64) (*app.Pipeline, error) {
+	a.svc = newService(store, out, log, func(s domain.MangaSettings, storyboarder string, maxUSD float64) (*app.Pipeline, error) {
 		p := mangaPipeline(store, a.images, a.pages, log, s.Style, maxUSD)
-		p.Storyboarder = fake.Storyboarder{}
+		p.Storyboarder = byName[storyboarder]
 		return p, nil
-	}, "", 1)
+	}, names, "", 1)
 	if err := a.svc.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -441,6 +465,54 @@ func TestAPIOverAProjectOfTheCLI(t *testing.T) {
 	b := decode[domain.CharacterBible](t, a.get("/api/v1/projects/demo/bible"), http.StatusOK)
 	if len(b.Characters) != 3 || a.images.sheets.Load() != 1 {
 		t.Errorf("%d new sheets, bible %+v", a.images.sheets.Load(), b)
+	}
+}
+
+func TestAPIStoryboarder(t *testing.T) {
+	cli, other := &namedBoard{name: claudeCLI}, &namedBoard{name: fakeBoard}
+	a := newTestAPIWith(t, t.TempDir(), cli, other)
+	w := a.get("/api/v1/config")
+	if want := `{"storyboarder":"claude-cli","storyboarders":["claude-cli","fake"]}` + "\n"; w.Code != http.StatusOK || w.Body.String() != want ||
+		w.Header().Get("Content-Type") != "application/json; charset=utf-8" || w.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("config: %d %v %s", w.Code, w.Header(), w.Body)
+	}
+	w = a.post("/api/v1/config", `{"storyboarder":"fake"}`)
+	wantError(t, "config is read-only", w, http.StatusMethodNotAllowed, codeMethod)
+	if w.Header().Get("Allow") != "GET, HEAD" {
+		t.Errorf("Allow %q", w.Header().Get("Allow"))
+	}
+
+	chapter := a.upload(a.project("demo"), demoText)
+	for _, name := range []string{"anthropic", "gpt", "FAKE", " fake", strings.Repeat("x", 5000)} {
+		w := a.post(chapter+"/generate", fmt.Sprintf(`{"storyboarder":%q}`, name))
+		wantError(t, name, w, http.StatusBadRequest, app.CodeInvalidRequest)
+		if !strings.Contains(w.Body.String(), "claude-cli, fake") || w.Body.Len() > 300 {
+			t.Errorf("%.20s: %s", name, w.Body)
+		}
+	}
+	wantError(t, "number", a.post(chapter+"/generate", `{"storyboarder":1}`), http.StatusBadRequest, app.CodeInvalidRequest)
+	if jobs := decode[struct{ Jobs []domain.Job }](t, a.get(chapter+"/jobs"), http.StatusOK).Jobs; len(jobs) != 0 {
+		t.Errorf("refused requests left jobs %+v", jobs)
+	}
+
+	for _, tc := range []struct {
+		body             string
+		cliRuns, theFake int32
+	}{
+		{`{"storyboarder":"fake"}`, 0, 1},
+		{``, 1, 1},
+		{`{"storyboarder":""}`, 1, 1}, // the same question: from the cache
+		{`{"storyboarder":"claude-cli","reading_dir":"rtl"}`, 2, 1},
+	} {
+		a.succeed(a.post(chapter+"/generate", tc.body))
+		if cli.layouts.Load() != tc.cliRuns || other.layouts.Load() != tc.theFake {
+			t.Errorf("after %s: claude-cli %d, fake %d", tc.body, cli.layouts.Load(), other.layouts.Load())
+		}
+	}
+	// A change of a panel asks no storyboarder.
+	a.succeed(a.post(chapter+"/regen", `{"panel":1}`))
+	if cli.layouts.Load() != 2 || other.layouts.Load() != 1 {
+		t.Error("regen asked for a storyboard")
 	}
 }
 
