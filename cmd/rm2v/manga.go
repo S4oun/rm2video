@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,12 +17,15 @@ import (
 	"strconv"
 	"strings"
 
+	"rm2video/internal/adapters/anthropic"
 	"rm2video/internal/adapters/fake"
 	"rm2video/internal/adapters/fsstore"
+	"rm2video/internal/adapters/mangapage"
 	"rm2video/internal/adapters/sysclock"
 	"rm2video/internal/app"
 	"rm2video/internal/domain"
 	"rm2video/internal/ingest"
+	"rm2video/internal/ports"
 )
 
 const mangaUsage = `       rm2v manga -in <file.txt|file.docx> -rights <basis> [flags]
@@ -29,22 +33,31 @@ const mangaUsage = `       rm2v manga -in <file.txt|file.docx> -rights <basis> [
 `
 
 // manga turns one chapter of a text into manga pages
-// (docs/adr/0020-story-to-manga.md). The storyboarder and the typesetter are
-// fakes for now; the pictures come from -image.
+// (docs/adr/0020-story-to-manga.md). The storyboard comes from -storyboarder,
+// the pictures from -image and the pages from -composer; all are fakes unless
+// chosen by flag.
 func manga(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("rm2v manga", flag.ExitOnError)
 	in := fs.String("in", "", "path to a .txt or .docx file")
 	out := fs.String("out", "out", "output directory for assets and project files")
 	chapter := fs.Int("chapter", 1, "chapter index to draw")
 	rights := fs.String("rights", "", "required: basis for adapting the source: own | licensed | public_domain")
-	dir := fs.String("reading-dir", string(domain.ReadLTR), "reading direction of the pages: ltr | rtl")
+	var dir readingFlags
+	dir.register(fs)
 	kind := fs.String("manga-style", string(domain.StyleBWManga), "bw_manga | color_webtoon")
-	style := fs.String("style", "", "words added to the prompt of -manga-style")
+	style := fs.String("style", "", "words added to the prompt of -manga-style; for the filter of the finished page see -page-style")
 	maxUSD := fs.Float64("max-usd", 1, "spending limit for this run in USD; cache hits are free")
 	useIllustrations := fs.Bool("illustrations", true,
 		"use pictures embedded in a .docx as references of the character named next to them")
 	var images imageFlags
 	images.register(fs)
+	// Only here: a video keyframe must not start to need another custom node.
+	fs.BoolVar(&images.comfy.DualPanel, "comfyui-dual", false,
+		"draw a panel of two characters with the panel_dual workflow; needs the ComfyUI-ppm custom node")
+	storyboarder := fs.String("storyboarder", "fake", "who writes the character bible and the pages: fake | anthropic (key from $ANTHROPIC_API_KEY)")
+	llmModel := fs.String("llm-model", anthropic.DefaultModel, "Claude model for -storyboarder anthropic")
+	var pages composerFlags
+	pages.register(fs)
 	logLevel := registerLogLevel(fs)
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parse flags: %w", err)
@@ -58,6 +71,21 @@ func manga(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	if *in == "" {
 		return errors.New("-in is required")
+	}
+	readingDir, err := dir.value(fs)
+	if err != nil {
+		return err
+	}
+	board, err := newStoryboarder(*storyboarder, *llmModel, log)
+	if err != nil {
+		return err
+	}
+	if images.comfy.DualPanel && images.provider == "fake" {
+		return errors.New("-comfyui-dual needs -image comfyui")
+	}
+	composer, err := pages.build(ctx, fs, domain.MangaStyle(*kind), log)
+	if err != nil {
+		return err
 	}
 
 	id := strings.TrimSuffix(filepath.Base(*in), filepath.Ext(*in))
@@ -87,9 +115,9 @@ func manga(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 	p := &app.Pipeline{
-		Storyboarder: fake.Storyboarder{},
+		Storyboarder: board,
 		Images:       generator,
-		Composer:     fake.Composer{},
+		Composer:     composer,
 		Store:        store,
 		Repo:         store,
 		Manga:        store,
@@ -99,8 +127,11 @@ func manga(ctx context.Context, args []string, stdout io.Writer) error {
 		MaxUSD:       *maxUSD,
 		Logger:       log,
 	}
+	if *storyboarder == "anthropic" && !isSet(fs, "max-usd") {
+		fmt.Fprint(os.Stderr, defaultLimitWarning(*maxUSD))
+	}
 	res, err := p.RunManga(ctx, proj, app.MangaRequest{
-		Chapter: *chapter, ReadingDir: domain.ReadingDir(*dir), Style: domain.MangaStyle(*kind),
+		Chapter: *chapter, ReadingDir: readingDir, Style: domain.MangaStyle(*kind),
 		Illustrations: doc.Illustrations,
 	})
 	if err != nil {
@@ -130,6 +161,113 @@ func manga(ctx context.Context, args []string, stdout io.Writer) error {
 		"cbz":           files.cbz,
 		"sheet":         files.sheet,
 	})
+}
+
+// readingFlags are -reading-dir and its short name -reading.
+type readingFlags struct{ dir, short string }
+
+func (f *readingFlags) register(fs *flag.FlagSet) {
+	fs.StringVar(&f.dir, "reading-dir", string(domain.ReadLTR), "reading direction of the pages: ltr | rtl")
+	fs.StringVar(&f.short, "reading", string(domain.ReadLTR), "short name of -reading-dir")
+}
+
+// value is the direction chosen by either name. An unknown one is refused by
+// the pipeline.
+func (f readingFlags) value(fs *flag.FlagSet) (domain.ReadingDir, error) {
+	if !isSet(fs, "reading") {
+		return domain.ReadingDir(f.dir), nil
+	}
+	if isSet(fs, "reading-dir") && f.dir != f.short {
+		return "", fmt.Errorf("-reading %s contradicts -reading-dir %s: they are the same setting, give one", f.short, f.dir)
+	}
+	return domain.ReadingDir(f.short), nil
+}
+
+// isSet reports whether the flag was given on the command line.
+func isSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })
+	return set
+}
+
+// defaultLimitWarning is for a paid storyboard under the default limit: the
+// character bible may be paid for before the pages turn out not to fit.
+func defaultLimitWarning(maxUSD float64) string {
+	return fmt.Sprintf("rm2v: -max-usd is not set, the limit is $%.2f: the run may pay for the character bible and stop before the pages; "+
+		"-max-usd 5 is usually enough, the bill is usually far lower\n", maxUSD)
+}
+
+// newStoryboarder picks the MangaStoryboarder. As with -llm, a key in the
+// environment alone never switches the paid one on.
+func newStoryboarder(name, model string, log *slog.Logger) (ports.MangaStoryboarder, error) {
+	switch name {
+	case "fake":
+		return fake.Storyboarder{}, nil
+	case "anthropic":
+		api, err := claudeAPI("-storyboarder", model, log)
+		if err != nil {
+			return nil, err
+		}
+		s, err := anthropic.NewStoryboarder(api)
+		if err != nil {
+			return nil, fmt.Errorf("configure storyboarder: %w", err)
+		}
+		return s, nil
+	}
+	return nil, fmt.Errorf("unknown -storyboarder %q: want fake or anthropic", name)
+}
+
+// composerFlags choose the PageComposer and set it up.
+type composerFlags struct {
+	provider, bin, layout, pageStyle string
+}
+
+func (f *composerFlags) register(fs *flag.FlagSet) {
+	fs.StringVar(&f.provider, "composer", "fake", "who typesets the pages: fake (empty boxes for balloons) | rm2v-manga (the tool of workers/ml)")
+	fs.StringVar(&f.bin, "manga-bin", mangapage.DefaultBin,
+		"rm2v-manga executable; python or py runs it as python -m rm2v_ml.manga_page")
+	fs.StringVar(&f.layout, "layout", string(mangapage.LayoutGrid),
+		"rm2v-manga: grid | webtoon (one vertical strip); a page of 5 or 6 panels is always a strip")
+	fs.StringVar(&f.pageStyle, "page-style", "",
+		"rm2v-manga: filter of the art on the page: none | bw_screentone | color (default bw_screentone for bw_manga, color for color_webtoon)")
+}
+
+// build checks the settings whoever typesets, so a typo is never ignored. The
+// fake can do none of them and says so rather than draw something else.
+func (f composerFlags) build(ctx context.Context, fs *flag.FlagSet, kind domain.MangaStyle, log *slog.Logger) (ports.PageComposer, error) {
+	layout, style := mangapage.Layout(f.layout), mangapage.ArtStyle(f.pageStyle)
+	if !layout.Valid() {
+		return nil, fmt.Errorf("unknown -layout %q: want grid or webtoon", f.layout)
+	}
+	if !isSet(fs, "page-style") {
+		style = mangapage.StyleBWScreentone
+		if kind == domain.StyleColorWebtoon {
+			style = mangapage.StyleColor
+		}
+	}
+	if !style.Valid() {
+		return nil, fmt.Errorf("unknown -page-style %q: want none, bw_screentone or color", f.pageStyle)
+	}
+	switch f.provider {
+	case "fake":
+		if layout != mangapage.LayoutGrid {
+			return nil, fmt.Errorf("-layout %s needs -composer rm2v-manga", layout)
+		}
+		if isSet(fs, "page-style") {
+			return nil, errors.New("-page-style needs -composer rm2v-manga")
+		}
+		if isSet(fs, "manga-bin") {
+			return nil, errors.New("-manga-bin needs -composer rm2v-manga")
+		}
+		return fake.Composer{}, nil
+	case "rm2v-manga":
+		c, err := mangapage.New(ctx, mangapage.Config{Bin: f.bin, Layout: layout, Style: style, Logger: log})
+		if err != nil {
+			return nil, fmt.Errorf("-composer rm2v-manga (see -manga-bin): %w", err)
+		}
+		return c, nil
+	}
+	return nil, fmt.Errorf("unknown -composer %q: want fake or rm2v-manga", f.provider)
 }
 
 // readSource reads a .docx or, for any other extension, plain text.

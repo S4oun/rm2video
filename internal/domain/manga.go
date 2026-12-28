@@ -140,6 +140,37 @@ const (
 // Valid reports whether s is a known slot.
 func (s PanelSlot) Valid() bool { return s == PanelLeft || s == PanelCenter || s == PanelRight }
 
+// Place is the slot in the words of a panel's action, see PanelActionSeparator.
+func (s PanelSlot) Place() string {
+	if s == PanelCenter {
+		return "in the center"
+	}
+	return "on the " + string(s)
+}
+
+// PanelActionSeparator joins the parts of Shot.Action of a manga panel: what
+// happens, then "<name> <PanelSlot.Place>, <details>" per character in the
+// order of Shot.Characters, then the place if it is known. An image adapter
+// may split the action at it to tell the characters apart, so every part goes
+// through PanelActionText.
+const PanelActionSeparator = "; "
+
+// PanelActionText makes a text safe to be, or to be in, one part of a panel's
+// action: its semicolons become commas. A character's name must go through it
+// both when an action is written and when it is read.
+func PanelActionText(s string) string {
+	if !strings.Contains(s, ";") {
+		return s
+	}
+	var kept []string
+	for _, part := range strings.Split(s, ";") {
+		if part = strings.TrimSpace(part); part != "" {
+			kept = append(kept, part)
+		}
+	}
+	return strings.Join(kept, ", ")
+}
+
 // PanelCharacter is one character visible in a panel.
 type PanelCharacter struct {
 	ID      string    `json:"id"`

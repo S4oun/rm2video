@@ -26,7 +26,7 @@ const (
 
 // task is one structured LLM call: the prompt and how to check the answer.
 type task struct {
-	step      string // "bible" or "scenes", for errors
+	step      string // "bible", "scenes", "charbible" or "layout", for errors
 	system    string
 	prompt    string
 	maxTokens int

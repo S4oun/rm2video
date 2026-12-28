@@ -392,29 +392,29 @@ func (p *Pipeline) drawPanels(
 // fixed traits of the characters are not here: drawStill passes them word for
 // word as the appearance of each. Lettering is left out, the picture must be
 // clean, so an edited line does not redraw the panel.
+//
+// The form of the action is a contract with the image adapters, see
+// domain.PanelActionSeparator.
 func panelShot(panel domain.MangaPanel, bible domain.CharacterBible) domain.Shot {
-	parts := []string{panel.Action}
+	parts := []string{domain.PanelActionText(panel.Action)}
 	var ids []string
 	for _, c := range panel.Characters {
 		ids = append(ids, c.ID)
 		known, _ := bible.Character(c.ID) // checked by the linter
-		who := known.Name + " in the " + string(c.Slot)
-		if c.Slot != domain.PanelCenter {
-			who = known.Name + " on the " + string(c.Slot)
-		}
+		who := domain.PanelActionText(known.Name) + " " + c.Slot.Place()
 		for _, detail := range []string{c.Emotion, c.Pose, known.ArcState} {
-			if detail = strings.TrimSpace(detail); detail != "" {
+			if detail = strings.TrimSpace(domain.PanelActionText(detail)); detail != "" {
 				who += ", " + detail
 			}
 		}
 		parts = append(parts, who)
 	}
-	if anchor := strings.TrimSpace(panel.ContinuityAnchor); anchor != "" {
+	if anchor := strings.TrimSpace(domain.PanelActionText(panel.ContinuityAnchor)); anchor != "" {
 		parts = append(parts, anchor)
 	}
 	return domain.Shot{
 		ID: panel.PanelID, Tier: domain.TierStillMotion, Camera: panel.ShotType.Camera(),
-		Characters: ids, Action: strings.Join(parts, "; "),
+		Characters: ids, Action: strings.Join(parts, domain.PanelActionSeparator),
 	}
 }
 

@@ -1,5 +1,5 @@
-// Package anthropic implements the LLM ports, StoryAnalyzer and
-// Screenwriter, on top of the Claude API (Anthropic Messages API). It talks
+// Package anthropic implements the LLM ports, StoryAnalyzer, Screenwriter and
+// MangaStoryboarder, on top of the Claude API (Anthropic Messages API). It talks
 // plain HTTP with the stdlib: the core takes no SDK dependency
 // (docs/adr/0008-llm-adapters.md).
 //
@@ -132,7 +132,7 @@ type Config struct {
 }
 
 // Client calls the Claude Messages API. Build it with New and hand it to
-// NewAnalyzer and NewScreenwriter. It is safe for concurrent use.
+// NewAnalyzer, NewScreenwriter and NewStoryboarder. It is safe for concurrent use.
 type Client struct {
 	apiKey      string
 	model       string

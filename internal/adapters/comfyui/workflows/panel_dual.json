@@ -1,0 +1,95 @@
+{
+  "4": { "class_type": "CheckpointLoaderSimple", "inputs": { "ckpt_name": "$checkpoint" } },
+  "5": { "class_type": "EmptyLatentImage", "inputs": { "width": "$width", "height": "$height", "batch_size": 1 } },
+  "6": { "class_type": "CLIPTextEncode", "inputs": { "text": "$prompt_base", "clip": ["4", 1] } },
+  "15": { "class_type": "CLIPTextEncode", "inputs": { "text": "$prompt_left", "clip": ["4", 1] } },
+  "16": { "class_type": "CLIPTextEncode", "inputs": { "text": "$prompt_right", "clip": ["4", 1] } },
+  "7": { "class_type": "CLIPTextEncode", "inputs": { "text": "$negative", "clip": ["4", 1] } },
+  "13": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "speech bubble, thought bubble, comic text, dialogue box, japanese text, english text, sfx, onomatopoeia",
+      "clip": ["4", 1]
+    }
+  },
+  "14": { "class_type": "ConditioningConcat", "inputs": { "conditioning_to": ["7", 0], "conditioning_from": ["13", 0] } },
+  "20": {
+    "class_type": "ComfyMathExpression",
+    "_meta": { "title": "Overhang past the center" },
+    "inputs": { "expression": "min(32, a // 4)", "values.a": "$width" }
+  },
+  "21": {
+    "class_type": "ComfyMathExpression",
+    "_meta": { "title": "Feather width" },
+    "inputs": { "expression": "a * 2", "values.a": ["20", 1] }
+  },
+  "22": {
+    "class_type": "ComfyMathExpression",
+    "_meta": { "title": "Left band width" },
+    "inputs": { "expression": "a // 2 + b", "values.a": "$width", "values.b": ["20", 1] }
+  },
+  "23": {
+    "class_type": "ComfyMathExpression",
+    "_meta": { "title": "Right band x" },
+    "inputs": { "expression": "a // 2 - b", "values.a": "$width", "values.b": ["20", 1] }
+  },
+  "24": {
+    "class_type": "ComfyMathExpression",
+    "_meta": { "title": "Right band width" },
+    "inputs": { "expression": "a - b", "values.a": "$width", "values.b": ["23", 1] }
+  },
+  "30": { "class_type": "SolidMask", "inputs": { "value": 1.0, "width": "$width", "height": "$height" } },
+  "31": { "class_type": "SolidMask", "inputs": { "value": 0.0, "width": "$width", "height": "$height" } },
+  "32": { "class_type": "SolidMask", "inputs": { "value": 1.0, "width": ["22", 1], "height": "$height" } },
+  "33": { "class_type": "FeatherMask", "inputs": { "mask": ["32", 0], "left": 0, "top": 0, "right": ["21", 1], "bottom": 0 } },
+  "34": {
+    "class_type": "MaskComposite",
+    "_meta": { "title": "Left mask" },
+    "inputs": { "destination": ["31", 0], "source": ["33", 0], "x": 0, "y": 0, "operation": "add" }
+  },
+  "35": { "class_type": "SolidMask", "inputs": { "value": 1.0, "width": ["24", 1], "height": "$height" } },
+  "36": { "class_type": "FeatherMask", "inputs": { "mask": ["35", 0], "left": ["21", 1], "top": 0, "right": 0, "bottom": 0 } },
+  "37": {
+    "class_type": "MaskComposite",
+    "_meta": { "title": "Right mask" },
+    "inputs": { "destination": ["31", 0], "source": ["36", 0], "x": ["23", 1], "y": 0, "operation": "add" }
+  },
+  "10": { "class_type": "LoadImage", "inputs": { "image": "$ref_image_left" } },
+  "17": { "class_type": "LoadImage", "inputs": { "image": "$ref_image_right" } },
+  "11": { "class_type": "IPAdapterUnifiedLoader", "inputs": { "preset": "PLUS FACE (portraits)", "model": ["4", 0] } },
+  "12": {
+    "class_type": "IPAdapterAdvanced",
+    "_meta": { "title": "Left face" },
+    "inputs": {
+      "weight": 0.35, "start_at": 0.0, "end_at": 1.0, "weight_type": "linear",
+      "combine_embeds": "concat", "embeds_scaling": "V only",
+      "model": ["11", 0], "ipadapter": ["11", 1], "image": ["10", 0], "attn_mask": ["34", 0]
+    }
+  },
+  "18": {
+    "class_type": "IPAdapterAdvanced",
+    "_meta": { "title": "Right face" },
+    "inputs": {
+      "weight": 0.35, "start_at": 0.0, "end_at": 1.0, "weight_type": "linear",
+      "combine_embeds": "concat", "embeds_scaling": "V only",
+      "model": ["12", 0], "ipadapter": ["11", 1], "image": ["17", 0], "attn_mask": ["37", 0]
+    }
+  },
+  "19": {
+    "class_type": "AttentionCouplePPM",
+    "inputs": {
+      "model": ["18", 0], "base_cond": ["6", 0], "base_mask": ["30", 0],
+      "cond_1": ["15", 0], "mask_1": ["34", 0],
+      "cond_2": ["16", 0], "mask_2": ["37", 0]
+    }
+  },
+  "3": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": "$seed", "steps": 28, "cfg": 6.0, "sampler_name": "euler_ancestral", "scheduler": "normal", "denoise": 1.0,
+      "model": ["19", 0], "positive": ["6", 0], "negative": ["14", 0], "latent_image": ["5", 0]
+    }
+  },
+  "8": { "class_type": "VAEDecode", "inputs": { "samples": ["3", 0], "vae": ["4", 2] } },
+  "9": { "class_type": "SaveImage", "inputs": { "filename_prefix": "rm2v_panel_dual", "images": ["8", 0] } }
+}

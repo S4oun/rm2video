@@ -6,13 +6,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"image"
 	"image/png"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"rm2video/internal/adapters/anthropic"
+	"rm2video/internal/adapters/fake"
 	"rm2video/internal/domain"
 )
 
@@ -155,10 +160,18 @@ func TestMangaFromDocx(t *testing.T) {
 }
 
 func TestMangaRefusesBadArguments(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "")
 	dir := t.TempDir()
 	txt := write(t, filepath.Join(dir, "a.txt"), []byte(demoText))
 	bad := write(t, filepath.Join(dir, "a.docx"), []byte("not a zip"))
 	out := filepath.Join(dir, "out")
+	workflows := filepath.Join(dir, "workflows") // without panel_dual.json
+	if err := os.Mkdir(workflows, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"charsheet.json", "keyframe.json", "keyframe_ref.json"} {
+		write(t, filepath.Join(workflows, name), []byte(read(t, filepath.Join("../../internal/adapters/comfyui/workflows", name))))
+	}
 	tests := []struct {
 		name string
 		args []string
@@ -172,6 +185,21 @@ func TestMangaRefusesBadArguments(t *testing.T) {
 		{"style", []string{"-in", txt, "-out", out, "-rights", "own", "-manga-style", "oil"}, "manga style"},
 		{"image generator", []string{"-in", txt, "-out", out, "-rights", "own", "-image", "x"}, "unknown generator"},
 		{"extra argument", []string{"-in", txt, "x"}, "unexpected argument"},
+		{"short direction", []string{"-in", txt, "-out", out, "-rights", "own", "-reading", "up"}, "reading direction"},
+		{"directions disagree", []string{"-in", txt, "-reading", "rtl", "-reading-dir", "ltr"}, "-reading rtl contradicts -reading-dir ltr"},
+		{"storyboarder", []string{"-in", txt, "-storyboarder", "gpt"}, `unknown -storyboarder "gpt"`},
+		{"storyboarder without a key", []string{"-in", txt, "-storyboarder", "anthropic"}, "-storyboarder anthropic needs the ANTHROPIC_API_KEY"},
+		{"composer", []string{"-in", txt, "-composer", "latex"}, `unknown -composer "latex"`},
+		{"composer is not installed", []string{"-in", txt, "-composer", "rm2v-manga", "-manga-bin", filepath.Join(dir, "none")}, "-manga-bin"},
+		{"layout", []string{"-in", txt, "-layout", "spiral"}, `unknown -layout "spiral"`},
+		{"webtoon with the fake composer", []string{"-in", txt, "-layout", "webtoon"}, "-layout webtoon needs -composer rm2v-manga"},
+		{"page style", []string{"-in", txt, "-page-style", "sepia"}, `unknown -page-style "sepia"`},
+		{"empty page style", []string{"-in", txt, "-page-style", ""}, `unknown -page-style ""`},
+		{"page style with the fake composer", []string{"-in", txt, "-page-style", "none"}, "-page-style needs -composer rm2v-manga"},
+		{"manga-bin with the fake composer", []string{"-in", txt, "-manga-bin", "rm2v-manga"}, "-manga-bin needs -composer rm2v-manga"},
+		{"dual panels with the fake images", []string{"-in", txt, "-comfyui-dual"}, "-comfyui-dual needs -image comfyui"},
+		{"dual panels without their workflow", []string{"-in", txt, "-out", out, "-rights", "own", "-image", "comfyui",
+			"-comfyui-checkpoint", "c", "-comfyui-workflows", workflows, "-comfyui-dual"}, "need panel_dual.json"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -187,5 +215,112 @@ func TestMangaRefusesBadArguments(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(out, "projects")); err == nil {
 		t.Error("a refused run left project files")
+	}
+}
+
+func TestReadingFlags(t *testing.T) {
+	tests := []struct {
+		args []string
+		want domain.ReadingDir // empty means an error
+	}{
+		{nil, domain.ReadLTR},
+		{[]string{"-reading-dir", "rtl"}, domain.ReadRTL},
+		{[]string{"-reading", "rtl"}, domain.ReadRTL},
+		{[]string{"-reading", "rtl", "-reading-dir", "rtl"}, domain.ReadRTL},
+		{[]string{"-reading", "ltr", "-reading-dir", "rtl"}, ""},
+		{[]string{"-reading", "rtl", "-reading-dir", "ltr"}, ""},
+	}
+	for _, tc := range tests {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		var f readingFlags
+		f.register(fs)
+		if err := fs.Parse(tc.args); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := f.value(fs); got != tc.want || (err != nil) != (tc.want == "") {
+			t.Errorf("%q: got %q, %v, want %q", tc.args, got, err, tc.want)
+		}
+	}
+}
+
+// The settings must reach the composer's name: it is part of the page's cache
+// key. The test binary stands in for rm2v-manga: like the tool, it answers the
+// trial --help with exit code 0.
+func TestComposerFlags(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		args []string
+		kind domain.MangaStyle
+		want string // start of the name
+	}{
+		{nil, domain.StyleBWManga, fake.Composer{}.Name()},
+		{[]string{"-layout", "grid"}, domain.StyleBWManga, fake.Composer{}.Name()},
+		{[]string{"-composer", "rm2v-manga"}, domain.StyleBWManga, "rm2v-manga/v2/grid/bw_screentone/"},
+		{[]string{"-composer", "rm2v-manga"}, domain.StyleColorWebtoon, "rm2v-manga/v2/grid/color/"},
+		{[]string{"-composer", "rm2v-manga", "-page-style", "none"}, domain.StyleBWManga, "rm2v-manga/v2/grid/none/"},
+		{[]string{"-composer", "rm2v-manga", "-layout", "webtoon", "-page-style", "bw_screentone"}, domain.StyleColorWebtoon, "rm2v-manga/v2/webtoon/bw_screentone/"},
+	}
+	for _, tc := range tests {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		var f composerFlags
+		f.register(fs)
+		if slices.Contains(tc.args, "rm2v-manga") {
+			tc.args = append([]string{"-manga-bin", self}, tc.args...)
+		}
+		if err := fs.Parse(tc.args); err != nil {
+			t.Fatal(err)
+		}
+		c, err := f.build(context.Background(), fs, tc.kind, nil)
+		if err != nil || !strings.HasPrefix(c.Name(), tc.want) {
+			t.Errorf("%q: got %v, %v, want %s", tc.args, c, err, tc.want)
+		}
+	}
+}
+
+// The runs stop at the missing -rights, before any call to the API.
+func TestDefaultLimitWarning(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "sk-test-not-a-real-key")
+	dir := t.TempDir()
+	txt := write(t, filepath.Join(dir, "a.txt"), []byte(demoText))
+	tests := []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"paid storyboard, default limit", []string{"-storyboarder", "anthropic"}, true},
+		{"limit is given", []string{"-storyboarder", "anthropic", "-max-usd", "5"}, false},
+		{"the default is given explicitly", []string{"-storyboarder", "anthropic", "-max-usd", "1"}, false},
+		{"fake storyboard", nil, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stderr := captureStderr(t, func() {
+				err := manga(context.Background(), append([]string{"-in", txt, "-out", filepath.Join(dir, "out")}, tc.args...), io.Discard)
+				if !errors.Is(err, domain.ErrRightsRequired) {
+					t.Errorf("want ErrRightsRequired, got %v", err)
+				}
+			})
+			if got := strings.Contains(stderr, "-max-usd is not set, the limit is $1.00"); got != tc.want {
+				t.Errorf("warned: %v, want %v; stderr:\n%s", got, tc.want, stderr)
+			}
+		})
+	}
+}
+
+func TestNewStoryboarder(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "sk-test-not-a-real-key")
+	s, err := newStoryboarder("fake", anthropic.DefaultModel, nil)
+	if _, ok := s.(fake.Storyboarder); !ok || err != nil {
+		t.Errorf("a key in the environment must not switch Claude on: %T, %v", s, err)
+	}
+	s, err = newStoryboarder("anthropic", "claude-sonnet-5-5", nil)
+	if err != nil || !strings.HasPrefix(s.Name(), "anthropic/claude-sonnet-5-5/") {
+		t.Errorf("got %T, %v", s, err)
+	}
+	if _, err = newStoryboarder("anthropic", "claude-unknown-9", nil); !errors.Is(err, anthropic.ErrUnknownModel) {
+		t.Errorf("want ErrUnknownModel, got %v", err)
 	}
 }
