@@ -37,6 +37,9 @@
 // typesetter of workers/ml with -composer rm2v-manga; both are fakes by default. rm2v manga regen redraws
 // one panel of a saved chapter, rm2v manga edit-balloon changes its lettering.
 //
+// rm2v serve offers the same manga steps to a web client over HTTP: upload a
+// chapter, generate it as a job, fetch the pages (docs/adr/0021-http-api-serve.md).
+//
 // -log-level debug|info|warn|error writes structured logs to stderr; they are
 // off by default. stdout carries only the result
 // (docs/adr/0019-structured-logging.md).
@@ -83,7 +86,7 @@ func main() {
 	}
 }
 
-// dispatch runs a review command or the manga run, or the chapter run for
+// dispatch runs a review command, the manga run or the web service, or the chapter run for
 // anything else.
 func dispatch(ctx context.Context, args []string, stdout io.Writer) error {
 	if len(args) > 0 {
@@ -92,6 +95,8 @@ func dispatch(ctx context.Context, args []string, stdout io.Writer) error {
 			return review(ctx, args[1:], stdout)
 		case "manga":
 			return manga(ctx, args[1:], stdout)
+		case "serve":
+			return serve(ctx, args[1:], stdout)
 		}
 	}
 	return run(ctx, args, stdout)
@@ -161,7 +166,7 @@ func (f *renderFlags) pipeline(store *fsstore.Store, log *slog.Logger) (*app.Pip
 func run(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("rm2v", flag.ExitOnError)
 	fs.Usage = func() {
-		_, _ = fmt.Fprintf(fs.Output(), "Usage: rm2v -in <file.txt> -rights <basis> [flags]\n%s%s\nFlags of the chapter run:\n", mangaUsage, reviewUsage)
+		_, _ = fmt.Fprintf(fs.Output(), "Usage: rm2v -in <file.txt> -rights <basis> [flags]\n%s%s%s\nFlags of the chapter run:\n", mangaUsage, serveUsage, reviewUsage)
 		fs.PrintDefaults()
 	}
 	in := fs.String("in", "", "path to a ranobe .txt file")
@@ -184,7 +189,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 0 {
-		return fmt.Errorf("unexpected argument %q; the commands are review and manga", fs.Arg(0))
+		return fmt.Errorf("unexpected argument %q; the commands are review, manga and serve", fs.Arg(0))
 	}
 
 	cast, err := loadCast(*voices)

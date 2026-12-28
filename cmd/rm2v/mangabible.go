@@ -24,6 +24,13 @@ type sharedBible struct {
 	loadedLog     domain.CanonLog       // read together with loaded
 	chapter       domain.CanonChapter   // as CanonLog.Resume returns it
 	lockWait      time.Duration         // how long save waits for another run
+	files         bibleFiles
+}
+
+// bibleFiles reads and atomically writes the files of a bible.
+type bibleFiles struct {
+	read  func(path string) ([]byte, error)
+	write func(path string, data []byte) error
 }
 
 // defaultLockWait is far more than it takes to write two small files.
@@ -36,7 +43,11 @@ func openBible(path, outDir string) (*sharedBible, error) {
 	if path == "" {
 		return nil, nil
 	}
-	loaded, err := loadBible(path)
+	return openBibleFiles(path, outDir, bibleFiles{read: os.ReadFile, write: writeAtomic})
+}
+
+func openBibleFiles(path, outDir string, files bibleFiles) (*sharedBible, error) {
+	loaded, err := files.load(path)
 	if err != nil {
 		return nil, err
 	}
@@ -46,7 +57,7 @@ func openBible(path, outDir string) (*sharedBible, error) {
 	}
 	h := sha256.Sum256([]byte(abs))
 	name := strings.TrimSuffix(filepath.Base(abs), filepath.Ext(abs)) + "-" + hex.EncodeToString(h[:6]) + ".json"
-	b := &sharedBible{path: path, logPath: filepath.Join(outDir, "bibles", name), loaded: loaded, lockWait: defaultLockWait}
+	b := &sharedBible{path: path, logPath: filepath.Join(outDir, "bibles", name), loaded: loaded, lockWait: defaultLockWait, files: files}
 	b.loadedLog, err = b.log() // a damaged one must not wait for the end of a paid run
 	return b, err
 }
@@ -105,7 +116,7 @@ func (b *sharedBible) save(ctx context.Context, made domain.CharacterBible) erro
 }
 
 func (b *sharedBible) extend(made domain.CharacterBible) error {
-	current, err := loadBible(b.path)
+	current, err := b.files.load(b.path)
 	if err != nil {
 		return fmt.Errorf("the chapter is drawn, but the bible was changed during the run and is left alone; "+
 			"fix it and repeat the command: %w", err)
@@ -120,7 +131,7 @@ func (b *sharedBible) extend(made domain.CharacterBible) error {
 	}
 	// The log goes last: if it is not written, the canon looks changed by
 	// hand, and the next run starts from it as it is.
-	if err := writeJSONFile(b.path, canon); err != nil {
+	if err := b.files.writeJSON(b.path, canon); err != nil {
 		return fmt.Errorf("write -bible %s: %w", b.path, err)
 	}
 	return b.writeLog(log)
@@ -166,14 +177,14 @@ func (b *sharedBible) locked(ctx context.Context, change func() error) (err erro
 }
 
 func (b *sharedBible) writeLog(log domain.CanonLog) error {
-	if err := writeJSONFile(b.logPath, log); err != nil {
+	if err := b.files.writeJSON(b.logPath, log); err != nil {
 		return fmt.Errorf("write the log of -bible %s: %w", b.path, err)
 	}
 	return nil
 }
 
 func (b *sharedBible) log() (domain.CanonLog, error) {
-	raw, err := os.ReadFile(b.logPath)
+	raw, err := b.files.read(b.logPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return domain.CanonLog{}, nil
 	}
@@ -187,8 +198,8 @@ func (b *sharedBible) log() (domain.CanonLog, error) {
 	return log, nil
 }
 
-func loadBible(path string) (domain.CharacterBible, error) {
-	raw, err := os.ReadFile(path)
+func (f bibleFiles) load(path string) (domain.CharacterBible, error) {
+	raw, err := f.read(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return domain.CharacterBible{}, nil
 	}
@@ -202,10 +213,10 @@ func loadBible(path string) (domain.CharacterBible, error) {
 	return b, nil
 }
 
-func writeJSONFile(path string, v any) error {
+func (f bibleFiles) writeJSON(path string, v any) error {
 	var buf bytes.Buffer
 	if err := writeJSON(&buf, v); err != nil {
 		return err
 	}
-	return writeAtomic(path, buf.Bytes())
+	return f.write(path, buf.Bytes())
 }

@@ -12,9 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 
 	"rm2video/internal/adapters/anthropic"
@@ -56,7 +54,13 @@ func (f *mangaFlags) register(fs *flag.FlagSet) {
 	f.dir.register(fs)
 	fs.StringVar(&f.kind, "manga-style", string(domain.StyleBWManga), "bw_manga | color_webtoon")
 	fs.StringVar(&f.style, "style", "", "words added to the prompt of -manga-style; for the filter of the finished page see -page-style")
-	fs.Float64Var(&f.maxUSD, "max-usd", 1, "spending limit for this run in USD; cache hits are free")
+	fs.Float64Var(&f.maxUSD, "max-usd", app.DefaultMaxUSD, "spending limit for this run in USD; cache hits are free")
+	f.registerProviders(fs)
+}
+
+// registerProviders adds the flags that choose the providers, which rm2v
+// serve has too.
+func (f *mangaFlags) registerProviders(fs *flag.FlagSet) {
 	f.images.register(fs)
 	// Only here: a video keyframe must not start to need another custom node.
 	fs.BoolVar(&f.images.comfy.DualPanel, "comfyui-dual", false,
@@ -73,6 +77,12 @@ func (f *mangaFlags) pipeline(store *fsstore.Store, composer ports.PageComposer,
 	if err != nil {
 		return nil, err
 	}
+	return mangaPipeline(store, images, composer, log, f.style, f.maxUSD), nil
+}
+
+func mangaPipeline(
+	store *fsstore.Store, images ports.ImageGenerator, composer ports.PageComposer, log *slog.Logger, style string, maxUSD float64,
+) *app.Pipeline {
 	return &app.Pipeline{
 		Images:   images,
 		Composer: composer,
@@ -81,10 +91,10 @@ func (f *mangaFlags) pipeline(store *fsstore.Store, composer ports.PageComposer,
 		Manga:    store,
 		Runs:     store,
 		Clock:    sysclock.Clock{},
-		Style:    f.style,
-		MaxUSD:   f.maxUSD,
+		Style:    style,
+		MaxUSD:   maxUSD,
 		Logger:   log,
-	}, nil
+	}
 }
 
 func (f *mangaFlags) checkDual() error {
@@ -360,11 +370,18 @@ func (f composerFlags) build(ctx context.Context, fs *flag.FlagSet, kind domain.
 // checkDamage refuses a chapter whose text could not be read to the end.
 // Damage elsewhere in the book is only reported.
 func checkDamage(doc ingest.Document, chapter int) error {
-	if err := doc.Damaged[chapter]; err != nil {
-		return fmt.Errorf("chapter %d is damaged: %w", chapter, err)
+	if err := chapterDamage(doc, chapter); err != nil {
+		return err
 	}
 	if n := len(doc.Damaged); n > 0 {
 		fmt.Fprintf(os.Stderr, "rm2v: %d other chapters are damaged and were read only in part\n", n)
+	}
+	return nil
+}
+
+func chapterDamage(doc ingest.Document, chapter int) error {
+	if err := doc.Damaged[chapter]; err != nil {
+		return fmt.Errorf("chapter %d is damaged: %w", chapter, err)
 	}
 	return nil
 }
@@ -390,76 +407,36 @@ type mangaFiles struct {
 // writeManga exports a finished chapter to
 // <out>/projects/<id>/manga/chapter-NNN: pages, archive and review sheet.
 func writeManga(ctx context.Context, store *fsstore.Store, proj domain.Project, res app.MangaResult) (mangaFiles, error) {
-	var files mangaFiles
-	project, err := store.ProjectDir(proj.ID)
-	if err != nil {
-		return files, fmt.Errorf("export manga: %w", err)
-	}
-	dir := filepath.Join(project, "manga", fmt.Sprintf("chapter-%03d", res.ChapterIndex))
+	var export fsstore.MangaExport
 	var pages [][]byte
 	for _, page := range res.Pages {
-		name := filepath.Join(dir, "pages", app.PageFile(page.PageNumber))
-		for _, f := range []struct{ key, path string }{
-			{page.Image, name + ".png"},
-			{page.Balloons, name + ".balloons_layout.json"},
-		} {
-			data, err := store.Get(ctx, f.key)
-			if err != nil {
-				return files, fmt.Errorf("export page %d: %w", page.PageNumber, err)
-			}
-			if err := writeAtomic(f.path, data); err != nil {
-				return files, fmt.Errorf("export page %d: %w", page.PageNumber, err)
-			}
-			if f.key == page.Image {
-				pages = append(pages, data)
-				files.pages = append(files.pages, f.path)
-			}
+		image, err := store.Get(ctx, page.Image)
+		if err != nil {
+			return mangaFiles{}, fmt.Errorf("export page %d: %w", page.PageNumber, err)
 		}
+		balloons, err := store.Get(ctx, page.Balloons)
+		if err != nil {
+			return mangaFiles{}, fmt.Errorf("export page %d: %w", page.PageNumber, err)
+		}
+		export.Pages = append(export.Pages, fsstore.PageExport{Image: image, Balloons: balloons})
+		pages = append(pages, image)
 	}
-	if err := dropStalePages(filepath.Join(dir, "pages"), len(res.Pages)); err != nil {
-		return files, err
+	var err error
+	if export.CBZ, err = app.BuildCBZ(pages); err != nil {
+		return mangaFiles{}, fmt.Errorf("export cbz: %w", err)
 	}
-	cbz, err := app.BuildCBZ(pages)
+	dir, err := store.MangaDir(proj.ID, res.ChapterIndex)
 	if err != nil {
-		return files, fmt.Errorf("export cbz: %w", err)
+		return mangaFiles{}, fmt.Errorf("export manga: %w", err)
 	}
-	files.cbz = filepath.Join(dir, "chapter.cbz")
-	if err := writeAtomic(files.cbz, cbz); err != nil {
-		return files, fmt.Errorf("export cbz: %w", err)
+	if export.Sheet, err = mangaSheet(ctx, store, dir, proj, res); err != nil {
+		return mangaFiles{}, fmt.Errorf("review sheet: %w", err)
 	}
-	files.sheet = filepath.Join(dir, "review.html")
-	html, err := mangaSheet(ctx, store, dir, proj, res)
+	files, err := store.SaveMangaExport(proj.ID, res.ChapterIndex, export)
 	if err != nil {
-		return files, fmt.Errorf("review sheet: %w", err)
+		return mangaFiles{}, fmt.Errorf("write the chapter: %w", err)
 	}
-	if err := writeAtomic(files.sheet, html); err != nil {
-		return files, fmt.Errorf("review sheet: %w", err)
-	}
-	return files, nil
-}
-
-var pageFile = regexp.MustCompile(`^page-(\d{3,})\.(png|balloons_layout\.json)$`)
-
-// dropStalePages removes exported pages past the last one: an earlier run
-// may have made a longer chapter. The pages themselves stay in the store.
-func dropStalePages(dir string, last int) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return fmt.Errorf("export pages: %w", err)
-	}
-	for _, e := range entries {
-		m := pageFile.FindStringSubmatch(e.Name())
-		if m == nil {
-			continue
-		}
-		if n, err := strconv.Atoi(m[1]); err != nil || n <= last {
-			continue
-		}
-		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
-			return fmt.Errorf("remove a page of an earlier run: %w", err)
-		}
-	}
-	return nil
+	return mangaFiles{pages: files.Pages, cbz: files.CBZ, sheet: files.Sheet}, nil
 }
 
 type mangaSheetView struct {

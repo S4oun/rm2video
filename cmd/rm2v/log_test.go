@@ -116,3 +116,27 @@ func TestLogsNeverReachStdout(t *testing.T) {
 		})
 	}
 }
+
+func TestStorePaths(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "out")
+	replace, err := storePaths(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inside, beside := filepath.Join("projects", "x", "bible.json"), filepath.Join(dir, "output", "x")
+	for name, tc := range map[string]struct {
+		value slog.Value
+		want  string
+	}{
+		"error":     {slog.AnyValue(&os.PathError{Op: "open", Path: filepath.Join(out, inside), Err: os.ErrNotExist}), "open " + inside + ": file does not exist"},
+		"text":      {slog.StringValue(filepath.Join(out, "a") + " " + filepath.Join(out, "b")), "a b"},
+		"the store": {slog.StringValue("open " + out + ": gone"), "open .: gone"},
+		"beside":    {slog.StringValue(beside), beside},
+		"number":    {slog.IntValue(7), "7"},
+	} {
+		if got := replace(nil, slog.Attr{Key: "k", Value: tc.value}).Value.String(); got != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
+	}
+}

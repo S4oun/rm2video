@@ -80,6 +80,59 @@ go run ./cmd/rm2v manga edit-balloon -project demo -panel 2 -balloon 1 -text "Т
 
 `-panel` — id панели из `review.html` или её номер в главе с 1. Повторите флаги картинок, стиля и вёрстки исходного запуска (`-image`, `-comfyui-*`, `-style`, `-composer`, `-layout`, `-page-style`): остальная глава берётся из кэша, а если ключи не совпали, команда остановится до платных вызовов. Раскадровщик не вызывается. Новый запуск `rm2v manga` по той же главе стёр бы такие правки, поэтому без `-discard-edits` он останавливается.
 
+### HTTP API
+
+```bash
+go run ./cmd/rm2v serve                                          # http://127.0.0.1:8080, фейки, $0
+go run ./cmd/rm2v serve -cors-origin http://localhost:3000 -log-level info
+```
+
+Сервис делает то же, что `rm2v manga`, для веб-клиента: глава загружается файлом, рисуется джобой, страницы отдаются по HTTP ([ADR-0021](docs/adr/0021-http-api-serve.md)). Аутентификации нет, поэтому не открывайте его наружу. Когда сервер готов, он печатает в stdout строку `{"listening":"http://..."}`. Ctrl-C останавливает его и отменяет джобы; оплаченное остаётся в кэше.
+
+```bash
+API=http://127.0.0.1:8080/api/v1
+curl -s $API/projects -H 'Content-Type: application/json' -d '{"id":"demo-web","title":"Демо","rights":"own"}'
+curl -s "$API/projects/demo-web/chapters?filename=demo.txt" --data-binary @testdata/demo.txt   # или -F file=@book.epub -F chapter=2
+curl -s -X POST $API/projects/demo-web/chapters/ch001/generate                                 # 202 и job_id
+curl -s $API/jobs/job-000001                                                                   # ждать succeeded
+curl -s -OJ $API/projects/demo-web/chapters/ch001/chapter.cbz
+```
+
+Пути ниже — после `/api/v1`, `{ch}` — это `/projects/{projectId}/chapters/{chapterId}`:
+
+| Запрос | Что делает |
+|---|---|
+| `GET /healthz` (без `/api/v1`) | `{"status":"ok"}` |
+| `POST /projects` | Создать проект: `title`, `rights` (`own`, `licensed`, `public_domain`), по желанию `id` |
+| `GET /projects`, `GET /projects/{projectId}` | Проекты, в том числе сделанные CLI; один проект с главами |
+| `POST /projects/{projectId}/chapters` | Загрузить `.txt`, `.docx` или `.epub`: форма с `file`, `chapter` (номер внутри файла, по умолчанию 1) и `title` либо сам файл с `?filename=&chapter=&title=`. В проект, сделанный CLI, нужны ещё `rights` на этот файл |
+| `GET /projects/{projectId}/chapters`, `GET {ch}` | Метаданные глав, без текста |
+| `POST {ch}/generate` | Нарисовать главу: `max_usd` (1), `reading_dir` (`ltr`), `manga_style` (`bw_manga`), `style`, `discard_edits` (`false`), `illustrations` (`true`) |
+| `POST {ch}/regen` | Новый дубль панели: `panel` (id или номер с 1), `seed`, `max_usd` |
+| `POST {ch}/edit-balloon` | Другой текст: `panel`, `balloon` или `sfx` (с 1), `text`, `max_usd` |
+| `GET /jobs/{jobId}` | Статус джобы: `queued`, `running`, `succeeded`, `failed`, `canceled`; `stage`, `run`, `spent_usd`, `limit_usd`, `cache_hits`, `error` |
+| `GET /projects/{projectId}/jobs`, `GET {ch}/jobs` | Джобы проекта или главы |
+| `GET /projects/{projectId}/bible` | Персонажи проекта, общие для глав |
+| `GET {ch}/pages`, `GET {ch}/pages/{page}` | Список страниц; PNG по номеру или имени `page-001` |
+| `GET {ch}/chapter.cbz` | Архив главы |
+
+`generate`, `regen` и `edit-balloon` отвечают `202` с заголовком `Location`. Пока джоба главы не кончилась, вторая получит `409`. Ошибки всегда в виде `{"error":{"code":"...","message":"..."}}`.
+
+| Флаг | Что делает |
+|---|---|
+| `-addr` | Адрес, по умолчанию `127.0.0.1:8080` |
+| `-out` | Каталог ассетов и проектов, по умолчанию `out`, общий с CLI. Один `serve` на каталог |
+| `-cors-origin` | Origin веб-клиента; можно повторять или перечислить через запятую. По умолчанию никому |
+| `-max-upload` | Наибольшая загрузка в МиБ, по умолчанию 64. JSON-запрос — до 64 КиБ |
+| `-workers` | Сколько джоб идёт сразу, каждая из своего проекта. По умолчанию 1: GPU одна |
+| `-shutdown-timeout` | Сколько при остановке ждать открытые запросы, а затем джобы, по умолчанию `15s` |
+| `-style` | Слова к стилю для запросов без `style` и для глав, нарисованных CLI |
+| `-image`, `-comfyui-*`, `-storyboarder`, `-llm-model`, `-composer`, `-manga-bin`, `-layout`, `-page-style`, `-log-level` | Как у `rm2v manga`. Ключи только из окружения |
+
+С `-storyboarder anthropic` передавайте `max_usd` около 5: лимита по умолчанию может не хватить на раскадровку. После смены флагов картинок или вёрстки правка старой главы закончится `settings_changed`: нарисуйте главу заново.
+
+Если `generate` раз за разом заканчивается `bible_not_saved`, от убитого процесса мог остаться `<out>/projects/<id>/bible.json.lock`. Лог сервиса (`-log-level error`) назовёт файл. Проверьте, что Bible не пишет другой `rm2v`, удалите его и повторите `generate`: оплаченное возьмётся из кэша.
+
 ### Настоящий LLM
 
 По умолчанию Story Bible и сценарий пишут фейки. Claude API включается только флагом, ключ берётся из окружения:
@@ -139,15 +192,15 @@ go run ./cmd/rm2v -in testdata/demo.txt -rights own -log-level info > summary.js
 ## Структура
 
 ```
-cmd/rm2v/              CLI, composition root
+cmd/rm2v/              CLI и HTTP API (serve), composition root
 internal/
   domain/              модель и инварианты (Project, StoryBible, Scene, Shot)
   ports/               интерфейсы к внешнему миру
-  app/                 пайплайн, кэш генераций, Ledger, роутер провайдеров
+  app/                 пайплайн, кэш генераций, Ledger, роутер провайдеров, очередь джоб веб-сервиса
   ingest/              разбор исходников: главы из .txt, .docx и .epub, иллюстрации из .docx и .epub
   adapters/
     fake/              офлайн-реализации всех генеративных портов
-    fsstore/           хранилище ассетов и проектов на диске
+    fsstore/           хранилище ассетов, проектов и джоб на диске
     anthropic/         StoryAnalyzer, Screenwriter и MangaStoryboarder на Claude API
     qwentts/           озвучка через локальный Qwen3-TTS-воркер
     elevenlabs/        озвучка через ElevenLabs (опционально)

@@ -20,13 +20,13 @@ flowchart LR
 
 | Слой | Что лежит | Может импортировать |
 |---|---|---|
-| `domain` | Project, права на исходник, StoryBible, Scene, Shot, статусы, уровни рендера, валидация; CharacterBible, MangaChapter и линтер раскадровки | только stdlib |
-| `ports` | Интерфейсы: StoryAnalyzer, Screenwriter, ImageGenerator, VideoProvider, SpeechSynth, Assembler, MangaStoryboarder, PageComposer, AssetStore, ProjectRepository, MangaRepository, RunJournal, Clock | `domain` |
-| `app` | Pipeline, кэш генераций, Ledger, журнал запусков, VideoRouter | `domain`, `ports` |
+| `domain` | Project, права на исходник, StoryBible, Scene, Shot, статусы, уровни рендера, валидация; CharacterBible, MangaChapter и линтер раскадровки; проекты, главы и джобы веб-сервиса | только stdlib |
+| `ports` | Интерфейсы: StoryAnalyzer, Screenwriter, ImageGenerator, VideoProvider, SpeechSynth, Assembler, MangaStoryboarder, PageComposer, AssetStore, ProjectRepository, MangaRepository, RunJournal, Clock, ProjectStore, JobStore | `domain` |
+| `app` | Pipeline, кэш генераций, Ledger, журнал запусков, VideoRouter; MangaService — очередь джоб веб-сервиса | `domain`, `ports` |
 | `ingest` | Нарезка ранобе на главы, разбор `.docx` и `.epub` с иллюстрациями (позже — CBZ/PDF манги) | `domain` |
 | `adapters` | Реализации портов | `domain`, `ports`, `contracts` |
 | `contracts` | JSON Schema контрактов, встроенные в Go через `go:embed` ([ADR-0008](adr/0008-llm-adapters.md)) | ничего внутреннего |
-| `cmd` | Сборка зависимостей, CLI/API | всё |
+| `cmd` | Сборка зависимостей, CLI и HTTP API | всё |
 
 Правило проверяет `internal/archtest`: нарушение ломает `make check`.
 
@@ -181,6 +181,21 @@ flowchart TD
 
 По умолчанию работают фейки. Настоящие адаптеры: `-storyboarder anthropic` (`internal/adapters/anthropic`), `-image comfyui` (с `-comfyui-dual` панель с двумя персонажами рисует отдельный воркфлоу) и `-composer rm2v-manga` (`internal/adapters/mangapage` запускает программу из `workers/ml`). Их ограничения — в [ADR-0020](adr/0020-story-to-manga.md#адаптеры).
 
+## Веб-сервис
+
+`rm2v serve` даёт те же шаги манги по HTTP ([ADR-0021](adr/0021-http-api-serve.md)):
+
+```mermaid
+flowchart LR
+  web["Веб-клиент"] -- "HTTP, JSON" --> api["cmd/rm2v<br/>маршруты, CORS, лимиты"]
+  api --> svc["app.MangaService<br/>проекты, очередь джоб"]
+  svc -- "RunManga, RegenMangaPanel,<br/>EditMangaText" --> pipe["app.Pipeline<br/>кэш, бюджет, журнал"]
+  svc --> store["ports.ProjectStore,<br/>ports.JobStore"]
+  store -.-> fs["fsstore"]
+```
+
+Генерация — джоба: `queued → running → succeeded | failed | canceled`, переходы проверяет `domain.Job`. На главу одна активная джоба, джобы одного проекта идут по очереди, потому что главы продолжают общую Bible `projects/<id>/bible.json`. Разбор файла, сборку пайплайна, Bible и экспорт `cmd` передаёт в `MangaService` функциями: `app` не импортирует `ingest` и адаптеры.
+
 ## Где что будет жить дальше
 
 | Фаза | Что добавляется | Куда |
@@ -191,4 +206,4 @@ flowchart TD
 | 1 | Манга: панели, OCR, T0 | `workers/ml` + порт `PanelExtractor` |
 | 2 | I2V-провайдеры, проверка консистентности | `internal/adapters/{seedance,kling,…}`, `workers/ml` |
 | 2 | Temporal вместо in-process пайплайна | см. [ADR-0002](adr/0002-in-process-pipeline-first.md) |
-| 3 | HTTP API, ревью-редактор, Postgres, S3 | `cmd/api`, `internal/adapters/{postgres,s3}` |
+| 3 | Веб-клиент и ревью-редактор поверх `rm2v serve`, Postgres, S3 | `internal/adapters/{postgres,s3}` за портами `ProjectStore`, `JobStore`, `AssetStore` |

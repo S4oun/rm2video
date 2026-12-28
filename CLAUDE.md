@@ -13,6 +13,7 @@
 | Ревью кадров | `go run ./cmd/rm2v review sheet\|reject\|regen -project <id>` ([ADR-0012](docs/adr/0012-review-loop.md)) |
 | Манга из рассказа (`.txt`, `.docx`, `.epub`) | `go run ./cmd/rm2v manga -in testdata/demo.txt -rights own` ([ADR-0020](docs/adr/0020-story-to-manga.md)) |
 | Правка панели манги | `go run ./cmd/rm2v manga regen\|edit-balloon -project <id> -panel <n>` |
+| Локальный HTTP API манги | `go run ./cmd/rm2v serve` (`127.0.0.1:8080`, [ADR-0021](docs/adr/0021-http-api-serve.md)) |
 | Обновить примеры контрактов | `make contracts` |
 
 Прежде чем сказать, что задача готова, запусти `make check`. Если что-то падает, работа не закончена.

@@ -33,26 +33,35 @@ func (s *Store) StartRun(_ context.Context, rec ports.RunRecord) (string, error)
 	if err != nil {
 		return "", err
 	}
-	last, err := lastRun(dir)
+	return createNumbered(dir, runFile, "run-%06d", func(id string) any {
+		rec.ID = id
+		return rec
+	})
+}
+
+// createNumbered saves a new record in dir under the next free number and
+// returns its id, made with format. record gives what to save under that id.
+func createNumbered(dir string, pattern *regexp.Regexp, format string, record func(id string) any) (string, error) {
+	last, err := lastNumber(dir, pattern)
 	if err != nil {
 		return "", err
 	}
 	for n := last + 1; n <= last+maxStartAttempts; n++ {
-		rec.ID = fmt.Sprintf("run-%06d", n)
-		b, err := json.MarshalIndent(rec, "", "  ")
+		id := fmt.Sprintf(format, n)
+		b, err := json.MarshalIndent(record(id), "", "  ")
 		if err != nil {
-			return "", fmt.Errorf("encode run record: %w", err)
+			return "", fmt.Errorf("encode %s: %w", id, err)
 		}
-		err = createExclusive(filepath.Join(dir, rec.ID+".json"), b)
+		err = createExclusive(filepath.Join(dir, id+".json"), b)
 		if errors.Is(err, fs.ErrExist) {
 			continue
 		}
 		if err != nil {
 			return "", err
 		}
-		return rec.ID, nil
+		return id, nil
 	}
-	return "", fmt.Errorf("start run in %s: no free run number after %d attempts", dir, maxStartAttempts)
+	return "", fmt.Errorf("new record in %s: no free number after %d attempts", dir, maxStartAttempts)
 }
 
 // UpdateRun atomically replaces the record of an existing run.
@@ -81,13 +90,13 @@ func (s *Store) Runs(_ context.Context, projectID string) ([]ports.RunRecord, er
 	if err != nil {
 		return nil, err
 	}
-	names, err := runFiles(dir)
+	names, err := numberedFiles(dir, runFile)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]ports.RunRecord, 0, len(names))
 	for _, name := range names {
-		b, err := os.ReadFile(filepath.Join(dir, name))
+		b, err := s.read(filepath.Join(dir, name))
 		if err != nil {
 			return nil, err
 		}
@@ -109,9 +118,9 @@ func (s *Store) runsDir(projectID string) (string, error) {
 	return filepath.Join(dir, "runs"), nil
 }
 
-// runFiles lists the run records in dir by run number. A missing dir has
-// none.
-func runFiles(dir string) ([]string, error) {
+// numberedFiles lists the files in dir that match pattern by the number in
+// its first group. A missing dir has none.
+func numberedFiles(dir string, pattern *regexp.Regexp) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -123,37 +132,48 @@ func runFiles(dir string) ([]string, error) {
 		name string
 		n    int
 	}
-	var runs []numbered
+	var files []numbered
 	for _, e := range entries {
-		m := runFile.FindStringSubmatch(e.Name())
-		if m == nil || e.IsDir() {
+		m := pattern.FindStringSubmatch(e.Name())
+		if m == nil {
 			continue
 		}
 		n, err := strconv.Atoi(m[1])
 		if err != nil {
-			return nil, fmt.Errorf("run file %s: %w", e.Name(), err)
+			return nil, fmt.Errorf("file %s: %w", e.Name(), err)
 		}
-		runs = append(runs, numbered{e.Name(), n})
+		files = append(files, numbered{e.Name(), n})
 	}
-	sort.Slice(runs, func(i, j int) bool { return runs[i].n < runs[j].n })
-	names := make([]string, len(runs))
-	for i, r := range runs {
-		names[i] = r.name
+	sort.Slice(files, func(i, j int) bool { return files[i].n < files[j].n })
+	names := make([]string, len(files))
+	for i, f := range files {
+		names[i] = f.name
 	}
 	return names, nil
 }
 
-// lastRun is the highest run number in dir, 0 if there is none.
-func lastRun(dir string) (int, error) {
-	names, err := runFiles(dir)
-	if err != nil || len(names) == 0 {
+// numbers are the numbers of numberedFiles.
+func numbers(dir string, pattern *regexp.Regexp) ([]int, error) {
+	names, err := numberedFiles(dir, pattern)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]int, len(names))
+	for i, name := range names {
+		if out[i], err = strconv.Atoi(pattern.FindStringSubmatch(name)[1]); err != nil {
+			return nil, fmt.Errorf("file %s: %w", name, err)
+		}
+	}
+	return out, nil
+}
+
+// lastNumber is the highest number in dir, 0 if there is none.
+func lastNumber(dir string, pattern *regexp.Regexp) (int, error) {
+	all, err := numbers(dir, pattern)
+	if err != nil || len(all) == 0 {
 		return 0, err
 	}
-	n, err := strconv.Atoi(runFile.FindStringSubmatch(names[len(names)-1])[1])
-	if err != nil {
-		return 0, fmt.Errorf("run file %s: %w", names[len(names)-1], err)
-	}
-	return n, nil
+	return all[len(all)-1], nil
 }
 
 // createExclusive writes a complete file at path, or fails with an error
