@@ -47,6 +47,9 @@ type Pipeline struct {
 	Storyboarder ports.MangaStoryboarder
 	Composer     ports.PageComposer
 	Manga        ports.MangaRepository
+	// RefCropper cuts portraits out of the illustrations that become
+	// references. Nil uses the whole pictures.
+	RefCropper ports.RefCropper
 
 	// TargetSec is the intended video length of one chapter in seconds,
 	// passed to the screenwriter (60 in phase 0). Zero means no target.
@@ -104,6 +107,8 @@ type runState struct {
 	// refs holds reference images by asset key, loaded once per run.
 	refs   map[string][]byte
 	aspect domain.AspectRatio // the project's frame format
+	// cropFailures counts illustrations the RefCropper failed on.
+	cropFailures int
 }
 
 // generation is one provider call: what it is expected to cost and how to

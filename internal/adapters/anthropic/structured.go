@@ -114,13 +114,16 @@ func (a *Client) run(ctx context.Context, t task) (ports.LLMCall, error) {
 		msgs = append(msgs, message{Role: "assistant", Content: resp.Content}, userText(fb))
 		resent += resp.Usage.OutputTokens + len(fb) + requestOverheadTokens
 	}
-	shown := problems
-	if len(shown) > 3 {
-		shown = shown[:3]
-	}
+	return call, fmt.Errorf("%s: %s: %w", t.step, a.name(), RejectedAnswers(a.maxAttempts, problems))
+}
+
+// RejectedAnswers is the error of a call after its last allowed attempt.
+// problems are those of the last answer. They may quote it, so the log gets
+// only their number.
+func RejectedAnswers(attempts int, problems []string) error {
+	shown := problems[:min(len(problems), 3)]
 	quoted := ports.HideFromLog(errors.New(strings.Join(shown, "; ")), countProblems(len(problems)))
-	return call, fmt.Errorf("%s: %s: %w after %d attempts: %w",
-		t.step, a.name(), ErrSchema, a.maxAttempts, quoted)
+	return fmt.Errorf("%w after %d attempts: %w", ErrSchema, attempts, quoted)
 }
 
 func countProblems(n int) string {
@@ -130,7 +133,9 @@ func countProblems(n int) string {
 	return fmt.Sprintf("%d validation problems", n)
 }
 
-// feedback is the retry message: what was wrong and what to send instead.
+// Feedback is the retry message: what was wrong and what to send instead.
+func Feedback(problems []string) string { return feedback(problems) }
+
 func feedback(problems []string) string {
 	var b strings.Builder
 	b.WriteString("Your previous response failed validation:\n")

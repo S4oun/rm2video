@@ -363,6 +363,11 @@ func stopReason(ctx context.Context, err error) (domain.JobStatus, domain.JobErr
 		return fail(CodeSettings, "the chapter was drawn with other image or page settings of the service; generate it again")
 	case errors.Is(err, ports.ErrContentPolicy):
 		return fail(CodeContentPolicy, "the provider declined the content, repeating the request will not help")
+	// Only the operator can help, so the code stays CodeInternal.
+	case errors.Is(err, ports.ErrNotSignedIn):
+		return fail(CodeInternal, "the storyboarder of the service is not signed in; whoever runs the service has to sign it in, then repeat the request")
+	case errors.Is(err, ports.ErrAnswerWithheld):
+		return fail(CodeInternal, "the answer of the storyboarder had private data of the service in it and was discarded; repeat the request")
 	case errors.Is(err, domain.ErrMixedCast):
 		return fail(CodeMixedCast, "the chapter and the character bible mix up two characters, nothing was drawn; "+
 			"repeat the request to start from the bible as it is now")

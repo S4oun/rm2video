@@ -8,7 +8,7 @@
 flowchart LR
   cmd["cmd/*<br/>composition root"] --> adapters
   cmd --> app
-  adapters["internal/adapters/*<br/>fake, fsstore, ffmpeg, anthropic, qwentts, elevenlabs, comfyui, mangapage, (seedance, kling, s3, postgres…)"] --> ports
+  adapters["internal/adapters/*<br/>fake, fsstore, ffmpeg, anthropic, qwentts, elevenlabs, comfyui, mangapage, claudecli, refcrop, (seedance, kling, s3, postgres…)"] --> ports
   adapters --> contracts["contracts<br/>JSON Schema, go:embed"]
   app["internal/app<br/>use cases, кэш, учёт стоимости, роутинг"] --> ports
   ports["internal/ports<br/>интерфейсы"] --> domain
@@ -167,19 +167,19 @@ flowchart TD
   L --> T{LintMangaChapter,<br/>R1–R10}
   T -- нарушения, до 2 раз --> L
   T -- всё ещё нарушения --> X
-  T -- чисто --> S[Референсы: иллюстрации<br/>из документа или листы]
+  T -- чисто --> S[Референсы: портреты из иллюстраций<br/>RefCropper, иллюстрации или листы]
   S --> I[ImageGenerator: чистые панели]
   I --> C[PageComposer: страница<br/>и разметка баблов]
   C --> E[Сохранить; cmd пишет<br/>PNG, CBZ и лист ревью]
 ```
 
-Все шаги (`charbible`, `layout`, `charsheet`, `panel`, `page`) идут через `Pipeline.cached`, поэтому лимит, Ledger, журнал и логи работают как у видео, а повтор бесплатен. До прохода линтера ничего не рисуется. Постоянные черты персонажа попадают в каждую панель дословно, реплики в запрос картинки не попадают. Состояние лежит в `projects/<id>/chapter-NNN.manga.json`, `project.json` манга только читает. Взятая оттуда стартовая Bible сохраняется в `chapter-NNN.manga-start.json`, поэтому запуск видео между двумя запусками манги не делает повтор платным.
+Все шаги (`charbible`, `layout`, `refcrop`, `charsheet`, `panel`, `page`) идут через `Pipeline.cached`, поэтому лимит, Ledger, журнал и логи работают как у видео, а повтор бесплатен. До прохода линтера ничего не рисуется. Постоянные черты персонажа попадают в каждую панель дословно, реплики в запрос картинки не попадают. Состояние лежит в `projects/<id>/chapter-NNN.manga.json`, `project.json` манга только читает. Взятая оттуда стартовая Bible сохраняется в `chapter-NNN.manga-start.json`, поэтому запуск видео между двумя запусками манги не делает повтор платным.
 
 С `-bible` главу вместо этого продолжает общий файл-канон. Правила слияния и порядок глав — в `domain` (`CharacterBible.MergeChapter`, `CanonLog`), файлы читает и пишет `cmd`: сам канон и его журнал `<out>/bibles/*.json`.
 
 Сохранённую главу меняют `Pipeline.RegenMangaPanel` (`manga regen`, новый дубль одной панели) и `Pipeline.EditMangaText` (`manga edit-balloon`, текст бабла или SFX). Они проигрывают главу из кэша, генерируют только одну панель или ничего и собирают одну страницу. `RunManga` не заменяет главу с такими правками без `MangaRequest.DiscardEdits`.
 
-По умолчанию работают фейки. Настоящие адаптеры: `-storyboarder anthropic` (`internal/adapters/anthropic`), `-image comfyui` (с `-comfyui-dual` панель с двумя персонажами рисует отдельный воркфлоу) и `-composer rm2v-manga` (`internal/adapters/mangapage` запускает программу из `workers/ml`). Их ограничения — в [ADR-0020](adr/0020-story-to-manga.md#адаптеры).
+По умолчанию работают фейки. Настоящие адаптеры: `-storyboarder anthropic` (`internal/adapters/anthropic`) или `claude-cli` (`internal/adapters/claudecli`, программа `claude` по подписке, те же промпты), `-image comfyui` (с `-comfyui-dual` панель с двумя персонажами рисует отдельный воркфлоу) и `-composer rm2v-manga` (`internal/adapters/mangapage` запускает программу из `workers/ml`). `rm2v-refcrop` оттуда же (`internal/adapters/refcrop`) включается сам, если установлен. Их ограничения — в [ADR-0020](adr/0020-story-to-manga.md#адаптеры).
 
 ## Веб-сервис
 

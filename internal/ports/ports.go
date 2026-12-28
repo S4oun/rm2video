@@ -15,6 +15,14 @@ import (
 // declined again. Any generative adapter (LLM, image, video) returns it.
 var ErrContentPolicy = errors.New("declined by the provider's content policy")
 
+// ErrNotSignedIn means a provider cannot be used until whoever runs the
+// program signs in to it. Adapters wrap it.
+var ErrNotSignedIn = errors.New("the provider is not signed in")
+
+// ErrAnswerWithheld means an adapter dropped an answer because it had private
+// data of whoever runs the program in it. Adapters wrap it and quote nothing.
+var ErrAnswerWithheld = errors.New("the answer of the provider is withheld")
+
 // Generated is the raw output of any generative provider.
 type Generated struct {
 	Data        []byte

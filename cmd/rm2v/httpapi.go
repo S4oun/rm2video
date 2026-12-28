@@ -89,6 +89,7 @@ func newAPI(svc *app.MangaService, cfg apiConfig) http.Handler {
 		"/{$}":                    {http.MethodGet: webIndex},
 		"/assets/{name}":          {http.MethodGet: webAsset},
 		"/healthz":                {http.MethodGet: health},
+		"/api/v1/config":          {http.MethodGet: a.getConfig},
 		"/api/v1/projects":        {http.MethodGet: a.listProjects, http.MethodPost: a.createProject},
 		project:                   {http.MethodGet: a.getProject},
 		project + "/bible":        {http.MethodGet: a.getBible},
@@ -307,6 +308,15 @@ func plainPath(u *url.URL) bool {
 
 func health(w http.ResponseWriter, _ *http.Request) error {
 	return reply(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// getConfig tells what a generate request may choose. Paths, models and other
+// flags stay out of it.
+func (a *api) getConfig(w http.ResponseWriter, _ *http.Request) error {
+	return reply(w, http.StatusOK, struct {
+		Storyboarder  string   `json:"storyboarder"` // the default
+		Storyboarders []string `json:"storyboarders"`
+	}{a.svc.DefaultStoryboarder(), a.svc.Storyboarders})
 }
 
 func (a *api) listProjects(w http.ResponseWriter, r *http.Request) error {
@@ -548,6 +558,7 @@ func (a *api) generate(w http.ResponseWriter, r *http.Request) error {
 		Style         *string            `json:"style"`
 		DiscardEdits  bool               `json:"discard_edits"`
 		Illustrations *bool              `json:"illustrations"`
+		Storyboarder  string             `json:"storyboarder"`
 	}
 	if err := readJSON(w, r, &req); err != nil {
 		return err
@@ -559,6 +570,7 @@ func (a *api) generate(w http.ResponseWriter, r *http.Request) error {
 				MangaStyle: orDefault(req.MangaStyle, domain.StyleBWManga),
 				Style:      orDefault(req.Style, a.style),
 			},
+			Storyboarder: req.Storyboarder,
 			MaxUSD:       orDefault(req.MaxUSD, app.DefaultMaxUSD),
 			DiscardEdits: req.DiscardEdits, Illustrations: orDefault(req.Illustrations, true),
 		})

@@ -222,6 +222,7 @@ func TestCanonLogKeepsOneSetOfReferences(t *testing.T) {
 		{"kept", with("a"), with("a"), with("a"), "a"},
 		{"not drawn", with("a"), with("a"), with(), "a"},
 		{"the old ones are lost", with("a"), with("a"), with("new"), "new"},
+		{"a portrait replaces the whole picture", with("illustration/a"), with("illustration/a"), with("refcrop/b"), "refcrop/b"},
 		{"lost, but another chapter was first", with("a"), with("b"), with("new"), "b"},
 	}
 	for _, tc := range tests {

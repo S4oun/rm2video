@@ -43,7 +43,7 @@ p { margin: 0; }
 <h2>Иллюстрации из документа</h2>
 {{- range .Illustrations}}
 <p>{{.ID}}, вставлена {{len .Anchors}} раз: {{range .Anchors}}глава {{.Chapter}}, абзац {{.Paragraph}}; {{end}}
-{{if .Characters}}референс: {{range $i, $n := .Characters}}{{if $i}}, {{end}}{{$n}}{{end}}{{else}}ни к кому не привязана{{end}}</p>
+{{if .Characters}}референс: {{range $i, $n := .Characters}}{{if $i}}, {{end}}{{$n}}{{end}}{{if .Portrait}} (вырезан портрет){{end}}{{else}}ни к кому не привязана{{end}}</p>
 {{- end}}
 </section>
 {{- end}}

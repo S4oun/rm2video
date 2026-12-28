@@ -107,7 +107,7 @@ func newMangaService(t *testing.T) *service {
 			}
 			return domain.Chapter{Index: 1, Title: "Глава 1", Text: string(data)}, nil, nil
 		},
-		NewPipeline: func(set domain.MangaSettings, maxUSD float64) (*app.Pipeline, error) {
+		NewPipeline: func(set domain.MangaSettings, _ string, maxUSD float64) (*app.Pipeline, error) {
 			run := *p
 			run.Images, run.Style, run.MaxUSD, run.Logger = s.images, set.Style, maxUSD, log
 			return &run, nil
@@ -277,6 +277,7 @@ func TestServiceRefusesRequests(t *testing.T) {
 		"negative limit":   {generate(func(r *app.GenerateRequest) { r.MaxUSD = -1 }), app.CodeInvalidRequest},
 		"direction":        {generate(func(r *app.GenerateRequest) { r.Settings.ReadingDir = "up" }), app.CodeInvalidRequest},
 		"style":            {generate(func(r *app.GenerateRequest) { r.Settings.MangaStyle = "x" }), app.CodeInvalidRequest},
+		"storyboarder":     {generate(func(r *app.GenerateRequest) { r.Storyboarder = "x" }), app.CodeInvalidRequest},
 		"no bible":         {bibleErr, app.CodeNotFound},
 		"no page":          {pageErr, app.CodeNotFound},
 		"no archive":       {cbzErr, app.CodeNotFound},
@@ -313,6 +314,12 @@ func TestServiceJobFailures(t *testing.T) {
 		{"policy", func(s *service, _ *app.GenerateRequest) {
 			s.images = badPanels{err: fmt.Errorf("%w: %w", ports.ErrContentPolicy, broken)}
 		}, app.CodeContentPolicy, true},
+		{"signed out", func(s *service, _ *app.GenerateRequest) {
+			s.images = badPanels{err: fmt.Errorf("%w: %w", ports.ErrNotSignedIn, broken)}
+		}, app.CodeInternal, true},
+		{"withheld", func(s *service, _ *app.GenerateRequest) {
+			s.images = badPanels{err: fmt.Errorf("%w: %w", ports.ErrAnswerWithheld, broken)}
+		}, app.CodeInternal, true},
 		{"mixed cast", func(s *service, _ *app.GenerateRequest) {
 			s.images = badPanels{err: fmt.Errorf("%w: %w", domain.ErrMixedCast, broken)}
 		}, app.CodeMixedCast, true},
@@ -336,6 +343,8 @@ func TestServiceJobFailures(t *testing.T) {
 			}
 			if m := job.Error.Message; m == "" || strings.Contains(m, "secret") || strings.Contains(m, secret) {
 				t.Errorf("the client is told %q", m)
+			} else if generic := strings.Contains(m, "internal error"); (tc.name == "signed out" || tc.name == "withheld") && generic {
+				t.Errorf("the client is not told what to do: %q", m)
 			}
 			if tc.name == "mixed cast" && s.canon.explained != 1 {
 				t.Error("the canon was not told")
@@ -612,6 +621,39 @@ func TestServiceLogsWhyItFailed(t *testing.T) {
 	}
 	if !strings.Contains(s.log.String(), "disk is full") || s.canon.saved != 1 || s.exports != 1 {
 		t.Errorf("canon saved %d times, %d exports, log:\n%s", s.canon.saved, s.exports, s.log)
+	}
+}
+
+// A client cannot see that portraits are missing, so the log of the service
+// has to say so, without the reason as the tool words it.
+func TestServiceLogsCropFailures(t *testing.T) {
+	s := newMangaService(t)
+	parse, pipeline := s.Parse, s.NewPipeline
+	s.Parse = func(f domain.SourceFormat, data []byte, chapter int) (domain.Chapter, []domain.Illustration, error) {
+		ch, _, err := parse(f, data, chapter)
+		return ch, []domain.Illustration{{
+			ID: "ill-001", ContentType: "image/png", Data: tinyPNG("art"), Anchors: []domain.IllustrationAnchor{{Chapter: 1, Near: "Рен"}},
+		}}, err
+	}
+	s.NewPipeline = func(set domain.MangaSettings, name string, maxUSD float64) (*app.Pipeline, error) {
+		p, err := pipeline(set, name, maxUSD)
+		p.RefCropper = &cropper{err: ports.HideFromLog(errors.New("C:/secret/path: "+secret), "exit code 1")}
+		return p, err
+	}
+	s.start()
+	r := generateRequest()
+	r.Illustrations = true
+	job, err := s.Generate(context.Background(), "one", "ch001", r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job = s.wait(job.ID); job.Status != domain.JobSucceeded {
+		t.Fatalf("job %+v, %+v", job, job.Error)
+	}
+	log := s.log.String()
+	if !strings.Contains(log, `level=WARN msg="portraits not cut out`) || !strings.Contains(log, "illustrations=1") ||
+		strings.Contains(log, "secret") || strings.Contains(log, secret) {
+		t.Errorf("log:\n%s", log)
 	}
 }
 

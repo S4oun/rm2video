@@ -39,7 +39,7 @@ func TestServeRefusesBadFlags(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	for _, args := range [][]string{
 		{"x"}, {"-workers", "0"}, {"-max-upload", "0"}, {"-max-upload", "9999"}, {"-shutdown-timeout", "0s"}, {"-addr", "nowhere"},
-		{"-image", "x"}, {"-composer", "x"}, {"-storyboarder", "x"}, {"-storyboarder", "anthropic"}, {"-comfyui-dual"}, {"-layout", "webtoon"}, {"-log-level", "x"},
+		{"-image", "x"}, {"-composer", "x"}, {"-storyboarder", "x"}, {"-storyboarder", "anthropic"}, {"-comfyui-dual"}, {"-claude-bin", "claude"}, {"-claude-timeout", "5m"}, {"-storyboarder", "claude-cli", "-claude-timeout", "0s"}, {"-storyboarder", "claude-cli", "-claude-timeout", "-1s"}, {"-storyboarder", "claude-cli", "-claude-bin", "rm2v-none"}, {"-refcrop-bin", "rm2v-none"}, {"-layout", "webtoon"}, {"-log-level", "x"},
 	} {
 		if err := dispatch(context.Background(), append([]string{"serve", "-out", out, "-addr", "127.0.0.1:0"}, args...), io.Discard); err == nil {
 			t.Errorf("%v is accepted", args)
@@ -134,6 +134,43 @@ func TestServe(t *testing.T) {
 	args := []string{"manga", "regen", "-out", out, "-project", "demo", "-panel", "1"}
 	if err := dispatch(context.Background(), args, io.Discard); err != nil {
 		t.Error(err)
+	}
+}
+
+// The fake is always offered; a paid storyboarder only if a flag named it, and
+// never because of a key in the environment.
+func TestServeStoryboarders(t *testing.T) {
+	self := playedTools(t, "ok")
+	t.Setenv("ANTHROPIC_API_KEY", "test-key")
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"default", nil, `{"storyboarder":"fake","storyboarders":["fake"]}`},
+		{"fake", []string{"-storyboarder", "fake"}, `{"storyboarder":"fake","storyboarders":["fake"]}`},
+		{"claude-cli", []string{"-storyboarder", "claude-cli", "-claude-bin", self, "-claude-timeout", "45m"}, `{"storyboarder":"claude-cli","storyboarders":["claude-cli","fake"]}`},
+		{"anthropic", []string{"-storyboarder", "anthropic"}, `{"storyboarder":"anthropic","storyboarders":["anthropic","fake"]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url, stop := startServe(t, append([]string{"-out", filepath.Join(t.TempDir(), "out"), "-refcrop-bin", "off"}, tc.args...)...)
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url+"/api/v1/config", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := io.ReadAll(res.Body)
+			if closeErr := res.Body.Close(); err != nil || closeErr != nil || res.StatusCode != http.StatusOK || strings.TrimSpace(string(raw)) != tc.want {
+				t.Errorf("%d %s, %v, %v", res.StatusCode, raw, err, closeErr)
+			}
+			http.DefaultClient.CloseIdleConnections()
+			if err := stop(); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
 

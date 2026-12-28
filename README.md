@@ -44,13 +44,20 @@ go run ./cmd/rm2v manga -in chapter.txt -rights own -max-usd 5 \
   -composer rm2v-manga
 ```
 
+Раскадровку можно получить и без ключа API, если на этом компьютере установлен Claude Code и выполнен вход по подписке (`claude auth login`):
+
+```bash
+go run ./cmd/rm2v manga -in chapter.docx -rights own -storyboarder claude-cli
+```
+
+- `-storyboarder claude-cli` запускает программу `claude`. Вызовы идут в лимиты подписки, оценка и расход — $0, поэтому `-max-usd` поднимать не нужно. Вход по ключу API команда не примет: такие вызовы платные.
 - `-comfyui-dual` требует узла [ComfyUI-ppm](https://github.com/pamparamm/ComfyUI-ppm) (`AttentionCouplePPM`). Без узла уберите флаг: по умолчанию он выключен ради совместимости с серверами, где узла нет.
 - `-max-usd 5` нужен для `-storyboarder anthropic`: с лимитом по умолчанию (1) запуск может оплатить персонажей и остановиться перед раскадровкой. Если лимит не задан, команда предупредит об этом до запуска.
 - `rm2v-manga` нужен системный шрифт с кириллицей (Arial, DejaVu Sans, Liberation Sans, Noto Sans). Без него запуск остановится на вёрстке; готовые панели останутся в кэше.
 
 | Флаг | Что делает |
 |---|---|
-| `-storyboarder fake\|anthropic` | Кто пишет персонажей и раскадровку. Для `anthropic` нужны `ANTHROPIC_API_KEY` и, по желанию, `-llm-model` |
+| `-storyboarder fake\|anthropic\|claude-cli` | Кто пишет персонажей и раскадровку. Для `anthropic` нужны `ANTHROPIC_API_KEY` и, по желанию, `-llm-model`. Для `claude-cli` — установленный Claude Code со входом по подписке; `-claude-bin` — путь к `claude`, `-claude-timeout` — сколько ждать один его ответ (по умолчанию `20m`), без `-llm-model` берётся модель подписки по умолчанию |
 | `-composer fake\|rm2v-manga` | Кто верстает страницы. `-manga-bin` — путь к `rm2v-manga` или к Python (`python`, `py`), в котором стоит `workers/ml`; при старте проверяется запуском с `--help` |
 | `-comfyui-dual` | Рисовать панель с двумя персонажами воркфлоу `panel_dual`, чтобы внешность не смешивалась. Нужен узел ComfyUI-ppm ([docs/comfyui.md](docs/comfyui.md#два-персонажа-в-панели)) |
 | `-layout grid\|webtoon` | Раскладка `rm2v-manga`, по умолчанию `grid`. Страница на 5–6 панелей всегда собирается лентой |
@@ -60,6 +67,7 @@ go run ./cmd/rm2v manga -in chapter.txt -rights own -max-usd 5 \
 | `-bible <path>` | Общая Bible персонажей для глав из разных файлов и запусков: глава продолжает её вместо сохранённых глав проекта. Нет файла — он появится. После успешного запуска в неё добавляются новые персонажи, псевдонимы и неизвестные раньше черты, `arc_state` становится таким, как в новой главе (пустой, если состояние прошло), а известные черты и референсы, включая нарисованные листы, не меняются |
 | `-discard-edits` | Заменить сохранённую главу, в которой есть правки `manga regen` или `manga edit-balloon`. Без флага запуск остановится до платных вызовов |
 | `-illustrations=false` | Не брать картинки из `.docx` и `.epub` как референсы. По умолчанию иллюстрация становится референсом персонажа, если текст рядом называет только его |
+| `-refcrop-bin <path>\|off` | Программа `rm2v-refcrop` из `workers/ml` (или Python, в котором она стоит): вырезает из иллюстрации портрет и делает референсом его. Без флага используется, если найдена в `PATH`. Если на картинке не ровно одно лицо, референсом остаётся вся картинка. `off` отключает |
 | `-in`, `-out`, `-chapter`, `-rights`, `-max-usd`, `-image`, `-comfyui-*`, `-log-level` | Как у запуска главы |
 
 Глава `.epub` — это XHTML-документ из `spine`; `-chapter` считает их с 1 в порядке чтения, вместе с обложкой и оглавлением, если они там есть. Документы с `linear="no"` пропускаются, если есть линейные. Документ, указанный в `spine` повторно, читается один раз. Если глава не читается до конца из-за разметки или кодировки (понимаются UTF-8, ASCII и windows-1251), ошибка будет только при выборе этой главы.
@@ -105,11 +113,12 @@ curl -s -OJ $API/projects/demo-web/chapters/ch001/chapter.cbz
 | Запрос | Что делает |
 |---|---|
 | `GET /healthz` (без `/api/v1`) | `{"status":"ok"}` |
+| `GET /config` | Раскадровщики для `generate`: `storyboarder` — по умолчанию, `storyboarders` — все доступные |
 | `POST /projects` | Создать проект: `title`, `rights` (`own`, `licensed`, `public_domain`), по желанию `id` |
 | `GET /projects`, `GET /projects/{projectId}` | Проекты, в том числе сделанные CLI; один проект с главами |
 | `POST /projects/{projectId}/chapters` | Загрузить `.txt`, `.docx` или `.epub`: форма с `file`, `chapter` (номер внутри файла, по умолчанию 1) и `title` либо сам файл с `?filename=&chapter=&title=`. В проект, сделанный CLI, нужны ещё `rights` на этот файл |
 | `GET /projects/{projectId}/chapters`, `GET {ch}` | Метаданные глав, без текста |
-| `POST {ch}/generate` | Нарисовать главу: `max_usd` (1), `reading_dir` (`ltr`), `manga_style` (`bw_manga`), `style`, `discard_edits` (`false`), `illustrations` (`true`) |
+| `POST {ch}/generate` | Нарисовать главу: `max_usd` (1), `reading_dir` (`ltr`), `manga_style` (`bw_manga`), `style`, `discard_edits` (`false`), `illustrations` (`true`), `storyboarder` (из `GET /config`) |
 | `POST {ch}/regen` | Новый дубль панели: `panel` (id или номер с 1), `seed`, `max_usd` |
 | `POST {ch}/edit-balloon` | Другой текст: `panel`, `balloon` или `sfx` (с 1), `text`, `max_usd` |
 | `GET /jobs/{jobId}` | Статус джобы: `queued`, `running`, `succeeded`, `failed`, `canceled`; `stage`, `run`, `spent_usd`, `limit_usd`, `cache_hits`, `error` |
@@ -131,9 +140,11 @@ curl -s -OJ $API/projects/demo-web/chapters/ch001/chapter.cbz
 | `-workers` | Сколько джоб идёт сразу, каждая из своего проекта. По умолчанию 1: GPU одна |
 | `-shutdown-timeout` | Сколько при остановке ждать открытые запросы, а затем джобы, по умолчанию `15s` |
 | `-style` | Слова к стилю для запросов без `style` и для глав, нарисованных CLI |
-| `-image`, `-comfyui-*`, `-storyboarder`, `-llm-model`, `-composer`, `-manga-bin`, `-layout`, `-page-style`, `-log-level` | Как у `rm2v manga`. Ключи только из окружения |
+| `-image`, `-comfyui-*`, `-storyboarder`, `-llm-model`, `-claude-bin`, `-claude-timeout`, `-refcrop-bin`, `-composer`, `-manga-bin`, `-layout`, `-page-style`, `-log-level` | Как у `rm2v manga`. Ключи только из окружения |
 
-С `-storyboarder anthropic` передавайте `max_usd` около 5: лимита по умолчанию может не хватить на раскадровку. После смены флагов картинок или вёрстки правка старой главы закончится `settings_changed`: нарисуйте главу заново.
+`-storyboarder` задаёт раскадровщика по умолчанию. Кроме него доступен `fake`, остальные — нет: `anthropic` нельзя выбрать в запросе или в интерфейсе, если сервис запущен без `-storyboarder anthropic`. Неизвестное имя — `400`.
+
+С `-storyboarder anthropic` передавайте `max_usd` около 5: лимита по умолчанию может не хватить на раскадровку. Для `claude-cli` это не нужно. После смены флагов картинок или вёрстки правка старой главы закончится `settings_changed`: нарисуйте главу заново.
 
 Если `generate` раз за разом заканчивается `bible_not_saved`, от убитого процесса мог остаться `<out>/projects/<id>/bible.json.lock`. Лог сервиса (`-log-level error`) назовёт файл. Проверьте, что Bible не пишет другой `rm2v`, удалите его и повторите `generate`: оплаченное возьмётся из кэша.
 
@@ -205,7 +216,8 @@ internal/
   adapters/
     fake/              офлайн-реализации всех генеративных портов
     fsstore/           хранилище ассетов, проектов и джоб на диске
-    anthropic/         StoryAnalyzer, Screenwriter и MangaStoryboarder на Claude API
+    anthropic/         StoryAnalyzer, Screenwriter и MangaStoryboarder на Claude API; промпты манги
+    claudecli/         MangaStoryboarder через программу claude по подписке, $0 за вызов
     qwentts/           озвучка через локальный Qwen3-TTS-воркер
     elevenlabs/        озвучка через ElevenLabs (опционально)
     ttskit/            общее для TTS: длина WAV, голоса, ретраи
@@ -213,6 +225,8 @@ internal/
     comfyui/           keyframe и листы персонажей на локальном ComfyUI
     ffmpeg/            сборка mp4 системным ffmpeg (H.264 + AAC)
     mangapage/         вёрстка страниц манги программой rm2v-manga
+    refcrop/           портреты из иллюстраций программой rm2v-refcrop
+    prockit/           общее для адаптеров, которые запускают программы
   archtest/            тест правила зависимостей между слоями
 contracts/             JSON Schema + примеры (Go ⇄ Python ⇄ LLM), go:embed для Go
 workers/ml/            Python: TTS-воркер, порядок чтения панелей, валидация контрактов
