@@ -1,3 +1,9 @@
+# The build backend makes the package installable, so that uv sync and
+# pip install -e both create the console scripts from [project.scripts].
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "rm2v-ml"
 version = "0.1.0"
@@ -16,6 +22,7 @@ rm2v-free = "rm2v_ml.vram:main"
 rm2v-preflight = "rm2v_ml.phase0_preflight:main"
 rm2v-manga = "rm2v_ml.manga_page:main"
 rm2v-screentone = "rm2v_ml.screentone:main"
+rm2v-refcrop = "rm2v_ml.ref_crop:main"
 
 # workflows/ holds ComfyUI JSON, not a package: without an explicit include,
 # setuptools flat-layout discovery sees two top-level packages and fails.
