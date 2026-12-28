@@ -20,10 +20,10 @@ flowchart LR
 
 | Слой | Что лежит | Может импортировать |
 |---|---|---|
-| `domain` | Project, права на исходник, StoryBible, Scene, Shot, статусы, уровни рендера, валидация | только stdlib |
-| `ports` | Интерфейсы: StoryAnalyzer, Screenwriter, ImageGenerator, VideoProvider, SpeechSynth, Assembler, AssetStore, ProjectRepository, RunJournal, Clock | `domain` |
+| `domain` | Project, права на исходник, StoryBible, Scene, Shot, статусы, уровни рендера, валидация; CharacterBible, MangaChapter и линтер раскадровки | только stdlib |
+| `ports` | Интерфейсы: StoryAnalyzer, Screenwriter, ImageGenerator, VideoProvider, SpeechSynth, Assembler, MangaStoryboarder, PageComposer, AssetStore, ProjectRepository, MangaRepository, RunJournal, Clock | `domain` |
 | `app` | Pipeline, кэш генераций, Ledger, журнал запусков, VideoRouter | `domain`, `ports` |
-| `ingest` | Нарезка ранобе на главы (позже — CBZ/PDF манги) | `domain` |
+| `ingest` | Нарезка ранобе на главы, разбор `.docx` с иллюстрациями (позже — CBZ/PDF манги) | `domain` |
 | `adapters` | Реализации портов | `domain`, `ports`, `contracts` |
 | `contracts` | JSON Schema контрактов, встроенные в Go через `go:embed` ([ADR-0008](adr/0008-llm-adapters.md)) | ничего внутреннего |
 | `cmd` | Сборка зависимостей, CLI/API | всё |
@@ -152,12 +152,36 @@ stateDiagram-v2
 2. `reject` переводит названные кадры в `rejected` (`Pipeline.RejectShots`). Провайдеры не вызываются.
 3. `regen` делает новый дубль каждого отклонённого кадра и заново собирает mp4 и srt (`Pipeline.RegenerateRejected`). Остальные кадры не трогаются. Лимит, Ledger и журнал запусков действуют как в обычном запуске.
 
+## Пайплайн манги
+
+`Pipeline.RunManga` (команда `rm2v manga`) превращает главу в страницы манги ([ADR-0020](adr/0020-story-to-manga.md)):
+
+```mermaid
+flowchart TD
+  A[Глава из .txt или .docx] --> P{Права заявлены,<br/>глава не пуста?}
+  P -- нет --> X[ошибка]
+  P -- да --> R[Запись о запуске в журнал]
+  R --> B[Проход A: MangaStoryboarder<br/>→ CharacterBible]
+  B --> K[KeepFixed: известные<br/>черты не меняются]
+  K --> L[Проход B: MangaStoryboarder<br/>→ страницы и панели]
+  L --> T{LintMangaChapter,<br/>R1–R10}
+  T -- нарушения, до 2 раз --> L
+  T -- всё ещё нарушения --> X
+  T -- чисто --> S[Референсы: иллюстрации<br/>из документа или листы]
+  S --> I[ImageGenerator: чистые панели]
+  I --> C[PageComposer: страница<br/>и разметка баблов]
+  C --> E[Сохранить; cmd пишет<br/>PNG, CBZ и лист ревью]
+```
+
+Все шаги (`charbible`, `layout`, `charsheet`, `panel`, `page`) идут через `Pipeline.cached`, поэтому лимит, Ledger, журнал и логи работают как у видео, а повтор бесплатен. До прохода линтера ничего не рисуется. Постоянные черты персонажа попадают в каждую панель дословно, реплики в запрос картинки не попадают. Состояние лежит в `projects/<id>/chapter-NNN.manga.json`, `project.json` манга только читает. Взятая оттуда стартовая Bible сохраняется в `chapter-NNN.manga-start.json`, поэтому запуск видео между двумя запусками манги не делает повтор платным.
+
 ## Где что будет жить дальше
 
 | Фаза | Что добавляется | Куда |
 |---|---|---|
 | 0 | Image — локальный ComfyUI (`internal/adapters/comfyui`, [ADR-0014](adr/0014-character-sheets-local-images.md)), облачный позже (LLM уже в `internal/adapters/anthropic`, TTS — в `internal/adapters/{qwentts,elevenlabs}` + воркер `workers/ml`, [ADR-0010](adr/0010-local-tts.md)) | `internal/adapters/<provider>` |
 | 0 | Сборка видео через системный ffmpeg ([ADR-0015](adr/0015-ffmpeg-assembler.md)): H.264/AAC, длительность по таймингам кадров. Файл субтитров SRT — из тех же таймингов ([ADR-0016](adr/0016-chapter-srt.md)). Движение T1 и прожиг субтитров — следующий рецепт сборщика | `internal/adapters/ffmpeg`, порт `Assembler`; SRT — `domain.ChapterSRT`, пишет `cmd` |
+| M2 | Адаптеры LLM для `MangaStoryboarder` и компоновщика `manga_page.py` для `PageComposer` (сейчас фейки). Чего компоновщику не хватает — в [ADR-0020](adr/0020-story-to-manga.md#расхождения-с-manga_pagepy) | `internal/adapters/<provider>`, `workers/ml` |
 | 1 | Манга: панели, OCR, T0 | `workers/ml` + порт `PanelExtractor` |
 | 2 | I2V-провайдеры, проверка консистентности | `internal/adapters/{seedance,kling,…}`, `workers/ml` |
 | 2 | Temporal вместо in-process пайплайна | см. [ADR-0002](adr/0002-in-process-pipeline-first.md) |

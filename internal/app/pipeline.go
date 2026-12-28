@@ -42,6 +42,12 @@ type Pipeline struct {
 	Repo      ports.ProjectRepository
 	Style     string
 
+	// Used only by RunManga, which in turn needs no Analyzer, Writer, Video,
+	// Speech or Assembler (docs/adr/0020-story-to-manga.md).
+	Storyboarder ports.MangaStoryboarder
+	Composer     ports.PageComposer
+	Manga        ports.MangaRepository
+
 	// TargetSec is the intended video length of one chapter in seconds,
 	// passed to the screenwriter (60 in phase 0). Zero means no target.
 	// Once every shot is voiced, a chapter that runs past it by more than
@@ -55,9 +61,9 @@ type Pipeline struct {
 	// pays only for the pictures.
 	AcceptLength bool
 
-	// MaxUSD caps what one RunChapter call may spend on providers. It must
-	// be positive: there is no unlimited mode. Cache hits cost nothing and
-	// never count against it. See docs/adr/0006-run-budget.md.
+	// MaxUSD caps what one call of RunChapter, RegenerateRejected or RunManga
+	// may spend on providers. It must be positive: there is no unlimited mode.
+	// Cache hits cost nothing and never count against it. See docs/adr/0006-run-budget.md.
 	MaxUSD float64
 
 	// Runs records every run before its first provider call: when, on
@@ -443,39 +449,7 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 		}
 		keyframe = data
 	} else {
-		chars := make([]domain.Character, 0, len(s.Characters))
-		var refs []ports.RefImage
-		var refSums []string
-		for _, id := range s.Characters {
-			c, _ := bible.Character(id) // existence checked by Shot.Validate
-			chars = append(chars, c)
-			for _, ref := range c.RefImages {
-				data, err := p.refImage(ctx, run, ref.Key)
-				if err != nil {
-					return fmt.Errorf("reference image %s of character %s: %w", ref.Key, c.ID, err)
-				}
-				refs = append(refs, ports.RefImage{CharacterID: c.ID, Data: data})
-				refSums = append(refSums, sum(data))
-			}
-		}
-		req := ports.KeyframeRequest{
-			Shot: keyframeFingerprint(fp), Characters: chars, Style: p.Style, Aspect: run.aspect, References: refs,
-		}
-		// The reference bytes are keyed by their hash: a sheet or a user
-		// reference that changes must change the keyframe.
-		keyMaterial := struct {
-			Provider   string
-			Shot       domain.Shot
-			Characters []domain.Character
-			Style      string
-			Aspect     domain.AspectRatio
-			References []string
-		}{p.Images.Name(), req.Shot, chars, p.Style, run.aspect, refSums}
-		data, key, err := p.cached(ctx, run, forShot(s), StepKeyframe, keyMaterial, generation{
-			provider: p.Images.Name(),
-			estimate: func() (float64, error) { return p.Images.EstimateKeyframe(ctx, req) },
-			call:     func(ctx context.Context) (outcome, error) { return single(p.Images.Keyframe(ctx, req)) },
-		})
+		data, key, err := p.drawStill(ctx, run, forShot(s), StepKeyframe, bible, keyframeFingerprint(fp), run.aspect)
 		if err != nil {
 			return err
 		}
@@ -509,6 +483,46 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 	}
 	s.Assets = append(s.Assets, domain.AssetRef{Kind: domain.AssetClip, Key: key})
 	return s.Transition(domain.ShotAnimated)
+}
+
+// drawStill draws one still image of shot through the cache, with the
+// characters and their reference images resolved from the bible. shot is the
+// fingerprint that goes into the key, not the shot being rendered.
+func (p *Pipeline) drawStill(
+	ctx context.Context, run *runState, t costTarget, step string,
+	bible domain.StoryBible, shot domain.Shot, aspect domain.AspectRatio,
+) (data []byte, key string, err error) {
+	chars := make([]domain.Character, 0, len(shot.Characters))
+	var refs []ports.RefImage
+	var refSums []string
+	for _, id := range shot.Characters {
+		c, _ := bible.Character(id) // existence checked by the domain
+		chars = append(chars, c)
+		for _, ref := range c.RefImages {
+			data, err := p.refImage(ctx, run, ref.Key)
+			if err != nil {
+				return nil, "", fmt.Errorf("reference image %s of character %s: %w", ref.Key, c.ID, err)
+			}
+			refs = append(refs, ports.RefImage{CharacterID: c.ID, Data: data})
+			refSums = append(refSums, sum(data))
+		}
+	}
+	req := ports.KeyframeRequest{Shot: shot, Characters: chars, Style: p.Style, Aspect: aspect, References: refs}
+	// The reference bytes are keyed by their hash: a sheet or a user
+	// reference that changes must change the picture.
+	keyMaterial := struct {
+		Provider   string
+		Shot       domain.Shot
+		Characters []domain.Character
+		Style      string
+		Aspect     domain.AspectRatio
+		References []string
+	}{p.Images.Name(), req.Shot, chars, p.Style, aspect, refSums}
+	return p.cached(ctx, run, t, step, keyMaterial, generation{
+		provider: p.Images.Name(),
+		estimate: func() (float64, error) { return p.Images.EstimateKeyframe(ctx, req) },
+		call:     func(ctx context.Context) (outcome, error) { return single(p.Images.Keyframe(ctx, req)) },
+	})
 }
 
 // Image steps, as they appear in the ledger. StepAssemble is the chapter

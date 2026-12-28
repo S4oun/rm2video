@@ -31,6 +31,9 @@
 // shots, marks bad ones as rejected and makes new takes of them
 // (docs/adr/0012-review-loop.md).
 //
+// rm2v manga turns a chapter of a .txt or .docx into manga pages instead of
+// a video: PNG, CBZ and a review sheet (docs/adr/0020-story-to-manga.md).
+//
 // -log-level debug|info|warn|error writes structured logs to stderr; they are
 // off by default. stdout carries only the result
 // (docs/adr/0019-structured-logging.md).
@@ -77,10 +80,16 @@ func main() {
 	}
 }
 
-// dispatch runs a review command, or the chapter run for anything else.
+// dispatch runs a review command or the manga run, or the chapter run for
+// anything else.
 func dispatch(ctx context.Context, args []string, stdout io.Writer) error {
-	if len(args) > 0 && args[0] == "review" {
-		return review(ctx, args[1:], stdout)
+	if len(args) > 0 {
+		switch args[0] {
+		case "review":
+			return review(ctx, args[1:], stdout)
+		case "manga":
+			return manga(ctx, args[1:], stdout)
+		}
 	}
 	return run(ctx, args, stdout)
 }
@@ -88,23 +97,18 @@ func dispatch(ctx context.Context, args []string, stdout io.Writer) error {
 // renderFlags are the settings of everything that renders shots: the chapter
 // run and review regen. They are not saved with the project.
 type renderFlags struct {
-	style         string
-	maxUSD        float64
-	imageProvider string
-	comfy         comfyui.Config
-	targetSec     float64
-	acceptLength  bool
-	tts           ttsFlags
+	style        string
+	maxUSD       float64
+	images       imageFlags
+	targetSec    float64
+	acceptLength bool
+	tts          ttsFlags
 }
 
 func (f *renderFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.style, "style", "modern seinen anime, clean line art", "visual style prompt")
 	fs.Float64Var(&f.maxUSD, "max-usd", 1, "spending limit for this run in USD; cache hits are free")
-	fs.StringVar(&f.imageProvider, "image", "fake", "image generator: fake | comfyui")
-	fs.StringVar(&f.comfy.URL, "comfyui-url", "http://127.0.0.1:8188", "ComfyUI server for -image comfyui")
-	fs.StringVar(&f.comfy.Checkpoint, "comfyui-checkpoint", "", "checkpoint file in ComfyUI models/checkpoints; required for -image comfyui")
-	fs.StringVar(&f.comfy.WorkflowDir, "comfyui-workflows", "", "directory with charsheet.json, keyframe.json, keyframe_ref.json replacing the built-in workflows")
-	fs.DurationVar(&f.comfy.Timeout, "comfyui-timeout", 10*time.Minute, "longest wait for one picture, queue included")
+	f.images.register(fs)
 	fs.Float64Var(&f.targetSec, "target-sec", 60,
 		"intended video length of the chapter in seconds: given to the screenwriter, and a chapter that voices longer than it by over 10% is not drawn; 0 disables both")
 	fs.BoolVar(&f.acceptLength, "accept-length", false,
@@ -120,8 +124,7 @@ func (f *renderFlags) register(fs *flag.FlagSet) {
 // unset: only the chapter run has them. Phase 0 wiring: fake providers unless
 // a real one was chosen by flag.
 func (f *renderFlags) pipeline(store *fsstore.Store, log *slog.Logger) (*app.Pipeline, error) {
-	f.comfy.Logger = log
-	images, err := newImages(f.imageProvider, f.comfy)
+	images, err := f.images.build(log)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +158,7 @@ func (f *renderFlags) pipeline(store *fsstore.Store, log *slog.Logger) (*app.Pip
 func run(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("rm2v", flag.ExitOnError)
 	fs.Usage = func() {
-		_, _ = fmt.Fprintf(fs.Output(), "Usage: rm2v -in <file.txt> -rights <basis> [flags]\n%s\nFlags of the chapter run:\n", reviewUsage)
+		_, _ = fmt.Fprintf(fs.Output(), "Usage: rm2v -in <file.txt> -rights <basis> [flags]\n%s%s\nFlags of the chapter run:\n", mangaUsage, reviewUsage)
 		fs.PrintDefaults()
 	}
 	in := fs.String("in", "", "path to a ranobe .txt file")
@@ -178,7 +181,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 0 {
-		return fmt.Errorf("unexpected argument %q; the only command is review", fs.Arg(0))
+		return fmt.Errorf("unexpected argument %q; the commands are review and manga", fs.Arg(0))
 	}
 
 	cast, err := loadCast(*voices)
@@ -394,6 +397,25 @@ func writeAtomic(path string, data []byte) error {
 		return fmt.Errorf("rename: %w", err)
 	}
 	return nil
+}
+
+// imageFlags choose the image generator, for video and manga alike.
+type imageFlags struct {
+	provider string
+	comfy    comfyui.Config
+}
+
+func (f *imageFlags) register(fs *flag.FlagSet) {
+	fs.StringVar(&f.provider, "image", "fake", "image generator: fake | comfyui")
+	fs.StringVar(&f.comfy.URL, "comfyui-url", "http://127.0.0.1:8188", "ComfyUI server for -image comfyui")
+	fs.StringVar(&f.comfy.Checkpoint, "comfyui-checkpoint", "", "checkpoint file in ComfyUI models/checkpoints; required for -image comfyui")
+	fs.StringVar(&f.comfy.WorkflowDir, "comfyui-workflows", "", "directory with charsheet.json, keyframe.json, keyframe_ref.json replacing the built-in workflows")
+	fs.DurationVar(&f.comfy.Timeout, "comfyui-timeout", 10*time.Minute, "longest wait for one picture, queue included")
+}
+
+func (f *imageFlags) build(log *slog.Logger) (ports.ImageGenerator, error) {
+	f.comfy.Logger = log
+	return newImages(f.provider, f.comfy)
 }
 
 // newImages picks the image generator. The fake is the default so that

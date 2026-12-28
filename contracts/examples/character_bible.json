@@ -1,0 +1,48 @@
+{
+  "characters": [
+    {
+      "id": "char-1",
+      "name": "Аки",
+      "fixed_traits": {
+        "hair": "long red hair",
+        "eyes": "gray eyes",
+        "build": "slim build",
+        "outfit": "dark school uniform",
+        "tags": [
+          "red_hair",
+          "long_hair",
+          "gray_eyes",
+          "school_uniform"
+        ]
+      },
+      "reference_images": [
+        {
+          "kind": "ref_image",
+          "key": "charsheet/d7491452b79c8e7fecf3c8b557b6e61a67c419109b2830fab2ac640b2602a8ea"
+        }
+      ]
+    },
+    {
+      "id": "char-2",
+      "name": "Рен",
+      "fixed_traits": {
+        "hair": "short blonde hair",
+        "eyes": "blue eyes",
+        "build": "slim build",
+        "outfit": "dark school uniform",
+        "tags": [
+          "blonde_hair",
+          "short_hair",
+          "blue_eyes",
+          "school_uniform"
+        ]
+      },
+      "reference_images": [
+        {
+          "kind": "ref_image",
+          "key": "charsheet/ae7624ebb9fd15ec2409bb78ffe09a63fe92ab483aaddb07f9896c1345829ad3"
+        }
+      ]
+    }
+  ]
+}

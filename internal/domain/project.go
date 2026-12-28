@@ -145,8 +145,9 @@ func invalidf(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrInvalid}, args...)...)
 }
 
-// Validate checks project-level invariants.
-func (p Project) Validate() error {
+// ValidateSource checks what every adaptation of the source needs, video or
+// manga: an id, declared rights, a known kind, chapters and a valid bible.
+func (p Project) ValidateSource() error {
 	if p.ID == "" {
 		return invalidf("project id is empty")
 	}
@@ -158,6 +159,20 @@ func (p Project) Validate() error {
 		return invalidf("project %s: unknown rights basis %q (want %s, %s or %s)",
 			p.ID, p.Rights, RightsOwn, RightsLicensed, RightsPublicDomain)
 	}
+	if p.Source != SourceRanobe && p.Source != SourceManga {
+		return invalidf("unknown source kind %q", p.Source)
+	}
+	if len(p.Chapters) == 0 {
+		return invalidf("project %s has no chapters", p.ID)
+	}
+	return p.Bible.Validate()
+}
+
+// Validate checks project-level invariants of a video project.
+func (p Project) Validate() error {
+	if err := p.ValidateSource(); err != nil {
+		return err
+	}
 	if !p.Aspect.Valid() {
 		return invalidf("project %s: unknown frame format %q (want %s, %s or %s)",
 			p.ID, p.Aspect, AspectVertical, AspectHorizontal, AspectSquare)
@@ -165,16 +180,10 @@ func (p Project) Validate() error {
 	if !p.Mode.Valid() {
 		return invalidf("unknown adaptation mode %q", p.Mode)
 	}
-	if p.Source != SourceRanobe && p.Source != SourceManga {
-		return invalidf("unknown source kind %q", p.Source)
-	}
-	if len(p.Chapters) == 0 {
-		return invalidf("project %s has no chapters", p.ID)
-	}
 	if err := p.Voices.validate(); err != nil {
 		return fmt.Errorf("project %s: %w", p.ID, err)
 	}
-	return p.Bible.Validate()
+	return nil
 }
 
 // CheckContinues reports whether running a chapter of p may continue the
