@@ -1,8 +1,11 @@
 package domain
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"unicode"
@@ -144,6 +147,76 @@ func (b CharacterBible) KeepFixed(prev CharacterBible) CharacterBible {
 	return out
 }
 
+// MergeChapter returns b, the canon so far, extended with next, the bible of
+// one more chapter. The canon wins: nobody is removed or renamed, a known
+// trait stays as it is, and so do reference images: two sheets of one person
+// are two looks. next may only add: new characters, traits nobody knew,
+// aliases, references of those who had none.
+//
+// ArcState follows the story: next has the state of its chapter, and none
+// means the old one is over. It stays for the ids in keepArc and for
+// characters next does not have.
+func (b CharacterBible) MergeChapter(next CharacterBible, keepArc map[string]bool) (CharacterBible, error) {
+	if err := errors.Join(b.Validate(), next.Validate()); err != nil {
+		return CharacterBible{}, fmt.Errorf("merge character bibles: %w", err)
+	}
+	out := CharacterBible{Characters: slices.Clone(b.Characters)}
+	for i := range out.Characters {
+		c := &out.Characters[i]
+		c.Aliases, c.ReferenceImages = slices.Clone(c.Aliases), slices.Clone(c.ReferenceImages)
+		add, ok := next.Character(c.ID)
+		if !ok {
+			continue
+		}
+		c.FixedTraits = c.FixedTraits.or(add.FixedTraits)
+		if !keepArc[c.ID] {
+			c.ArcState = strings.TrimSpace(add.ArcState)
+		}
+		// A renamed character is still found by the new name.
+		for _, alias := range append([]string{add.Name}, add.Aliases...) {
+			if strings.TrimSpace(alias) != "" && alias != c.Name && !slices.Contains(c.Aliases, alias) {
+				c.Aliases = append(c.Aliases, alias)
+			}
+		}
+		if len(c.ReferenceImages) == 0 {
+			c.ReferenceImages = slices.Clone(add.ReferenceImages)
+		}
+	}
+	for _, c := range next.Characters {
+		if _, known := b.Character(c.ID); !known {
+			out.Characters = append(out.Characters, c)
+		}
+	}
+	return out, out.Validate()
+}
+
+// ParseCharacterBible reads a bible kept in a file, which a person may have
+// edited. It is as strict as contracts/character_bible.schema.json: a typo in
+// the name of a field must not silently drop a trait.
+func ParseCharacterBible(data []byte) (CharacterBible, error) {
+	data = bytes.TrimPrefix(data, []byte("\ufeff")) // some editors write a byte order mark
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var b CharacterBible
+	if err := dec.Decode(&b); err != nil {
+		return CharacterBible{}, invalidf("character bible is not valid JSON of its contract: %v", err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return CharacterBible{}, invalidf("character bible has something after the end of its JSON")
+	}
+	if b.Characters == nil {
+		return CharacterBible{}, invalidf(`character bible has no "characters" list`)
+	}
+	for _, c := range b.Characters {
+		for _, ref := range c.ReferenceImages {
+			if ref.Kind != AssetRefImage || ref.Key == "" {
+				return CharacterBible{}, invalidf("character %q: a reference image needs kind %q and a key", c.ID, AssetRefImage)
+			}
+		}
+	}
+	return b, b.Validate()
+}
+
 // WithoutReferences returns b as the LLM steps see it: a redrawn sheet must
 // not change what they are asked, nor their cache keys (docs/adr/0014).
 func (b CharacterBible) WithoutReferences() CharacterBible {
@@ -171,20 +244,20 @@ func (b CharacterBible) MarshalJSON() ([]byte, error) {
 // Illustration is one picture embedded in the source document. A picture
 // inserted several times is one Illustration with several anchors.
 type Illustration struct {
-	ID          string // "ill-001", in the order of the first anchors
-	SHA256      string // of Data, hex
-	ContentType string // image/png or image/jpeg
-	Data        []byte
-	Anchors     []IllustrationAnchor
+	ID          string               `json:"id"`           // "ill-001", in the order of the first anchors
+	SHA256      string               `json:"sha256"`       // of Data, hex
+	ContentType string               `json:"content_type"` // image/png or image/jpeg
+	Data        []byte               `json:"-"`
+	Anchors     []IllustrationAnchor `json:"anchors"`
 }
 
 // IllustrationAnchor is one place an illustration stands in the document.
 type IllustrationAnchor struct {
-	Paragraph int // index of the paragraph it is in, from 0
+	Paragraph int `json:"paragraph"` // index of the paragraph it is in, from 0
 	// Chapter is the index of the chapter around it. 0 is everything before
 	// the first heading, also when there is no text and so no prologue.
-	Chapter int
-	Near    string // text of that paragraph and of its nearest neighbors with text
+	Chapter int    `json:"chapter"`
+	Near    string `json:"near"` // text of that paragraph and of its nearest neighbors with text
 }
 
 // maxIllustrationRefs caps the references of one character: an image model

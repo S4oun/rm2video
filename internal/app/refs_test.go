@@ -49,7 +49,7 @@ func TestNilRefsDoNotPanicOutsideRunChapter(t *testing.T) {
 			ID: "sh1", Tier: domain.TierStillMotion, Characters: []string{"char-1"},
 		}}}}
 
-		if err := p.characterSheets(context.Background(), run, "demo", bible, scenes); err != nil {
+		if err := p.characterSheets(context.Background(), run, "demo", bible, scenes, nil); err != nil {
 			t.Fatal(err)
 		}
 		if len(run.refs) != 1 {

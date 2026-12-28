@@ -39,6 +39,9 @@ var (
 	ErrMangaLint = errors.New("the storyboard breaks the manga rules")
 	// ErrNoMangaSteps means a port RunManga needs is not set.
 	ErrNoMangaSteps = errors.New("Pipeline.Storyboarder, Images, Composer and Manga are required")
+	// ErrMangaEdited means the saved chapter was changed by hand, and a new
+	// run would replace it. Nothing was asked or drawn.
+	ErrMangaEdited = errors.New("the saved chapter has panels redrawn or lettering changed by hand, a new run would lose that")
 )
 
 // MangaRequest is one chapter to turn into manga pages.
@@ -49,6 +52,20 @@ type MangaRequest struct {
 	// Illustrations are the pictures of the source document. Those that
 	// clearly show one character become that character's references.
 	Illustrations []domain.Illustration
+	// Canon, if set, is the character bible the chapter extends, empty for a
+	// new story. Earlier chapters of the project and its Story Bible are then
+	// not looked at. A character with references there keeps exactly those:
+	// neither Illustrations nor a new sheet replace them.
+	Canon *domain.CharacterBible
+	// CanonStart, if set, is what Canon was when this chapter was first drawn.
+	// The storyboarder is asked about it instead, so that a rerun finds the
+	// answers in the cache. References are still those of Canon. If the answer
+	// contradicts what Canon got since, the run stops with domain.ErrMixedCast
+	// before anything is drawn.
+	CanonStart *domain.CharacterBible
+	// DiscardEdits lets the run replace a chapter changed with
+	// RegenMangaPanel or EditMangaText.
+	DiscardEdits bool
 }
 
 // MangaResult is what one manga run produced.
@@ -70,7 +87,9 @@ type MangaResult struct {
 // Unlike RunChapter it does not continue saved work: with the same inputs
 // every step is a cache hit, so a rerun is free. The character bible extends
 // that of the closest earlier chapter saved as manga or, if there is none,
-// the Story Bible the project's video had when the chapter was first drawn.
+// the Story Bible the project's video had when the chapter was first drawn;
+// MangaRequest.Canon replaces both. A saved chapter that was changed by hand
+// is refused with ErrMangaEdited unless MangaRequest.DiscardEdits is set.
 // See docs/adr/0020-story-to-manga.md.
 func (p *Pipeline) RunManga(ctx context.Context, proj domain.Project, req MangaRequest) (MangaResult, error) {
 	b, err := newBudget(p.MaxUSD)
@@ -99,7 +118,22 @@ func (p *Pipeline) RunManga(ctx context.Context, proj domain.Project, req MangaR
 	if p.Storyboarder == nil || p.Images == nil || p.Composer == nil || p.Manga == nil {
 		return MangaResult{}, ErrNoMangaSteps
 	}
-	prev, start, err := p.earlierCharacters(ctx, proj, ch)
+	lastTakes, err := p.checkNotEdited(ctx, proj.ID, req.Chapter, req.DiscardEdits)
+	if err != nil {
+		return MangaResult{}, err
+	}
+	var (
+		prev  domain.CharacterBible
+		start *domain.MangaStart
+	)
+	if req.Canon != nil {
+		prev, err = *req.Canon, p.checkCanon(ctx, *req.Canon)
+		if err == nil && req.CanonStart != nil {
+			prev, err = *req.CanonStart, req.CanonStart.Validate()
+		}
+	} else {
+		prev, start, err = p.earlierCharacters(ctx, proj, ch)
+	}
 	if err != nil {
 		return MangaResult{}, err
 	}
@@ -109,13 +143,60 @@ func (p *Pipeline) RunManga(ctx context.Context, proj domain.Project, req MangaR
 		return MangaResult{}, err
 	}
 	run.refs = map[string][]byte{}
-	// Sheets and panels are drawn in Pipeline.Style: a copy gets the manga
-	// style in front of the user's own words.
-	styled := *p
-	styled.Style = strings.TrimSuffix(req.Style.Prompt()+", "+strings.TrimSpace(p.Style), ", ")
-	made, err := styled.adaptManga(ctx, run, proj.ID, ch, prev, start, req)
+	made, err := p.withMangaStyle(req.Style).adaptManga(ctx, run, proj.ID, ch, prev, start, lastTakes, req)
 	res := MangaResult{MangaAdaptation: made, Ledger: run.ledger, RunID: run.record.ID}
 	return res, p.finishRun(ctx, run, err)
+}
+
+// withMangaStyle is p with the manga style in front of the user's own words:
+// sheets and panels are drawn in Pipeline.Style.
+func (p *Pipeline) withMangaStyle(style domain.MangaStyle) *Pipeline {
+	styled := *p
+	styled.Style = strings.TrimSuffix(style.Prompt()+", "+strings.TrimSpace(p.Style), ", ")
+	return &styled
+}
+
+// checkNotEdited refuses to replace a saved chapter with changes made by hand,
+// unless they are to be discarded. One that cannot be read may have them too.
+// It returns the LastTakes of the chapter, which the new one inherits: its
+// retakes are still in the cache.
+func (p *Pipeline) checkNotEdited(ctx context.Context, projectID string, chapter int, discard bool) (map[string]int, error) {
+	m, err := p.Manga.LoadManga(ctx, projectID, chapter)
+	if errors.Is(err, ports.ErrNotFound) || err != nil && discard {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("look for changes made by hand in manga chapter %d: %w", chapter, err)
+	}
+	if !discard && (len(m.PanelTakes) > 0 || m.TextEdited) {
+		return nil, fmt.Errorf("manga chapter %d: %w", chapter, ErrMangaEdited)
+	}
+	return m.LastTakes, nil
+}
+
+// checkCanon refuses a canon that would fail the run after its first paid
+// calls: an invalid one, or one whose pictures are in another store. A
+// generated sheet may be missing, it is drawn again.
+func (p *Pipeline) checkCanon(ctx context.Context, canon domain.CharacterBible) error {
+	if err := canon.Validate(); err != nil {
+		return fmt.Errorf("character bible: %w", err)
+	}
+	for _, c := range canon.Characters {
+		for _, ref := range c.ReferenceImages {
+			if isGeneratedSheet(ref) {
+				continue
+			}
+			ok, err := p.Store.Exists(ctx, ref.Key)
+			if err != nil {
+				return fmt.Errorf("reference image %s of character %s: %w", ref.Key, c.ID, err)
+			}
+			if !ok {
+				return fmt.Errorf("%w: reference image %s of character %s is not in the asset store; was the bible made with another output directory?",
+					domain.ErrInvalid, ref.Key, c.ID)
+			}
+		}
+	}
+	return nil
 }
 
 // earlierCharacters is the character bible this chapter extends. It comes
@@ -179,7 +260,7 @@ func (p *Pipeline) earlierCharacters(
 
 func (p *Pipeline) adaptManga(
 	ctx context.Context, run *runState, projectID string, ch domain.Chapter,
-	prev domain.CharacterBible, start *domain.MangaStart, req MangaRequest,
+	prev domain.CharacterBible, start *domain.MangaStart, lastTakes map[string]int, req MangaRequest,
 ) (domain.MangaAdaptation, error) {
 	if start != nil {
 		if err := p.Manga.SaveMangaStart(ctx, projectID, *start); err != nil {
@@ -191,6 +272,13 @@ func (p *Pipeline) adaptManga(
 		return domain.MangaAdaptation{}, fmt.Errorf("extract character bible: %w", err)
 	}
 	bible = bible.KeepFixed(prev)
+	if req.Canon != nil {
+		// References are looked up in the canon by id: with another person
+		// under it every panel would get a wrong face.
+		if err := domain.CheckCast(prev, *req.Canon, bible); err != nil {
+			return domain.MangaAdaptation{}, ports.HideFromLog(fmt.Errorf("nothing was drawn: %w", err), domain.ErrMixedCast.Error())
+		}
+	}
 
 	layout, err := p.writeLayout(ctx, run, ports.LayoutRequest{
 		Chapter: ch, Bible: bible.WithoutReferences(), ReadingDir: req.ReadingDir, Style: req.Style,
@@ -199,11 +287,18 @@ func (p *Pipeline) adaptManga(
 		return domain.MangaAdaptation{}, fmt.Errorf("write manga layout: %w", err)
 	}
 
-	if err := p.useIllustrations(ctx, &bible, req.Illustrations, ch.Index); err != nil {
+	canonical, err := p.chooseReferences(ctx, &bible, req, ch.Index)
+	if err != nil {
 		return domain.MangaAdaptation{}, err
 	}
-	out := domain.MangaAdaptation{ChapterIndex: ch.Index, Chapter: layout, PanelAssets: map[string]string{}}
-	images, err := p.drawPanels(ctx, run, projectID, &bible, layout, out.PanelAssets)
+	out := domain.MangaAdaptation{
+		ChapterIndex: ch.Index, Chapter: layout, PanelAssets: map[string]string{}, LastTakes: lastTakes,
+		Illustrations: slices.Clone(req.Illustrations),
+	}
+	for i := range out.Illustrations {
+		out.Illustrations[i].Data = nil // it is in the store if it is used
+	}
+	images, err := p.drawPanels(ctx, run, projectID, &bible, canonical, layout, out.PanelAssets)
 	if err != nil {
 		return domain.MangaAdaptation{}, err
 	}
@@ -266,7 +361,7 @@ func (p *Pipeline) writeLayout(ctx context.Context, run *runState, req ports.Lay
 			return layout, nil
 		}
 		if attempt == MaxLayoutRevisions {
-			return domain.MangaChapter{}, lintError(violations)
+			return domain.MangaChapter{}, lintError(afterRevisions, violations)
 		}
 		req.Revision = &ports.LayoutRevision{Attempt: attempt + 1, Previous: layout, Violations: violations}
 	}
@@ -303,7 +398,7 @@ func (p *Pipeline) askLayout(ctx context.Context, run *runState, req ports.Layou
 				return err
 			}
 			if violations := domain.LintMangaChapter(layout, req.Bible); len(violations) > 0 {
-				return lintError(violations)
+				return lintError(afterRevisions, violations)
 			}
 			return nil
 		},
@@ -318,9 +413,11 @@ func (p *Pipeline) askLayout(ctx context.Context, run *runState, req ports.Layou
 	return layout, nil
 }
 
+var afterRevisions = fmt.Sprintf("after %d revisions, nothing was drawn", MaxLayoutRevisions)
+
 // lintError lists the first violations. Ids in them come from the model, so
 // the log gets only the count.
-func lintError(violations []domain.LintViolation) error {
+func lintError(when string, violations []domain.LintViolation) error {
 	const shown = 10
 	var b strings.Builder
 	for i, v := range violations {
@@ -331,38 +428,71 @@ func lintError(violations []domain.LintViolation) error {
 		b.WriteString("\n- " + v.String())
 	}
 	return ports.HideFromLog(
-		fmt.Errorf("%w after %d revisions, nothing was drawn:%s", ErrMangaLint, MaxLayoutRevisions, b.String()),
+		fmt.Errorf("%w %s:%s", ErrMangaLint, when, b.String()),
 		fmt.Sprintf("%s: %d violations", ErrMangaLint, len(violations)))
 }
 
-// useIllustrations gives characters the illustrations of the source as
+// chooseReferences gives characters the illustrations of the source as
 // references. They replace those of an earlier run, so a changed document
 // changes the references too. Storing them is not a generation: nothing is
 // made or paid for.
-func (p *Pipeline) useIllustrations(ctx context.Context, bible *domain.CharacterBible, ills []domain.Illustration, chapter int) error {
-	of := bible.IllustrationsOf(ills, chapter)
+//
+// With a canon there is no earlier run to replace: a character that has
+// references there, generated sheets included, keeps exactly those, whatever
+// this document shows. canonical is the set of such ids; they need no sheet.
+// A character whose only references are gone from the store is not in it, and
+// gets a new sheet.
+func (p *Pipeline) chooseReferences(
+	ctx context.Context, bible *domain.CharacterBible, req MangaRequest, chapter int,
+) (canonical map[string]bool, err error) {
+	of := bible.IllustrationsOf(req.Illustrations, chapter)
+	canonical = map[string]bool{}
 	for i := range bible.Characters {
 		c := &bible.Characters[i]
+		if req.Canon != nil {
+			if known, _ := req.Canon.Character(c.ID); len(known.ReferenceImages) > 0 {
+				if c.ReferenceImages, err = p.storedRefs(ctx, known.ReferenceImages); err != nil {
+					return nil, fmt.Errorf("references of character %s: %w", c.ID, err)
+				}
+				canonical[c.ID] = len(c.ReferenceImages) > 0
+				continue
+			}
+		}
 		c.ReferenceImages = slices.DeleteFunc(c.ReferenceImages, func(r domain.AssetRef) bool {
 			return strings.HasPrefix(r.Key, illustrationPrefix)
 		})
 		for _, ill := range of[c.ID] {
 			key := illustrationPrefix + sum(ill.Data)
 			if err := p.Store.Put(ctx, key, ill.Data, ill.ContentType); err != nil {
-				return fmt.Errorf("store illustration %s: %w", ill.ID, err)
+				return nil, fmt.Errorf("store illustration %s: %w", ill.ID, err)
 			}
 			c.ReferenceImages = append(c.ReferenceImages, domain.AssetRef{Kind: domain.AssetRefImage, Key: key})
 		}
 	}
-	return nil
+	return canonical, nil
+}
+
+// storedRefs returns those of refs whose pictures are in the store.
+func (p *Pipeline) storedRefs(ctx context.Context, refs []domain.AssetRef) ([]domain.AssetRef, error) {
+	var out []domain.AssetRef
+	for _, ref := range refs {
+		ok, err := p.Store.Exists(ctx, ref.Key)
+		if err != nil {
+			return nil, fmt.Errorf("look up %s: %w", ref.Key, err)
+		}
+		if ok {
+			out = append(out, ref)
+		}
+	}
+	return out, nil
 }
 
 // drawPanels draws the character sheets and then every panel. It returns the
 // pictures by panel id and writes their asset keys into keys. bible gets the
-// sheets as references.
+// sheets as references, except for the characters in canonical.
 func (p *Pipeline) drawPanels(
 	ctx context.Context, run *runState, projectID string,
-	bible *domain.CharacterBible, layout domain.MangaChapter, keys map[string]string,
+	bible *domain.CharacterBible, canonical map[string]bool, layout domain.MangaChapter, keys map[string]string,
 ) (map[string][]byte, error) {
 	panels := layout.Panels()
 	shots := make([]domain.Shot, len(panels))
@@ -370,22 +500,31 @@ func (p *Pipeline) drawPanels(
 		shots[i] = panelShot(panel, *bible)
 	}
 	drawn := bible.StoryBible()
-	if err := p.characterSheets(ctx, run, projectID, &drawn, []domain.Scene{{Shots: shots}}); err != nil {
+	if err := p.characterSheets(ctx, run, projectID, &drawn, []domain.Scene{{Shots: shots}}, canonical); err != nil {
 		return nil, err
 	}
 	for i := range bible.Characters { // StoryBible keeps the order
 		bible.Characters[i].ReferenceImages = drawn.Characters[i].RefImages
 	}
 	images := make(map[string][]byte, len(panels))
-	for i, panel := range panels {
-		aspect, _ := panel.AspectSlot.Aspect() // checked by Validate
-		data, key, err := p.drawStill(ctx, run, costTarget{shotID: panel.PanelID}, StepPanel, drawn, shots[i], aspect)
+	for _, panel := range panels {
+		data, key, err := p.drawPanel(ctx, run, *bible, panel, 0)
 		if err != nil {
 			return nil, fmt.Errorf("draw panel %s: %w", panel.PanelID, err)
 		}
 		images[panel.PanelID], keys[panel.PanelID] = data, key
 	}
 	return images, nil
+}
+
+// drawPanel draws one take of a panel with the references bible lists.
+func (p *Pipeline) drawPanel(
+	ctx context.Context, run *runState, bible domain.CharacterBible, panel domain.MangaPanel, take int,
+) (data []byte, key string, err error) {
+	shot := panelShot(panel, bible)
+	shot.Take = take
+	aspect, _ := panel.AspectSlot.Aspect() // checked by Validate
+	return p.drawStill(ctx, run, costTarget{shotID: panel.PanelID}, StepPanel, bible.StoryBible(), shot, aspect)
 }
 
 // panelShot compiles a panel into the shot an ImageGenerator draws. The

@@ -204,6 +204,11 @@ func clip(s string, n int) string {
 // imageProvider is part of every image cache key. v2 is a PNG; v1 was the
 // text blobs FAKE-KEYFRAME and FAKE-SHEET, which no longer decode, and
 // must not be served from an old out/ cache.
+//
+// Retakes got pictures of their own without a v3: Shot.Take is in the key, a
+// first take looks as before, and the only stale entries are retakes of a
+// video chapter in an old output directory. A v3 would change every key,
+// those in contracts/examples included.
 const imageProvider = "fake-image/v2"
 
 // Images returns deterministic PNG keyframes and character sheets.
@@ -220,10 +225,14 @@ func (Images) EstimateKeyframe(context.Context, ports.KeyframeRequest) (float64,
 // HD, 9:16. The project stores the aspect, not a pixel size; 1080x1920 is
 // the vertical master ffmpeg can consume without a resize. The same shot id
 // always yields the same bytes, so a later step that hashes the keyframe
-// stays cached.
+// stays cached. A retake is another picture.
 func (Images) Keyframe(_ context.Context, req ports.KeyframeRequest) (ports.Generated, error) {
+	seed := req.Shot.ID
+	if req.Shot.Take > 0 {
+		seed = fmt.Sprintf("%s take %d", seed, req.Shot.Take)
+	}
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, keyframeImage(req.Shot.ID)); err != nil {
+	if err := png.Encode(&buf, keyframeImage(seed)); err != nil {
 		return ports.Generated{}, fmt.Errorf("%s: encode keyframe: %w", imageProvider, err)
 	}
 	return ports.Generated{

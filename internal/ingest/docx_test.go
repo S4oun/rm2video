@@ -335,7 +335,7 @@ func TestParseDocxSkipsADamagedPicture(t *testing.T) {
 	}
 
 	// What a damaged picture unpacks to still counts against the total.
-	tight := defaultDocxLimits
+	tight := defaultLimits
 	tight.total = int64(len(parts[documentPart]) + len(parts[relsPart]) + len(bad) - 1)
 	if _, err := parseDocx("p", data, tight); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("want ErrTooLarge, got %v", err)
@@ -349,7 +349,7 @@ func TestParseDocxSkipsADamagedPicture(t *testing.T) {
 }
 
 func TestParseDocxRefusesBadFiles(t *testing.T) {
-	small := docxLimits{xmlPart: 2000, image: 100, total: 2500, pixels: 100, paragraphs: 10}
+	small := archiveLimits{xmlPart: 2000, image: 100, total: 2500, pixels: 100, paragraphs: 10}
 	picture := func(data string) map[string]string {
 		parts := body(`<w:p>` + drawing("a") + `</w:p>`)
 		parts[relsPart] = relsHead + rel("a", "media/a.png", "") + relsTail
@@ -392,7 +392,7 @@ func TestParseDocxRefusesBadFiles(t *testing.T) {
 	fewPixels.pixels = 3 // the picture has four
 	for name, tc := range map[string]struct {
 		data   string
-		limits docxLimits
+		limits archiveLimits
 	}{
 		"too many pixels": {tinyPNG(t, 1), fewPixels},
 		"too many bytes":  {tinyPNG(t, 1) + strings.Repeat("0", 200), small},

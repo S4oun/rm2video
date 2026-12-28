@@ -23,7 +23,7 @@ flowchart LR
 | `domain` | Project, права на исходник, StoryBible, Scene, Shot, статусы, уровни рендера, валидация; CharacterBible, MangaChapter и линтер раскадровки | только stdlib |
 | `ports` | Интерфейсы: StoryAnalyzer, Screenwriter, ImageGenerator, VideoProvider, SpeechSynth, Assembler, MangaStoryboarder, PageComposer, AssetStore, ProjectRepository, MangaRepository, RunJournal, Clock | `domain` |
 | `app` | Pipeline, кэш генераций, Ledger, журнал запусков, VideoRouter | `domain`, `ports` |
-| `ingest` | Нарезка ранобе на главы, разбор `.docx` с иллюстрациями (позже — CBZ/PDF манги) | `domain` |
+| `ingest` | Нарезка ранобе на главы, разбор `.docx` и `.epub` с иллюстрациями (позже — CBZ/PDF манги) | `domain` |
 | `adapters` | Реализации портов | `domain`, `ports`, `contracts` |
 | `contracts` | JSON Schema контрактов, встроенные в Go через `go:embed` ([ADR-0008](adr/0008-llm-adapters.md)) | ничего внутреннего |
 | `cmd` | Сборка зависимостей, CLI/API | всё |
@@ -158,7 +158,7 @@ stateDiagram-v2
 
 ```mermaid
 flowchart TD
-  A[Глава из .txt или .docx] --> P{Права заявлены,<br/>глава не пуста?}
+  A[Глава из .txt, .docx<br/>или .epub] --> P{Права заявлены,<br/>глава не пуста?}
   P -- нет --> X[ошибка]
   P -- да --> R[Запись о запуске в журнал]
   R --> B[Проход A: MangaStoryboarder<br/>→ CharacterBible]
@@ -174,6 +174,10 @@ flowchart TD
 ```
 
 Все шаги (`charbible`, `layout`, `charsheet`, `panel`, `page`) идут через `Pipeline.cached`, поэтому лимит, Ledger, журнал и логи работают как у видео, а повтор бесплатен. До прохода линтера ничего не рисуется. Постоянные черты персонажа попадают в каждую панель дословно, реплики в запрос картинки не попадают. Состояние лежит в `projects/<id>/chapter-NNN.manga.json`, `project.json` манга только читает. Взятая оттуда стартовая Bible сохраняется в `chapter-NNN.manga-start.json`, поэтому запуск видео между двумя запусками манги не делает повтор платным.
+
+С `-bible` главу вместо этого продолжает общий файл-канон. Правила слияния и порядок глав — в `domain` (`CharacterBible.MergeChapter`, `CanonLog`), файлы читает и пишет `cmd`: сам канон и его журнал `<out>/bibles/*.json`.
+
+Сохранённую главу меняют `Pipeline.RegenMangaPanel` (`manga regen`, новый дубль одной панели) и `Pipeline.EditMangaText` (`manga edit-balloon`, текст бабла или SFX). Они проигрывают главу из кэша, генерируют только одну панель или ничего и собирают одну страницу. `RunManga` не заменяет главу с такими правками без `MangaRequest.DiscardEdits`.
 
 По умолчанию работают фейки. Настоящие адаптеры: `-storyboarder anthropic` (`internal/adapters/anthropic`), `-image comfyui` (с `-comfyui-dual` панель с двумя персонажами рисует отдельный воркфлоу) и `-composer rm2v-manga` (`internal/adapters/mangapage` запускает программу из `workers/ml`). Их ограничения — в [ADR-0020](adr/0020-story-to-manga.md#адаптеры).
 

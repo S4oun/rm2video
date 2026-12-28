@@ -40,9 +40,9 @@ const (
 	relsPart     = "word/_rels/document.xml.rels"
 )
 
-// docxLimits bound what is unpacked. Sizes are in bytes and are counted while
+// archiveLimits bound what is unpacked. Sizes are in bytes and are counted while
 // reading: the ones the archive declares may be forged.
-type docxLimits struct {
+type archiveLimits struct {
 	xmlPart int64 // one XML part
 	image   int64 // one picture
 	total   int64 // everything read from the archive
@@ -50,9 +50,16 @@ type docxLimits struct {
 	// paragraphs of the text. An empty one is a few bytes of XML and many
 	// times that in memory; a long novel has some tens of thousands.
 	paragraphs int
+	// The rest is for books only. They too are a few bytes of XML each.
+	items    int // of the manifest, and as many of the spine
+	pictures int // insertions, usable or not
+	depth    int // of nested elements
 }
 
-var defaultDocxLimits = docxLimits{xmlPart: 64 << 20, image: 32 << 20, total: 512 << 20, pixels: 64_000_000, paragraphs: 300_000}
+var defaultLimits = archiveLimits{
+	xmlPart: 64 << 20, image: 32 << 20, total: 512 << 20, pixels: 64_000_000, paragraphs: 300_000,
+	items: 10_000, pictures: 50_000, depth: 1000,
+}
 
 // The same picture may be inserted any number of times in a few bytes of
 // XML, so what is kept per insertion is bounded too. The first places are
@@ -63,7 +70,7 @@ const (
 	nearRunes          = 400  // of text on each side of a picture
 )
 
-// Document is a parsed .docx.
+// Document is a parsed .docx or .epub.
 type Document struct {
 	Paragraphs    []string // text of every paragraph, empty ones included
 	Chapters      []domain.Chapter
@@ -74,6 +81,9 @@ type Document struct {
 	// DroppedAnchors counts insertions of good pictures that are not listed
 	// in Illustrations because there are too many of them.
 	DroppedAnchors int
+	// Damaged tells, by chapter index, why the text of a chapter ends early.
+	// Such a chapter should not be used; the others are fine. Only for .epub.
+	Damaged map[int]error
 }
 
 // ParseDocx reads a Word document: its text, chapters and embedded pictures.
@@ -86,20 +96,15 @@ type Document struct {
 // bytes, is one illustration with all its anchors. Pictures linked from
 // outside the document are ignored: nothing is ever downloaded.
 func ParseDocx(projectID string, data []byte) (Document, error) {
-	return parseDocx(projectID, data, defaultDocxLimits)
+	return parseDocx(projectID, data, defaultLimits)
 }
 
-func parseDocx(projectID string, data []byte, limits docxLimits) (Document, error) {
+func parseDocx(projectID string, data []byte, limits archiveLimits) (Document, error) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return Document{}, fmt.Errorf("%w: %w", ErrNotDocx, err)
 	}
-	pkg := docxPackage{files: map[string]*zip.File{}, limits: limits, left: limits.total}
-	for _, f := range zr.File {
-		if _, dup := pkg.files[f.Name]; !dup {
-			pkg.files[f.Name] = f
-		}
-	}
+	pkg := docxPackage{newArchive(zr, limits, ErrNotDocx)}
 	body, ok, err := pkg.read(documentPart, limits.xmlPart)
 	if err != nil {
 		return Document{}, err
@@ -153,50 +158,71 @@ func (d *docxPackage) document(projectID string, paras []paragraph, styles style
 	if err != nil {
 		return Document{}, err
 	}
-	around := surroundings{text: text, starts: starts, headings: headings}
-	anchors := 0
-	loaded := map[string]*picture{} // by part name, nil for an unusable part
-	bySum := map[string]int{}       // sha256 → index in out.Illustrations
+	pics := newCollector(&d.archive, &out, surroundings{text: text, starts: starts, headings: headings})
 	for i, p := range paras {
 		for _, img := range p.images {
 			target, ok := targets[img.relID]
 			if !ok {
 				continue // external, or not a relationship to a picture
 			}
-			if anchors == maxAnchors {
-				out.DroppedAnchors++
-				continue
+			if err := pics.add(i, img.offset, target); err != nil {
+				return Document{}, err
 			}
-			pic, seen := loaded[target]
-			if !seen {
-				if pic, err = d.picture(target); err != nil {
-					return Document{}, err
-				}
-				loaded[target] = pic
-			}
-			if pic == nil {
-				out.SkippedImages++
-				continue
-			}
-			at, seen := bySum[pic.sum]
-			if !seen {
-				at = len(out.Illustrations)
-				bySum[pic.sum] = at
-				out.Illustrations = append(out.Illustrations, domain.Illustration{
-					ID: fmt.Sprintf("ill-%03d", at+1), SHA256: pic.sum, ContentType: pic.contentType, Data: pic.data,
-				})
-			}
-			ill := &out.Illustrations[at]
-			if len(ill.Anchors) == maxAnchorsPerImage {
-				out.DroppedAnchors++
-				continue
-			}
-			anchors++
-			chapter, near := around.at(i, img.offset)
-			ill.Anchors = append(ill.Anchors, domain.IllustrationAnchor{Paragraph: i, Chapter: chapter, Near: near})
 		}
 	}
 	return out, nil
+}
+
+// collector turns insertions of pictures into Document.Illustrations.
+type collector struct {
+	pkg     *archive
+	out     *Document
+	around  surroundings
+	anchors int                 // in the document so far
+	loaded  map[string]*picture // by part name, nil for an unusable part
+	bySum   map[string]int      // sha256 → index in out.Illustrations
+}
+
+func newCollector(pkg *archive, out *Document, around surroundings) *collector {
+	return &collector{pkg: pkg, out: out, around: around, loaded: map[string]*picture{}, bySum: map[string]int{}}
+}
+
+// add records that the picture in part target stands at byte offset of
+// paragraph i. Calls go in the order of paragraphs.
+func (c *collector) add(i, offset int, target string) error {
+	if c.anchors == maxAnchors {
+		c.out.DroppedAnchors++
+		return nil
+	}
+	pic, seen := c.loaded[target]
+	if !seen {
+		var err error
+		if pic, err = c.pkg.picture(target); err != nil {
+			return err
+		}
+		c.loaded[target] = pic
+	}
+	if pic == nil {
+		c.out.SkippedImages++
+		return nil
+	}
+	at, seen := c.bySum[pic.sum]
+	if !seen {
+		at = len(c.out.Illustrations)
+		c.bySum[pic.sum] = at
+		c.out.Illustrations = append(c.out.Illustrations, domain.Illustration{
+			ID: fmt.Sprintf("ill-%03d", at+1), SHA256: pic.sum, ContentType: pic.contentType, Data: pic.data,
+		})
+	}
+	ill := &c.out.Illustrations[at]
+	if len(ill.Anchors) == maxAnchorsPerImage {
+		c.out.DroppedAnchors++
+		return nil
+	}
+	c.anchors++
+	chapter, near := c.around.at(i, offset)
+	ill.Anchors = append(ill.Anchors, domain.IllustrationAnchor{Paragraph: i, Chapter: chapter, Near: near})
+	return nil
 }
 
 // surroundings finds the chapter of a picture and the text around it. Both
@@ -299,36 +325,50 @@ func lastRunes(s string, n int) string {
 	return s[start:]
 }
 
-// docxPackage reads parts of the archive within the limits.
-type docxPackage struct {
+// archive reads parts of a zip file within the limits.
+type archive struct {
 	files  map[string]*zip.File
-	limits docxLimits
+	limits archiveLimits
 	left   int64 // of limits.total
+	bad    error // what a damaged archive is: ErrNotDocx or ErrNotEpub
 }
+
+func newArchive(zr *zip.Reader, limits archiveLimits, bad error) archive {
+	a := archive{files: make(map[string]*zip.File, len(zr.File)), limits: limits, left: limits.total, bad: bad}
+	for _, f := range zr.File {
+		if _, dup := a.files[f.Name]; !dup {
+			a.files[f.Name] = f
+		}
+	}
+	return a
+}
+
+// docxPackage is the archive of a Word document.
+type docxPackage struct{ archive }
 
 // read unpacks one part. ok is false if the archive has no such part. What
 // was unpacked counts against the total even if the part is refused.
-func (d *docxPackage) read(name string, limit int64) (data []byte, ok bool, err error) {
-	f, ok := d.files[name]
+func (a *archive) read(name string, limit int64) (data []byte, ok bool, err error) {
+	f, ok := a.files[name]
 	if !ok {
 		return nil, false, nil
 	}
 	r, err := f.Open()
 	if err != nil {
-		return nil, false, fmt.Errorf("%w: open %s: %w", ErrNotDocx, name, err)
+		return nil, false, fmt.Errorf("%w: open %s: %w", a.bad, name, err)
 	}
-	data, err = io.ReadAll(io.LimitReader(r, min(limit, d.left)+1))
+	data, err = io.ReadAll(io.LimitReader(r, min(limit, a.left)+1))
 	err = errors.Join(err, r.Close())
 	size := int64(len(data))
-	if size > d.left {
-		return nil, false, fmt.Errorf("%w: over %d bytes at %s", ErrTooLarge, d.limits.total, name)
+	if size > a.left {
+		return nil, false, fmt.Errorf("%w: over %d bytes at %s", ErrTooLarge, a.limits.total, name)
 	}
-	d.left -= size
+	a.left -= size
 	if size > limit {
 		return nil, false, fmt.Errorf("%w: %s is over %d bytes", errPartTooLarge, name, limit)
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("%w: read %s: %w", ErrNotDocx, name, err)
+		return nil, false, fmt.Errorf("%w: read %s: %w", a.bad, name, err)
 	}
 	return data, true, nil
 }
@@ -341,8 +381,8 @@ type picture struct {
 
 // picture loads an image part, or returns nil if it cannot be used. What it
 // is, the bytes say, not the extension.
-func (d *docxPackage) picture(name string) (*picture, error) {
-	data, ok, err := d.read(name, d.limits.image)
+func (a *archive) picture(name string) (*picture, error) {
+	data, ok, err := a.read(name, a.limits.image)
 	if errors.Is(err, ErrTooLarge) && !errors.Is(err, errPartTooLarge) {
 		return nil, err // the total is spent
 	}
@@ -350,7 +390,7 @@ func (d *docxPackage) picture(name string) (*picture, error) {
 		return nil, nil //nolint:nilerr // a damaged or oversized picture is skipped, the text is still good
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > d.limits.pixels/cfg.Height {
+	if err != nil || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > a.limits.pixels/cfg.Height {
 		return nil, nil //nolint:nilerr // an EMF or a broken picture is skipped, the text is still good
 	}
 	h := sha256.Sum256(data)
