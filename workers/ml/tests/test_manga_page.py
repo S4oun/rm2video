@@ -994,6 +994,22 @@ def test_empty_sfx_changes_nothing(tmp_path: Path) -> None:
     assert len(set(pages)) == 1
 
 
+def sfx_extent(
+    text: str, font: manga_page.Font, effect: SfxOverlay
+) -> tuple[float, float, int, int]:
+    """Left and right of the outlined text by the font's metrics, then of its actual ink."""
+    _, stroke = manga_page._sfx_strokes(font, effect.font_size)
+    left, _, right, _ = font.getbbox(text, stroke_width=stroke)
+    origin = 2 * effect.font_size  # room for ink on every side of the drawing origin
+    canvas = Image.new("L", (effect.rect.width + 2 * origin, effect.rect.height + 2 * origin))
+    ImageDraw.Draw(canvas).text(
+        (origin, origin), text, font=font, fill=255, stroke_width=stroke, stroke_fill=255
+    )
+    ink = canvas.getbbox()
+    assert ink is not None
+    return left, right, ink[0] - origin, ink[2] - origin
+
+
 @pytest.mark.parametrize("bold", [True, False])
 @pytest.mark.parametrize("color", ["white", "black", "red"])
 @pytest.mark.parametrize("text", ["БАМ!", "Щёлк", "CRASH", "gjpqy"])
@@ -1015,9 +1031,14 @@ def test_sfx_is_drawn_with_an_outline_inside_its_box(
     changed = ImageChops.difference(before, after).getbbox()
     assert changed is not None and contains(r, Rect(*changed))
     if color != "black":  # the outline cannot be seen on black
-        # The box is tight; at the sides it also holds the blank margins of the letters.
         assert max(changed[1] - r.top, r.bottom - changed[3]) <= 2
-        assert max(changed[0] - r.left, r.right - changed[2]) <= effect.font_size / 8
+        # At the sides the box also holds the blank margins of the letters, which
+        # depend on the font: it is as wide as the font says, and the ink is where
+        # the same text drawn on its own has it.
+        left, right, ink_left, ink_right = sfx_extent(text, load(effect.font_size), effect)
+        assert abs(r.width - (right - left)) <= 2
+        assert abs((changed[0] - r.left) - (ink_left - left)) <= 2
+        assert abs((r.right - changed[2]) - (right - ink_right)) <= 2
 
 
 def test_sfx_is_larger_than_dialogue() -> None:
