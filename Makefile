@@ -27,9 +27,11 @@ test-py:
 demo:
 	go run ./cmd/rm2v -in testdata/demo.txt -rights own -out $(OUT)
 
-## contracts: regenerate contracts/examples from a real run.
+## contracts: regenerate contracts/examples from real runs. Manga goes first:
+## after a video run it would start from the saved Story Bible.
 contracts:
 	rm -rf .tmp-contracts
+	go run ./cmd/rm2v manga -in testdata/demo.txt -rights own -out .tmp-contracts > /dev/null
 	go run ./cmd/rm2v -in testdata/demo.txt -rights own -out .tmp-contracts > /dev/null
 	python3 scripts/export_examples.py .tmp-contracts/projects/demo contracts/examples
 	rm -rf .tmp-contracts

@@ -204,25 +204,7 @@ func writeSheet(ctx context.Context, store *fsstore.Store, c chapterRef) (string
 	if err != nil {
 		return "", fmt.Errorf("review sheet: %w", err)
 	}
-	// link is the asset's file relative to the page, empty if it is missing.
-	link := func(key string) (string, error) {
-		if key == "" {
-			return "", nil
-		}
-		ok, err := store.Exists(ctx, key)
-		if err != nil || !ok {
-			return "", err
-		}
-		path, err := store.AssetPath(key)
-		if err != nil {
-			return "", err
-		}
-		rel, err := filepath.Rel(dir, path)
-		if err != nil {
-			return "", fmt.Errorf("link asset %s: %w", key, err)
-		}
-		return filepath.ToSlash(rel), nil
-	}
+	link := assetLinker(ctx, store, dir)
 
 	view := sheetView{
 		Title: proj.Title, Chapter: c.chapter, Rejected: countRejected(scenes),
@@ -255,6 +237,29 @@ func writeSheet(ctx context.Context, store *fsstore.Store, c chapterRef) (string
 		return "", fmt.Errorf("review sheet: %w", err)
 	}
 	return path, nil
+}
+
+// assetLinker returns a function that links an asset from a page in dir: the
+// path of its file relative to the page, empty if the asset is missing.
+func assetLinker(ctx context.Context, store *fsstore.Store, dir string) func(key string) (string, error) {
+	return func(key string) (string, error) {
+		if key == "" {
+			return "", nil
+		}
+		ok, err := store.Exists(ctx, key)
+		if err != nil || !ok {
+			return "", err
+		}
+		path, err := store.AssetPath(key)
+		if err != nil {
+			return "", err
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return "", fmt.Errorf("link asset %s: %w", key, err)
+		}
+		return filepath.ToSlash(rel), nil
+	}
 }
 
 func viewShot(bible domain.StoryBible, s domain.Shot, link func(key string) (string, error)) (shotView, error) {

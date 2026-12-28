@@ -1,6 +1,6 @@
-// Package fsstore implements AssetStore, ProjectRepository and RunJournal
-// on the local filesystem. It is the default for the CLI and for tests; S3 and Postgres
-// adapters will implement the same ports later.
+// Package fsstore implements AssetStore, ProjectRepository, MangaRepository
+// and RunJournal on the local filesystem. It is the default for the CLI and
+// for tests; S3 and Postgres adapters will implement the same ports later.
 package fsstore
 
 import (
@@ -128,6 +128,61 @@ func (s *Store) LoadScenes(_ context.Context, projectID string, chapterIndex int
 		return nil, err
 	}
 	return scenes, nil
+}
+
+// SaveManga writes what a manga run made of a chapter next to the project's
+// scenes. It does not touch project.json.
+func (s *Store) SaveManga(_ context.Context, projectID string, m domain.MangaAdaptation) error {
+	path, err := s.mangaPath(projectID, m.ChapterIndex, "manga")
+	if err != nil {
+		return err
+	}
+	return s.writeJSON(path, m)
+}
+
+// LoadManga reads what SaveManga wrote. A chapter that was never saved is
+// ports.ErrNotFound.
+func (s *Store) LoadManga(_ context.Context, projectID string, chapterIndex int) (domain.MangaAdaptation, error) {
+	path, err := s.mangaPath(projectID, chapterIndex, "manga")
+	if err != nil {
+		return domain.MangaAdaptation{}, err
+	}
+	var m domain.MangaAdaptation
+	if err := readJSON(path, &m); err != nil {
+		return domain.MangaAdaptation{}, err
+	}
+	return m, nil
+}
+
+// SaveMangaStart writes the character bible a chapter starts from.
+func (s *Store) SaveMangaStart(_ context.Context, projectID string, start domain.MangaStart) error {
+	path, err := s.mangaPath(projectID, start.ChapterIndex, "manga-start")
+	if err != nil {
+		return err
+	}
+	return s.writeJSON(path, start)
+}
+
+// LoadMangaStart reads what SaveMangaStart wrote. A chapter without a saved
+// start is ports.ErrNotFound.
+func (s *Store) LoadMangaStart(_ context.Context, projectID string, chapterIndex int) (domain.MangaStart, error) {
+	path, err := s.mangaPath(projectID, chapterIndex, "manga-start")
+	if err != nil {
+		return domain.MangaStart{}, err
+	}
+	var start domain.MangaStart
+	if err := readJSON(path, &start); err != nil {
+		return domain.MangaStart{}, err
+	}
+	return start, nil
+}
+
+func (s *Store) mangaPath(projectID string, chapterIndex int, kind string) (string, error) {
+	dir, err := s.ProjectDir(projectID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, fmt.Sprintf("chapter-%03d.%s.json", chapterIndex, kind)), nil
 }
 
 func readJSON(path string, v any) error {

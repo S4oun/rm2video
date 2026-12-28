@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rm2video.local/contracts/manga_chapter.schema.json",
+  "title": "MangaChapter",
+  "description": "Storyboard of one manga chapter: pages and panels in reading order. Mirrors internal/domain.MangaChapter. The rules it must also keep to are R1-R10 in docs/adr/0020-story-to-manga.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["chapter_id", "pages"],
+  "properties": {
+    "chapter_id": { "type": "string", "minLength": 1 },
+    "pages": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/page" } }
+  },
+  "$defs": {
+    "layout_template": { "enum": ["1-splash", "3-action", "4-standard", "5-dialogue", "6-dense"] },
+    "page": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["page_number", "layout_template", "reading_dir", "style", "panels"],
+      "properties": {
+        "page_number": { "type": "integer", "minimum": 1 },
+        "layout_template": { "$ref": "#/$defs/layout_template" },
+        "reading_dir": { "enum": ["ltr", "rtl"], "description": "Chosen by the user; the pipeline overrides it." },
+        "style": { "enum": ["bw_manga", "color_webtoon"], "description": "Chosen by the user; the pipeline overrides it." },
+        "panels": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/panel" } }
+      }
+    },
+    "panel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["panel_id", "page_number", "layout_template", "aspect_slot", "shot_type", "characters", "action", "balloons", "sfx", "continuity_anchor"],
+      "properties": {
+        "panel_id": { "type": "string", "minLength": 1, "description": "Unique in the chapter." },
+        "page_number": { "type": "integer", "minimum": 1, "description": "The number of the page the panel is on." },
+        "layout_template": { "$ref": "#/$defs/layout_template" },
+        "aspect_slot": { "enum": ["wide", "tall", "square", "hero"] },
+        "shot_type": { "enum": ["EWS", "WS", "MS", "MCU", "CU", "ECU", "OTS", "Dutch"] },
+        "characters": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "slot"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1, "description": "Id from the character bible." },
+              "slot": { "enum": ["left", "center", "right"] },
+              "emotion": { "type": "string" },
+              "pose": { "type": "string" }
+            }
+          }
+        },
+        "action": { "type": "string", "minLength": 1, "description": "Exactly one moment, for an illustrator." },
+        "balloons": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "speaker_id", "text", "order"],
+            "properties": {
+              "type": { "enum": ["speech", "thought", "shout", "whisper", "narration"] },
+              "speaker_id": { "type": "string", "description": "Id from the character bible; empty only for narration." },
+              "text": { "type": "string", "minLength": 1 },
+              "order": { "type": "integer", "minimum": 1 },
+              "offscreen": { "type": "boolean", "description": "The speaker is not in the panel: no tail. Set by the pipeline." }
+            }
+          }
+        },
+        "sfx": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["text", "style", "anchor"],
+            "properties": {
+              "text": { "type": "string", "minLength": 1 },
+              "style": { "type": "string" },
+              "anchor": { "type": "string", "description": "Where in the panel it goes, e.g. top-left." }
+            }
+          }
+        },
+        "continuity_anchor": { "type": "string", "description": "What must match the panels around it: place, light, objects." }
+      }
+    }
+  }
+}

@@ -1,0 +1,127 @@
+{
+  "chapter_id": "demo-ch001",
+  "pages": [
+    {
+      "page_number": 1,
+      "layout_template": "5-dialogue",
+      "reading_dir": "ltr",
+      "style": "bw_manga",
+      "panels": [
+        {
+          "panel_id": "demo-ch001-p001-1",
+          "page_number": 1,
+          "layout_template": "5-dialogue",
+          "aspect_slot": "square",
+          "shot_type": "WS",
+          "characters": [],
+          "action": "Утро было тихим",
+          "balloons": [
+            {
+              "type": "narration",
+              "speaker_id": "",
+              "text": "Утро было тихим.",
+              "order": 1
+            }
+          ],
+          "sfx": [
+            {
+              "text": "шшш",
+              "style": "ambient",
+              "anchor": "top-right"
+            }
+          ],
+          "continuity_anchor": "opening of the chapter"
+        },
+        {
+          "panel_id": "demo-ch001-p001-2",
+          "page_number": 1,
+          "layout_template": "5-dialogue",
+          "aspect_slot": "square",
+          "shot_type": "MS",
+          "characters": [
+            {
+              "id": "char-1",
+              "slot": "left",
+              "emotion": "calm"
+            },
+            {
+              "id": "char-2",
+              "slot": "right",
+              "emotion": "calm"
+            }
+          ],
+          "action": "Когда Аки вышла из дома, её уже ждал Рен",
+          "balloons": [],
+          "sfx": [],
+          "continuity_anchor": "same place and light as demo-ch001-p001-1"
+        },
+        {
+          "panel_id": "demo-ch001-p001-3",
+          "page_number": 1,
+          "layout_template": "5-dialogue",
+          "aspect_slot": "wide",
+          "shot_type": "MCU",
+          "characters": [
+            {
+              "id": "char-1",
+              "slot": "left",
+              "emotion": "calm"
+            },
+            {
+              "id": "char-2",
+              "slot": "right",
+              "emotion": "calm"
+            }
+          ],
+          "action": "Ты опять опоздала, Аки, — сказал Рен",
+          "balloons": [
+            {
+              "type": "speech",
+              "speaker_id": "char-1",
+              "text": "Ты опять опоздала, Аки, — сказал Рен.",
+              "order": 1
+            }
+          ],
+          "sfx": [],
+          "continuity_anchor": "same place and light as demo-ch001-p001-2"
+        },
+        {
+          "panel_id": "demo-ch001-p001-4",
+          "page_number": 1,
+          "layout_template": "5-dialogue",
+          "aspect_slot": "square",
+          "shot_type": "OTS",
+          "characters": [
+            {
+              "id": "char-2",
+              "slot": "left",
+              "emotion": "calm"
+            }
+          ],
+          "action": "Они пошли к школе, и Рен молчал всю дорогу",
+          "balloons": [],
+          "sfx": [],
+          "continuity_anchor": "same place and light as demo-ch001-p001-3"
+        },
+        {
+          "panel_id": "demo-ch001-p001-5",
+          "page_number": 1,
+          "layout_template": "5-dialogue",
+          "aspect_slot": "square",
+          "shot_type": "CU",
+          "characters": [
+            {
+              "id": "char-1",
+              "slot": "left",
+              "emotion": "calm"
+            }
+          ],
+          "action": "Аки думала о вчерашнем сне",
+          "balloons": [],
+          "sfx": [],
+          "continuity_anchor": "same place and light as demo-ch001-p001-4"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rm2video.local/contracts/character_bible.schema.json",
+  "title": "CharacterBible",
+  "description": "How the characters of a manga are drawn. Mirrors internal/domain.CharacterBible; ids and names are those of the Story Bible (docs/adr/0020-story-to-manga.md).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["characters"],
+  "properties": {
+    "characters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "name", "fixed_traits"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "name": { "type": "string", "minLength": 1 },
+          "aliases": { "type": "array", "items": { "type": "string" } },
+          "fixed_traits": {
+            "type": "object",
+            "description": "Visual anchors that never change. Repeated word for word in every panel; a known trait is never rewritten.",
+            "additionalProperties": false,
+            "properties": {
+              "hair": { "type": "string", "description": "Color and length." },
+              "eyes": { "type": "string", "description": "Color and shape." },
+              "marks": { "type": "string", "description": "Scars, tattoos, moles." },
+              "build": { "type": "string" },
+              "outfit": { "type": "string", "description": "The clothes worn by default." },
+              "notes": { "type": "string", "description": "Appearance carried over from the Story Bible." },
+              "tags": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Danbooru tags." }
+            }
+          },
+          "arc_state": { "type": "string", "description": "What is true in this chapter only: a wound, a cloak, an object in the hand." },
+          "reference_images": {
+            "type": "array",
+            "description": "Set by the pipeline, never by an LLM.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "key"],
+              "properties": {
+                "kind": { "enum": ["ref_image"] },
+                "key": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

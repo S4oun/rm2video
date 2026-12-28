@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Манга: {{.Title}}, глава {{.Chapter}}</title>
+<style>
+:root { color-scheme: light dark; }
+body { max-width: 1400px; margin: 0 auto; padding: 16px; font: 15px/1.45 system-ui, sans-serif; }
+section { margin-top: 24px; padding-top: 12px; border-top: 1px solid #8886; }
+.page { display: grid; grid-template-columns: minmax(280px, 2fr) 3fr; gap: 16px; align-items: start; }
+.page > img { width: 100%; border: 1px solid #8886; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+article { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid #8886; border-radius: 10px; }
+article img { width: 100%; height: 200px; object-fit: contain; background: #8882; }
+h2 { font-size: 18px; }
+h3 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+p { margin: 0; }
+.muted { opacity: .7; font-size: 13px; }
+@media (max-width: 800px) { .page { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<h1>{{.Title}}, глава {{.Chapter}}</h1>
+<p>Страниц: {{len .Pages}}. Чтение: {{if eq .Dir "rtl"}}справа налево{{else}}слева направо{{end}}.</p>
+<section>
+<h2>Персонажи</h2>
+<div class="grid">
+{{- range .Characters}}
+<article>
+  {{range .Images}}{{if .}}<img src="{{.}}" alt="референс" loading="lazy">{{end}}{{end}}
+  <h3>{{.Name}} <span class="muted">{{.ID}}</span></h3>
+  <p>{{.FixedTraits.Prompt}}</p>
+  {{if .ArcState}}<p class="muted">Сейчас: {{.ArcState}}</p>{{end}}
+</article>
+{{- else}}
+<p>В главе нет именованных персонажей.</p>
+{{- end}}
+</div>
+</section>
+{{- if .Illustrations}}
+<section>
+<h2>Иллюстрации из документа</h2>
+{{- range .Illustrations}}
+<p>{{.ID}}, вставлена {{len .Anchors}} раз: {{range .Anchors}}глава {{.Chapter}}, абзац {{.Paragraph}}; {{end}}
+{{if .Characters}}референс: {{range $i, $n := .Characters}}{{if $i}}, {{end}}{{$n}}{{end}}{{else}}ни к кому не привязана{{end}}</p>
+{{- end}}
+</section>
+{{- end}}
+{{- range .Pages}}
+<section>
+<h2>Страница {{.PageNumber}} <span class="muted">{{.LayoutTemplate}}</span></h2>
+<div class="page">
+{{if .Image}}<img src="{{.Image}}" alt="Страница {{.PageNumber}}" loading="lazy">{{else}}<p>нет картинки</p>{{end}}
+<div class="grid">
+{{- range .Panels}}
+<article id="{{.PanelID}}">
+  {{if .Image}}<img src="{{.Image}}" alt="Панель {{.PanelID}}" loading="lazy">{{else}}<p>нет картинки</p>{{end}}
+  <h3>{{.PanelID}}</h3>
+  <p class="muted">{{.ShotType}} · {{.AspectSlot}}{{range .Cast}} · {{.}}{{end}}</p>
+  <p>{{.Action}}</p>
+  {{- range .Lines}}
+  <p><b>{{.Speaker}}</b> <span class="muted">{{.Type}}{{if .Offscreen}}, за кадром{{end}}</span>: {{.Text}}</p>
+  {{- end}}
+  {{- range .SFX}}
+  <p class="muted">SFX: {{.Text}}</p>
+  {{- end}}
+</article>
+{{- end}}
+</div>
+</div>
+</section>
+{{- end}}
+</body>
+</html>

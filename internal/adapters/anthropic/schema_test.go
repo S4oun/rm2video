@@ -22,10 +22,13 @@ func mustCompile(t *testing.T, raw []byte) *schema {
 // Python tests; the Go validator must accept them too.
 func TestContractExamplesPass(t *testing.T) {
 	cases := map[string][]byte{
-		"../../../contracts/examples/story_bible.json": contracts.StoryBibleSchema(),
-		"../../../contracts/examples/scenes.json":      contracts.ScenesSchema(),
-		"testdata/bible_ok.json":                       contracts.StoryBibleSchema(),
-		"testdata/scenes_ok.json":                      contracts.ScenesSchema(),
+		"../../../contracts/examples/story_bible.json":     contracts.StoryBibleSchema(),
+		"../../../contracts/examples/scenes.json":          contracts.ScenesSchema(),
+		"../../../contracts/examples/character_bible.json": contracts.CharacterBibleSchema(),
+		"../../../contracts/examples/manga_chapter.json":   contracts.MangaChapterSchema(),
+
+		"testdata/bible_ok.json":  contracts.StoryBibleSchema(),
+		"testdata/scenes_ok.json": contracts.ScenesSchema(),
 	}
 	for path, raw := range cases {
 		doc, err := os.ReadFile(path)

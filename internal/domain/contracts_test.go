@@ -13,6 +13,9 @@ func TestContractExamplesDecode(t *testing.T) {
 	cases := map[string]any{
 		"../../contracts/examples/story_bible.json": &StoryBible{},
 		"../../contracts/examples/scenes.json":      &[]Scene{},
+
+		"../../contracts/examples/character_bible.json": &CharacterBible{},
+		"../../contracts/examples/manga_chapter.json":   &MangaChapter{},
 	}
 	for path, target := range cases {
 		raw, err := os.ReadFile(path)

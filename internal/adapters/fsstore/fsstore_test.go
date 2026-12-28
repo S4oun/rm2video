@@ -41,6 +41,37 @@ func TestProjectAndScenesRoundTrip(t *testing.T) {
 	}
 }
 
+// The start of a chapter and its result are separate files: a start without a
+// result must not look like a finished chapter.
+func TestMangaRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bible := domain.CharacterBible{Characters: []domain.MangaCharacter{{ID: "c", Name: "Аки"}}}
+	start := domain.MangaStart{ChapterIndex: 1, ChapterSHA256: "ab", Bible: bible}
+	if _, err := s.LoadMangaStart(ctx, "demo", 1); !errors.Is(err, ports.ErrNotFound) {
+		t.Errorf("want ErrNotFound, got %v", err)
+	}
+	if err := s.SaveMangaStart(ctx, "demo", start); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.LoadMangaStart(ctx, "demo", 1); err != nil || !reflect.DeepEqual(got, start) {
+		t.Errorf("start: %v, %+v", err, got)
+	}
+	if _, err := s.LoadManga(ctx, "demo", 1); !errors.Is(err, ports.ErrNotFound) {
+		t.Errorf("want ErrNotFound, got %v", err)
+	}
+	made := domain.MangaAdaptation{ChapterIndex: 1, Bible: bible, PanelAssets: map[string]string{"p": "panel/k"}}
+	if err := s.SaveManga(ctx, "demo", made); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.LoadManga(ctx, "demo", 1); err != nil || !reflect.DeepEqual(got, made) {
+		t.Errorf("manga: %v, %+v", err, got)
+	}
+}
+
 // Only a missing file is ErrNotFound: a damaged one must not look like a
 // chapter that was never saved.
 func TestLoadErrors(t *testing.T) {

@@ -17,10 +17,17 @@ def main() -> int:
 
     project = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
     scenes = json.loads((project_dir / "chapter-001.scenes.json").read_text(encoding="utf-8"))
+    manga = json.loads((project_dir / "chapter-001.manga.json").read_text(encoding="utf-8"))
 
-    for name, payload in (("story_bible", project["story_bible"]), ("scenes", scenes)):
+    examples = {
+        "story_bible": project["story_bible"],
+        "scenes": scenes,
+        "character_bible": manga["character_bible"],
+        "manga_chapter": manga["manga_chapter"],
+    }
+    for name, payload in examples.items():
         text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-        (examples_dir / f"{name}.json").write_text(text, encoding="utf-8")
+        (examples_dir / f"{name}.json").write_text(text, encoding="utf-8", newline="\n")
     return 0
 
 
