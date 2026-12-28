@@ -5,6 +5,14 @@ process only turns one line of text into 16-bit PCM WAV on the GPU. The
 request body is contracts/tts_request.schema.json. See
 docs/adr/0010-local-tts.md.
 
+The defaults fit an 8 GB Turing card (workers/ml/README.md): the 0.6B model in
+fp16 with SDPA attention. The Go adapter's own default is the 1.7B model, and
+the worker refuses a request for a model it did not load, so run rm2v with
+-tts-model set to this worker's --model.
+
+POST /v1/unload releases the model's GPU memory so ComfyUI can use the card;
+the next /v1/speech loads the model again.
+
 Run: python -m rm2v_ml.tts_server --device cuda:0 --port 8090
 """
 
@@ -12,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gc
 import io
 import json
 import sys
@@ -22,11 +31,20 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Protocol
+from typing import Any, Protocol
 
 from rm2v_ml.contracts import validator
 
-DEFAULT_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+DEFAULT_MODEL = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+
+# --dtype values and the torch attributes they name. Turing cards (RTX 20xx)
+# have no native bf16, hence the fp16 default.
+DTYPES = {"fp16": "float16", "bf16": "bfloat16", "fp32": "float32"}
+DEFAULT_DTYPE = "fp16"
+
+# FlashAttention 2 does not support Turing, hence the sdpa default.
+ATTENTIONS = ("sdpa", "eager", "flash_attention_2")
+DEFAULT_ATTENTION = "sdpa"
 
 # Language codes the Go adapter sends, and the names Qwen3-TTS uses.
 LANGUAGE_NAMES = {"ru": "Russian", "en": "English"}
@@ -43,6 +61,18 @@ class Audio:
     sample_rate: int
 
 
+@dataclass(frozen=True)
+class CudaMemory:
+    """What this process's torch allocator holds on the GPU, in MiB.
+
+    The CUDA context itself (a few hundred MiB) is not counted and stays
+    until the process exits.
+    """
+
+    allocated_mib: float
+    reserved_mib: float
+
+
 class BadRequestError(ValueError):
     """The request is well-formed but the model cannot serve it."""
 
@@ -53,6 +83,10 @@ class Synth(Protocol):
     name: str
 
     def speak(self, text: str, language: str, speaker: str, instruct: str) -> Audio: ...
+
+    def unload(self) -> CudaMemory:
+        """Release the model. A later speak loads it again."""
+        ...
 
 
 def encode_wav(audio: Audio) -> bytes:
@@ -100,23 +134,69 @@ def resolve(wanted: str, supported: Iterable[str], what: str) -> str:
 class QwenSynth:
     """Qwen3-TTS CustomVoice with preset speakers. Needs `pip install .[tts]` and a GPU."""
 
-    def __init__(self, model_id: str = DEFAULT_MODEL, device: str = "cuda:0") -> None:
+    def __init__(
+        self,
+        model_id: str = DEFAULT_MODEL,
+        device: str = "cuda:0",
+        dtype: str = DEFAULT_DTYPE,
+        attention: str = DEFAULT_ATTENTION,
+    ) -> None:
+        self.name = model_id
+        self._device = device
+        self._dtype = dtype
+        self._attention = attention
+        self._model: Any = None
+        self._languages: dict[str, str] = {}
+        self._speakers: list[str] = []
+        # Fail at startup, not on the first line.
+        self.load()
+
+    @property
+    def loaded(self) -> bool:
+        return self._model is not None
+
+    def load(self) -> None:
+        """Load the model onto the device; does nothing if it is loaded."""
+        if self.loaded:
+            return
         # Imported here so the server and its tests run without torch.
         import torch
         from qwen_tts import Qwen3TTSModel
 
-        self.name = model_id
-        self._model = Qwen3TTSModel.from_pretrained(
-            model_id, device_map=device, dtype=torch.bfloat16
+        model = Qwen3TTSModel.from_pretrained(
+            self.name,
+            device_map=self._device,
+            dtype=getattr(torch, DTYPES[self._dtype]),
+            attn_implementation=self._attention,
         )
-        supported = self._model.get_supported_languages()
-        # Fail at startup, not on the first line, if a language is missing.
+        supported = model.get_supported_languages()
         self._languages = {
             code: resolve(name, supported, "language") for code, name in LANGUAGE_NAMES.items()
         }
-        self._speakers = list(self._model.get_supported_speakers())
+        self._speakers = list(model.get_supported_speakers())
+        self._model = model
+
+    def unload(self) -> CudaMemory:
+        """Drop the model and return its memory to the driver.
+
+        Safe to call twice: it also clears what a failed load left behind.
+        """
+        import torch
+
+        self._model = None
+        gc.collect()  # the model has reference cycles; empty_cache cannot free live tensors
+        if not self._device.startswith("cuda") or not torch.cuda.is_available():
+            return CudaMemory(0.0, 0.0)
+        torch.cuda.empty_cache()
+        if hasattr(torch.cuda, "ipc_collect"):
+            torch.cuda.ipc_collect()
+        return CudaMemory(
+            allocated_mib=round(torch.cuda.memory_allocated(self._device) / 2**20, 1),
+            reserved_mib=round(torch.cuda.memory_reserved(self._device) / 2**20, 1),
+        )
 
     def speak(self, text: str, language: str, speaker: str, instruct: str) -> Audio:
+        self.load()
         wavs, sample_rate = self._model.generate_custom_voice(
             text=text,
             language=self._languages[language],
@@ -126,9 +206,12 @@ class QwenSynth:
         return Audio(pcm16=float_to_pcm16(wavs[0]), sample_rate=int(sample_rate))
 
 
-def make_handler(synth: Synth) -> type[BaseHTTPRequestHandler]:
-    """Build the request handler. One synthesis runs at a time: the GPU is shared."""
-    lock = threading.Lock()
+def make_handler(synth: Synth, lock: threading.Lock | None = None) -> type[BaseHTTPRequestHandler]:
+    """Build the request handler. One synthesis or unload runs at a time: the GPU is shared.
+
+    Pass lock to use the synth outside the handler as well.
+    """
+    lock = lock or threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -138,6 +221,9 @@ def make_handler(synth: Synth) -> type[BaseHTTPRequestHandler]:
                 self._json(HTTPStatus.NOT_FOUND, {"error": f"no route {self.path}"})
 
         def do_POST(self) -> None:
+            if self.path == "/v1/unload":
+                self._unload()
+                return
             if self.path != "/v1/speech":
                 self._json(HTTPStatus.NOT_FOUND, {"error": f"no route {self.path}"})
                 return
@@ -182,11 +268,35 @@ def make_handler(synth: Synth) -> type[BaseHTTPRequestHandler]:
                 return
             self._send(HTTPStatus.OK, "audio/wav", encode_wav(audio))
 
+        def _unload(self) -> None:
+            # The body is not used, but closing with it unread resets the
+            # connection before the client sees the answer.
+            length = int(self.headers.get("Content-Length") or 0)
+            if not 0 <= length <= MAX_BODY_BYTES:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": f"body length {length} out of range"})
+                return
+            self.rfile.read(length)
+            try:
+                with lock:  # waits for the line being spoken
+                    memory = synth.unload()
+            except Exception as e:
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(e).__name__}: {e}"})
+                return
+            self._json(
+                HTTPStatus.OK,
+                {
+                    "status": "unloaded",
+                    "model": synth.name,
+                    "cuda_allocated_mib": memory.allocated_mib,
+                    "cuda_reserved_mib": memory.reserved_mib,
+                },
+            )
+
         def log_message(self, fmt: str, *args: object) -> None:
             # Only the request line is logged, never the text of the line.
             sys.stderr.write(f"tts: {fmt % args}\n")
 
-        def _json(self, status: HTTPStatus, body: dict[str, str]) -> None:
+        def _json(self, status: HTTPStatus, body: dict[str, str | float]) -> None:
             self._send(status, "application/json", json.dumps(body, ensure_ascii=False).encode())
 
         def _send(self, status: HTTPStatus, content_type: str, body: bytes) -> None:
@@ -203,18 +313,31 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--host", default="127.0.0.1", help="listen address; keep it local")
     parser.add_argument("--port", type=int, default=8090)
-    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument(
+        "--model", default=DEFAULT_MODEL, help="rm2v needs the same value in -tts-model"
+    )
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--dtype", choices=sorted(DTYPES), default=DEFAULT_DTYPE)
+    parser.add_argument("--attn", choices=ATTENTIONS, default=DEFAULT_ATTENTION)
     args = parser.parse_args(argv)
 
     # The schema is read from the repository checkout (`pip install -e`).
     # Fail now, not on the first request after a minute of model loading.
     validator("tts_request")
-    synth = QwenSynth(args.model, args.device)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(synth))
-    print(f"tts: {args.model} on {args.device}, listening on {args.host}:{args.port}", flush=True)
-    with contextlib.suppress(KeyboardInterrupt):
-        server.serve_forever()
+    synth = QwenSynth(args.model, args.device, args.dtype, args.attn)
+    lock = threading.Lock()
+    try:
+        with ThreadingHTTPServer((args.host, args.port), make_handler(synth, lock)) as server:
+            print(
+                f"tts: {args.model} ({args.dtype}, {args.attn}) on {args.device}, "
+                f"listening on {args.host}:{args.port}; run rm2v with -tts-model {args.model}",
+                flush=True,
+            )
+            with contextlib.suppress(KeyboardInterrupt):
+                server.serve_forever()
+    finally:
+        with lock:
+            synth.unload()
     return 0
 
 
