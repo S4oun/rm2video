@@ -51,7 +51,7 @@ func TestTTSFlagsBuild(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("ELEVENLABS_API_KEY", tc.key)
-			got, err := tc.flags.build()
+			got, err := tc.flags.build(nil)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("want error containing %q, got %v", tc.wantErr, err)

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +41,7 @@ func review(ctx context.Context, args []string, stdout io.Writer) error {
 	fs.StringVar(&c.out, "out", "out", "output directory of the chapter run")
 	fs.StringVar(&c.project, "project", "", "required: project id, the input file name without its extension")
 	fs.IntVar(&c.chapter, "chapter", 1, "chapter index")
+	logLevel := registerLogLevel(fs)
 	var rf renderFlags
 	switch name {
 	case "sheet", "reject":
@@ -50,6 +52,10 @@ func review(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	if err := fs.Parse(args[1:]); err != nil {
 		return fmt.Errorf("parse flags: %w", err)
+	}
+	log, err := newLogger(*logLevel, os.Stderr)
+	if err != nil {
+		return err
 	}
 	if c.project == "" {
 		return errors.New("-project is required")
@@ -71,9 +77,9 @@ func review(ctx context.Context, args []string, stdout io.Writer) error {
 		if fs.NArg() == 0 {
 			return errors.New("name the shots to reject, by the ids on the review sheet")
 		}
-		return reject(ctx, store, c, fs.Args(), stdout)
+		return reject(ctx, store, log, c, fs.Args(), stdout)
 	case "regen":
-		p, err := rf.pipeline(store)
+		p, err := rf.pipeline(store, log)
 		if err != nil {
 			return err
 		}
@@ -98,8 +104,8 @@ func (c chapterRef) command(name string) string {
 	return fmt.Sprintf("rm2v review %s -out %s -project %s -chapter %d", name, shellQuote(c.out), shellQuote(c.project), c.chapter)
 }
 
-func reject(ctx context.Context, store *fsstore.Store, c chapterRef, shots []string, stdout io.Writer) error {
-	p := &app.Pipeline{Repo: store} // marking a shot needs no provider
+func reject(ctx context.Context, store *fsstore.Store, log *slog.Logger, c chapterRef, shots []string, stdout io.Writer) error {
+	p := &app.Pipeline{Repo: store, Logger: log} // marking a shot needs no provider
 	if err := p.RejectShots(ctx, c.project, c.chapter, shots...); err != nil {
 		return fmt.Errorf("reject: %w", err)
 	}

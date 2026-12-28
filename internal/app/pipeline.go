@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"strings"
@@ -65,6 +66,11 @@ type Pipeline struct {
 	// See docs/adr/0013-run-journal.md.
 	Runs  ports.RunJournal
 	Clock ports.Clock
+
+	// Logger gets one record per run start, run end and generation step.
+	// Nil means no logging. It never changes what a run does or pays.
+	// See docs/adr/0019-structured-logging.md.
+	Logger *slog.Logger
 }
 
 // Result is what one chapter run produced.
@@ -102,8 +108,9 @@ type runState struct {
 // estimate is booked at what it billed, and the next reservation of the run
 // sees the overspend and is refused, as for any underestimate (ADR-0006).
 type generation struct {
+	provider string // the provider's Name, for the log
 	estimate func() (float64, error)
-	call     func() (outcome, error)
+	call     func(ctx context.Context) (outcome, error)
 	// check, if set, validates a successful result before it is stored. A
 	// result it rejects is booked like any paid call, all its attempts
 	// rejected, and never cached: a rerun asks the provider again instead
@@ -233,7 +240,7 @@ func (p *Pipeline) planChapter(
 		return Result{Ledger: run.ledger}, fmt.Errorf("extract story bible: %w", err)
 	}
 	if err := bible.ValidateExtends(proj.Bible); err != nil {
-		return Result{Ledger: run.ledger}, fmt.Errorf("story analyzer output: %w", err)
+		return Result{Ledger: run.ledger}, fmt.Errorf("story analyzer output: %w", invalidAnswer(err))
 	}
 	proj.Bible = bible.KeepRefImages(proj.Bible)
 	if err := proj.Validate(); err != nil {
@@ -247,7 +254,7 @@ func (p *Pipeline) planChapter(
 		return Result{Ledger: run.ledger}, fmt.Errorf("write scenes: %w", err)
 	}
 	if err := domain.ValidatePlan(scenes, proj.Bible); err != nil {
-		return Result{Ledger: run.ledger}, fmt.Errorf("screenwriter output: %w", err)
+		return Result{Ledger: run.ledger}, fmt.Errorf("screenwriter output: %w", invalidAnswer(err))
 	}
 	return p.renderChapter(ctx, run, proj, ch.ID, index, scenes)
 }
@@ -332,8 +339,9 @@ func (p *Pipeline) extractBible(ctx context.Context, run *runState, ch domain.Ch
 		Prev     domain.StoryBible
 	}{p.Analyzer.Name(), chapters, prev}
 	data, _, err := p.cached(ctx, run, forChapter(ch.ID), StepBible, keyMaterial, generation{
+		provider: p.Analyzer.Name(),
 		estimate: func() (float64, error) { return p.Analyzer.EstimateBible(ctx, chapters, prev) },
-		call: func() (outcome, error) {
+		call: func(ctx context.Context) (outcome, error) {
 			bible, call, err := p.Analyzer.ExtractBible(ctx, chapters, prev)
 			return llmOutcome(bible, call, err)
 		},
@@ -342,7 +350,7 @@ func (p *Pipeline) extractBible(ctx context.Context, run *runState, ch domain.Ch
 			if err := decodeStrict(data, &b); err != nil {
 				return err
 			}
-			return b.ValidateExtends(prev)
+			return invalidAnswer(b.ValidateExtends(prev))
 		},
 	})
 	if err != nil {
@@ -364,8 +372,9 @@ func (p *Pipeline) writeScenes(ctx context.Context, run *runState, req ports.Sce
 		Request ports.ScenesRequest
 	}{p.Writer.Name(), req}
 	data, _, err := p.cached(ctx, run, forChapter(req.Chapter.ID), StepScenes, keyMaterial, generation{
+		provider: p.Writer.Name(),
 		estimate: func() (float64, error) { return p.Writer.EstimateScenes(ctx, req) },
-		call: func() (outcome, error) {
+		call: func(ctx context.Context) (outcome, error) {
 			scenes, call, err := p.Writer.WriteScenes(ctx, req)
 			return llmOutcome(scenes, call, err)
 		},
@@ -374,7 +383,7 @@ func (p *Pipeline) writeScenes(ctx context.Context, run *runState, req ports.Sce
 			if err := decodeStrict(data, &scenes); err != nil {
 				return err
 			}
-			return domain.ValidatePlan(scenes, req.Bible)
+			return invalidAnswer(domain.ValidatePlan(scenes, req.Bible))
 		},
 	})
 	if err != nil {
@@ -410,7 +419,7 @@ func decodeStrict(data []byte, v any) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
-		return fmt.Errorf("decode cached result: %w", err)
+		return fmt.Errorf("decode cached result: %w", invalidAnswer(err))
 	}
 	return nil
 }
@@ -463,8 +472,9 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 			References []string
 		}{p.Images.Name(), req.Shot, chars, p.Style, run.aspect, refSums}
 		data, key, err := p.cached(ctx, run, forShot(s), StepKeyframe, keyMaterial, generation{
+			provider: p.Images.Name(),
 			estimate: func() (float64, error) { return p.Images.EstimateKeyframe(ctx, req) },
-			call:     func() (outcome, error) { return single(p.Images.Keyframe(ctx, req)) },
+			call:     func(ctx context.Context) (outcome, error) { return single(p.Images.Keyframe(ctx, req)) },
 		})
 		if err != nil {
 			return err
@@ -490,8 +500,9 @@ func (p *Pipeline) renderShot(ctx context.Context, run *runState, bible domain.S
 		Keyframe string
 	}{prov.Name(), fp, sum(keyframe)}
 	_, key, err := p.cached(ctx, run, forShot(s), "animate", keyMaterial, generation{
+		provider: prov.Name(),
 		estimate: func() (float64, error) { return prov.EstimateAnimate(ctx, req) },
-		call:     func() (outcome, error) { return single(prov.Animate(ctx, req)) },
+		call:     func(ctx context.Context) (outcome, error) { return single(prov.Animate(ctx, req)) },
 	})
 	if err != nil {
 		return err
@@ -521,8 +532,9 @@ func (p *Pipeline) assemble(ctx context.Context, run *runState, chapterID string
 		return "", err
 	}
 	_, key, err := p.cached(ctx, run, forChapter(chapterID), StepAssemble, assembleKey(p.Assembler.Name(), req), generation{
+		provider: p.Assembler.Name(),
 		estimate: func() (float64, error) { return p.Assembler.EstimateAssemble(ctx, req) },
-		call:     func() (outcome, error) { return single(p.Assembler.Assemble(ctx, req)) },
+		call:     func(ctx context.Context) (outcome, error) { return single(p.Assembler.Assemble(ctx, req)) },
 	})
 	if err != nil {
 		return "", err
@@ -647,8 +659,9 @@ func (p *Pipeline) characterSheets(
 			Request  ports.CharacterSheetRequest
 		}{p.Images.Name(), req}
 		data, key, err := p.cached(ctx, run, forProject(projectID), StepCharacterSheet, keyMaterial, generation{
+			provider: p.Images.Name(),
 			estimate: func() (float64, error) { return p.Images.EstimateCharacterSheet(ctx, req) },
-			call:     func() (outcome, error) { return single(p.Images.CharacterSheet(ctx, req)) },
+			call:     func(ctx context.Context) (outcome, error) { return single(p.Images.CharacterSheet(ctx, req)) },
 		})
 		if err != nil {
 			return fmt.Errorf("character sheet for %s: %w", c.ID, err)
@@ -707,8 +720,9 @@ func (p *Pipeline) voice(ctx context.Context, run *runState, cast domain.VoiceCa
 			Request  ports.SpeechRequest
 		}{p.Speech.Name(), s.Take, req}
 		data, key, err := p.cached(ctx, run, forShot(s), "speech", keyMaterial, generation{
+			provider: p.Speech.Name(),
 			estimate: func() (float64, error) { return p.Speech.EstimateSpeak(ctx, req) },
-			call:     func() (outcome, error) { return single(p.Speech.Speak(ctx, req)) },
+			call:     func(ctx context.Context) (outcome, error) { return single(p.Speech.Speak(ctx, req)) },
 		})
 		if err != nil {
 			return err
@@ -764,20 +778,30 @@ func (t costTarget) entry(step, key string) LedgerEntry {
 // A call that fails after billed attempts is booked like a successful one
 // and then returns its error: the money is gone either way. A failed call
 // that reports no cost is assumed unbilled and only drops its reservation.
+//
+// Every call leaves exactly one log record, see logStep.
 func (p *Pipeline) cached(
 	ctx context.Context, run *runState, t costTarget, step string, keyMaterial any, gen generation,
-) ([]byte, string, error) {
+) (_ []byte, _ string, err error) {
+	var (
+		key   string
+		rec   stepLog
+		attrs = run.stepAttrs(t, step)
+	)
+	defer func() { p.logStep(ctx, attrs, gen.provider, key, rec, err) }()
+
 	raw, err := json.Marshal(keyMaterial)
 	if err != nil {
 		return nil, "", fmt.Errorf("%s: key material: %w", step, err)
 	}
-	key := step + "/" + sum(raw)
+	key = step + "/" + sum(raw)
 
 	ok, err := p.Store.Exists(ctx, key)
 	if err != nil {
 		return nil, "", fmt.Errorf("%s: cache lookup: %w", step, err)
 	}
 	if ok {
+		rec.cache = cacheHit
 		data, err := p.Store.Get(ctx, key)
 		if err != nil {
 			return nil, "", fmt.Errorf("%s: cache read: %w", step, err)
@@ -788,6 +812,7 @@ func (p *Pipeline) cached(
 		return data, key, nil
 	}
 
+	rec.cache = cacheMiss
 	estimate, err := gen.estimate()
 	if err != nil {
 		return nil, "", fmt.Errorf("%s: estimate cost: %w", step, err)
@@ -799,7 +824,12 @@ func (p *Pipeline) cached(
 		}
 		return nil, "", err
 	}
-	out, callErr := gen.call()
+	// A call may take minutes: this record shows what the run waits for.
+	p.logger().LogAttrs(ctx, slog.LevelDebug, "calling provider", append(slices.Clone(attrs),
+		slog.String("provider", gen.provider), slog.Float64("estimate_usd", estimate))...)
+	elapsed := p.stopwatch(ctx)
+	out, callErr := gen.call(withLogAttrs(ctx, attrs))
+	rec.called, rec.duration = true, elapsed()
 	attempts := append([]attempt(nil), out.attempts...)
 	if len(attempts) == 0 {
 		if callErr != nil && out.CostUSD == 0 {
@@ -839,6 +869,7 @@ func (p *Pipeline) cached(
 		}
 	}
 	run.budget.settle(estimate, total)
+	rec.costUSD, rec.attempts = total, len(attempts)
 	if t.shotCost != nil {
 		*t.shotCost += total
 	}

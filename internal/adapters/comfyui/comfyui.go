@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"log/slog"
 	"math"
 	"mime/multipart"
 	"net/http"
@@ -34,6 +35,7 @@ import (
 	"strings"
 	"time"
 
+	"rm2video/internal/adapters/logkit"
 	"rm2video/internal/domain"
 	"rm2video/internal/ports"
 )
@@ -80,6 +82,10 @@ type Config struct {
 	// MaxBytes bounds one response, default 64 MiB. A larger answer is an
 	// error, never a truncated picture that would be cached as complete.
 	MaxBytes int
+
+	// Logger gets a record per queued and finished workflow and per failed
+	// HTTP try; nil means no logging. Prompts are not logged.
+	Logger *slog.Logger
 }
 
 // Client is a ComfyUI-backed ImageGenerator.
@@ -89,6 +95,7 @@ type Client struct {
 	http      *http.Client
 	templates map[string][]byte
 	name      string
+	log       *slog.Logger
 }
 
 var _ ports.ImageGenerator = (*Client)(nil)
@@ -120,7 +127,7 @@ func New(cfg Config) (*Client, error) {
 	}
 	httpc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
-	c := &Client{base: base, cfg: cfg, http: httpc, templates: map[string][]byte{}}
+	c := &Client{base: base, cfg: cfg, http: httpc, templates: map[string][]byte{}, log: logkit.OrDiscard(cfg.Logger)}
 	h := sha256.New()
 	// sha256 writes never fail.
 	_, _ = fmt.Fprintf(h, "%s|%dx%d|%s|%s|%s", cfg.Checkpoint, cfg.SheetWidth, cfg.SheetHeight,
@@ -313,8 +320,14 @@ func (c *Client) generate(ctx context.Context, graph map[string]any) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
+	// The prompt id is how to find this picture in ComfyUI's own log.
+	attrs := []slog.Attr{slog.String("provider", c.name), slog.String("prompt_id", id)}
+	c.log.LogAttrs(ctx, slog.LevelDebug, "workflow queued", attrs...)
+	start := time.Now()
 	img, err := c.wait(ctx, id, saveImageNodes(graph))
+	attrs = append(attrs, slog.Duration("duration", time.Since(start)))
 	if err != nil {
+		c.log.LogAttrs(ctx, slog.LevelWarn, "workflow not finished", append(attrs, slog.Any("error", ports.LogError(err)))...)
 		// The caller will not collect this prompt, so drop it from the queue
 		// whether the context is done or the history itself failed. view
 		// runs only after a finished prompt, so a download error has
@@ -322,6 +335,7 @@ func (c *Client) generate(ctx context.Context, graph map[string]any) ([]byte, er
 		c.abandon(ctx, id)
 		return nil, err
 	}
+	c.log.LogAttrs(ctx, slog.LevelDebug, "workflow finished", attrs...)
 	return c.view(ctx, img)
 }
 
@@ -342,9 +356,14 @@ func (c *Client) abandon(ctx context.Context, id string) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if resp, err := c.http.Do(req); err == nil {
-		_ = resp.Body.Close() // nothing to do if the cleanup itself fails
+	resp, err := c.http.Do(req)
+	if err != nil {
+		// Nobody else reports it, and the GPU may still draw the picture.
+		c.log.LogAttrs(ctx, slog.LevelWarn, "abandoned workflow stays queued", slog.String("provider", c.name),
+			slog.String("prompt_id", id), slog.Any("error", ports.LogError(err)))
+		return
 	}
+	_ = resp.Body.Close() // nothing to do if the cleanup itself fails
 }
 
 // submit queues the graph and returns its prompt id. A retried submit
@@ -364,7 +383,7 @@ func (c *Client) submit(ctx context.Context, graph map[string]any) (string, erro
 	})
 	var se *statusError
 	if errors.As(err, &se) && se.code == http.StatusBadRequest {
-		return "", fmt.Errorf("%w: %s", ErrWorkflow, describeNodeErrors(se.body))
+		return "", fmt.Errorf("%w: %w", ErrWorkflow, describeNodeErrors(se.body))
 	}
 	if err != nil {
 		return "", err
@@ -373,7 +392,7 @@ func (c *Client) submit(ctx context.Context, graph map[string]any) (string, erro
 		PromptID string `json:"prompt_id"`
 	}
 	if err := json.Unmarshal(resp, &queued); err != nil || queued.PromptID == "" {
-		return "", fmt.Errorf("queue prompt: unexpected response %q", snippet(resp))
+		return "", unexpectedResponse("queue prompt", resp)
 	}
 	return queued.PromptID, nil
 }
@@ -426,11 +445,11 @@ func (c *Client) wait(ctx context.Context, id string, saveNodes map[string]struc
 		}
 		var history map[string]historyEntry
 		if err := json.Unmarshal(resp, &history); err != nil {
-			return imageRef{}, fmt.Errorf("poll history: unexpected response %q", snippet(resp))
+			return imageRef{}, unexpectedResponse("poll history", resp)
 		}
 		if e, ok := history[id]; ok {
 			if e.Status.StatusStr == "error" {
-				return imageRef{}, fmt.Errorf("%w: prompt %s: %s", ErrGeneration, id, describeExecutionError(e.Status.Messages))
+				return imageRef{}, fmt.Errorf("%w: prompt %s: %w", ErrGeneration, id, describeExecutionError(e.Status.Messages))
 			}
 			if e.Status.Completed {
 				for n, out := range e.Outputs {
@@ -503,7 +522,7 @@ func (c *Client) upload(ctx context.Context, data []byte) (string, error) {
 		Subfolder string `json:"subfolder"`
 	}
 	if err := json.Unmarshal(resp, &up); err != nil || up.Name == "" {
-		return "", fmt.Errorf("upload reference: unexpected response %q", snippet(resp))
+		return "", unexpectedResponse("upload reference", resp)
 	}
 	if up.Subfolder != "" {
 		return path.Join(up.Subfolder, up.Name), nil
@@ -529,6 +548,13 @@ func (e *statusError) Error() string {
 	return fmt.Sprintf("%s: HTTP %d: %s", e.op, e.code, snippet(e.body))
 }
 
+// LogText leaves out the body: ComfyUI may quote the prompt in it.
+func (e *statusError) LogText() string { return fmt.Sprintf("%s: HTTP %d", e.op, e.code) }
+
+func unexpectedResponse(op string, body []byte) error {
+	return ports.HideFromLog(fmt.Errorf("%s: unexpected response %q", op, snippet(body)), op+": unexpected response")
+}
+
 // do sends a request, retrying network errors, 429 and 5xx up to
 // Config.Attempts times with doubling pauses. Other 4xx answers are final.
 // newReq builds a fresh request per attempt because a body can be read once.
@@ -536,6 +562,8 @@ func (c *Client) do(ctx context.Context, op string, newReq func() (*http.Request
 	var last error
 	for attempt := 1; attempt <= c.cfg.Attempts; attempt++ {
 		if attempt > 1 {
+			c.log.LogAttrs(ctx, slog.LevelWarn, "provider request failed", slog.String("provider", c.name),
+				slog.Int("attempt", attempt-1), slog.Bool("retry", true), slog.Any("error", ports.LogError(last)))
 			if err := sleep(ctx, c.cfg.Backoff<<(attempt-2)); err != nil {
 				return nil, fmt.Errorf("%s: %w (last error: %w)", op, err, last)
 			}
@@ -605,8 +633,9 @@ func snippet(b []byte) string {
 }
 
 // describeNodeErrors turns a /prompt validation answer into one line that
-// names the failing node, e.g. a checkpoint file that is not installed.
-func describeNodeErrors(body []byte) string {
+// names the failing node, e.g. a checkpoint file that is not installed. The
+// details may quote the node's input, so the log gets only the nodes.
+func describeNodeErrors(body []byte) error {
 	var v struct {
 		Error struct {
 			Message string `json:"message"`
@@ -620,7 +649,7 @@ func describeNodeErrors(body []byte) string {
 		} `json:"node_errors"`
 	}
 	if err := json.Unmarshal(body, &v); err != nil {
-		return snippet(body)
+		return ports.HideFromLog(errors.New(snippet(body)), "HTTP 400")
 	}
 	ids := make([]string, 0, len(v.NodeErrors))
 	for id := range v.NodeErrors {
@@ -628,17 +657,21 @@ func describeNodeErrors(body []byte) string {
 	}
 	sort.Strings(ids)
 	parts := []string{v.Error.Message}
+	nodes := []string{"HTTP 400"}
 	for _, id := range ids {
 		ne := v.NodeErrors[id]
+		nodes = append(nodes, fmt.Sprintf("node %s (%s)", id, ne.ClassType))
 		for _, e := range ne.Errors {
 			parts = append(parts, fmt.Sprintf("node %s (%s): %s: %s", id, ne.ClassType, e.Message, e.Details))
 		}
 	}
-	return snippet([]byte(strings.Join(parts, "; ")))
+	return ports.HideFromLog(errors.New(snippet([]byte(strings.Join(parts, "; ")))), snippet([]byte(strings.Join(nodes, "; "))))
 }
 
 // describeExecutionError finds the execution_error event in a history entry.
-func describeExecutionError(messages [][]json.RawMessage) string {
+// The exception message may quote the node's input, so the log gets only the
+// node and the exception type.
+func describeExecutionError(messages [][]json.RawMessage) error {
 	for _, m := range messages {
 		if len(m) != 2 {
 			continue
@@ -654,8 +687,9 @@ func describeExecutionError(messages [][]json.RawMessage) string {
 			Exception string `json:"exception_message"`
 		}
 		if json.Unmarshal(m[1], &e) == nil {
-			return snippet([]byte(fmt.Sprintf("node %s (%s): %s: %s", e.NodeID, e.NodeType, e.Type, strings.TrimSpace(e.Exception))))
+			where := fmt.Sprintf("node %s (%s): %s", e.NodeID, e.NodeType, e.Type)
+			return ports.HideFromLog(errors.New(snippet([]byte(where+": "+strings.TrimSpace(e.Exception)))), snippet([]byte(where)))
 		}
 	}
-	return "no error details in history"
+	return errors.New("no error details in history")
 }

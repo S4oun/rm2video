@@ -68,11 +68,19 @@ ELEVENLABS_API_KEY=... go run ./cmd/rm2v -in chapter.txt -rights own -tts eleven
 |---|---|
 | `-tts fake\|qwen\|elevenlabs` | Кто озвучивает. По умолчанию `fake`: ни воркер, ни ключ в окружении сами по себе ничего не включают |
 | `-tts-url` | Адрес Qwen-воркера, по умолчанию `http://127.0.0.1:8090` |
-| `-tts-model` | Модель; для `qwen` должна совпадать с `--model` воркера (по умолчанию `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`) |
+| `-tts-model` | Модель; для `qwen` должна совпадать с `--model` воркера (по умолчанию `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`) |
 | `-tts-usd-per-1k-chars` | Цена за 1000 символов для бюджета: для `qwen` стоимость своей GPU (по умолчанию 0); для `elevenlabs` обязательна — цена вашего тарифа, не ниже прайса ($0,10 для multilingual_v2) |
 | `-accept-length` | Рендерить главу, озвученную длиннее `-target-sec` больше чем на 10%; сценарий и озвучка из кэша |
 | `-voices` | Файл каста голосов |
 | `ELEVENLABS_API_KEY` | Ключ ElevenLabs, нужен для `-tts elevenlabs` |
+
+### Логи
+
+`-log-level debug|info|warn|error` включает структурированные логи в stderr, по умолчанию они выключены (`off`). Флаг действует на запуск главы, `review reject` и `review regen`; `review sheet` ничего не логирует. На `info` каждый шаг — одна строка: шаг, кадр, провайдер, попадание в кэш, длительность вызова, стоимость. `debug` добавляет начало вызовов и подробности адаптеров. В stdout остаётся только итог ([ADR-0019](docs/adr/0019-structured-logging.md)).
+
+```bash
+go run ./cmd/rm2v -in testdata/demo.txt -rights own -log-level info > summary.json 2> run.log
+```
 
 ## Структура
 
@@ -90,6 +98,7 @@ internal/
     qwentts/           озвучка через локальный Qwen3-TTS-воркер
     elevenlabs/        озвучка через ElevenLabs (опционально)
     ttskit/            общее для TTS: длина WAV, голоса, ретраи
+    logkit/            общее для логов адаптеров, `logtest` для тестов
     comfyui/           keyframe и листы персонажей на локальном ComfyUI
     ffmpeg/            сборка mp4 системным ffmpeg (H.264 + AAC)
   archtest/            тест правила зависимостей между слоями

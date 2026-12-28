@@ -17,11 +17,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"rm2video/internal/adapters/logkit"
+	"rm2video/internal/ports"
 )
 
 const (
@@ -121,6 +125,10 @@ type Config struct {
 	// HTTPClient defaults to a client with a 10 minute timeout. The adapter
 	// uses a copy that never follows redirects.
 	HTTPClient *http.Client
+	// Logger gets one record per model response and per resent request;
+	// nil means no logging. Prompts and answers are never logged: they
+	// carry the author's text.
+	Logger *slog.Logger
 }
 
 // Client calls the Claude Messages API. Build it with New and hand it to
@@ -135,6 +143,7 @@ type Client struct {
 	price       price
 	http        *http.Client
 	sleep       func(context.Context, time.Duration) error
+	log         *slog.Logger
 }
 
 // New validates cfg and fills in defaults.
@@ -145,6 +154,7 @@ func New(cfg Config) (*Client, error) {
 	a := &Client{
 		apiKey: cfg.APIKey, model: cfg.Model, effort: cfg.Effort, baseURL: cfg.BaseURL,
 		maxAttempts: cfg.MaxAttempts, maxRetries: cfg.MaxRetries, http: cfg.HTTPClient, sleep: sleepCtx,
+		log: logkit.OrDiscard(cfg.Logger),
 	}
 	if a.model == "" {
 		a.model = DefaultModel
@@ -262,6 +272,11 @@ func (e *StatusError) Error() string {
 	return fmt.Sprintf("%s: HTTP %d %s: %s (request-id %s)", ErrProvider, e.Status, e.Type, e.Message, e.RequestID)
 }
 
+// LogText leaves out Message: it may quote the request.
+func (e *StatusError) LogText() string {
+	return fmt.Sprintf("%s: HTTP %d %s (request-id %s)", ErrProvider, e.Status, e.Type, e.RequestID)
+}
+
 func (e *StatusError) Unwrap() error { return ErrProvider }
 
 func (e *StatusError) retryable() bool {
@@ -289,7 +304,10 @@ func (a *Client) complete(ctx context.Context, system string, msgs []message, ma
 		if wait <= 0 {
 			wait = time.Second << retry
 		}
-		if err := a.sleep(ctx, min(wait, maxRetryWait)); err != nil {
+		wait = min(wait, maxRetryWait)
+		a.log.LogAttrs(ctx, slog.LevelWarn, "provider request failed", slog.String("provider", a.name()),
+			slog.Bool("retry", true), slog.Duration("wait", wait), slog.Any("error", ports.LogError(err)))
+		if err := a.sleep(ctx, wait); err != nil {
 			return response{}, fmt.Errorf("anthropic: wait before retry: %w", err)
 		}
 	}

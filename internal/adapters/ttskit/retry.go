@@ -5,12 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"rm2video/internal/adapters/logkit"
+	"rm2video/internal/ports"
 )
 
 // Retry bounds how often a failed call is repeated. A TTS call is paid, so
@@ -22,6 +26,13 @@ import (
 type Retry struct {
 	Attempts int           // total tries, at least 1
 	Backoff  time.Duration // wait before the 2nd try; doubles after each
+	Logger   *slog.Logger  // gets one record per try; nil means no logging
+}
+
+// WithLogger returns r writing to l.
+func (r Retry) WithLogger(l *slog.Logger) Retry {
+	r.Logger = l
+	return r
 }
 
 // DefaultRetry tries three times, waiting 1 s and then 2 s.
@@ -64,6 +75,9 @@ func (e *StatusError) Error() string {
 	return fmt.Sprintf("%s: HTTP %d: %s", e.Provider, e.Status, e.Body)
 }
 
+// LogText leaves out Body: a server may echo the line it was sent.
+func (e *StatusError) LogText() string { return fmt.Sprintf("%s: HTTP %d", e.Provider, e.Status) }
+
 // Response is a successful answer.
 type Response struct {
 	Body   []byte
@@ -75,6 +89,7 @@ type Response struct {
 func (r Retry) Do(ctx context.Context, client *http.Client, provider string, newReq func() (*http.Request, error)) (Response, error) {
 	attempts := max(r.Attempts, 1)
 	wait := r.Backoff
+	log := logkit.OrDiscard(r.Logger)
 	var last error
 	for i := range attempts {
 		if i > 0 {
@@ -87,10 +102,17 @@ func (r Retry) Do(ctx context.Context, client *http.Client, provider string, new
 		if err != nil {
 			return Response{}, fmt.Errorf("%s: build request: %w", provider, err)
 		}
+		start := time.Now()
 		resp, err := send(client, req, provider)
+		attrs := []slog.Attr{
+			slog.String("provider", provider), slog.Int("attempt", i+1), slog.Duration("duration", time.Since(start)),
+		}
 		if err == nil {
+			log.LogAttrs(ctx, slog.LevelDebug, "provider answered", append(attrs, slog.Int("bytes", len(resp.Body)))...)
 			return resp, nil
 		}
+		log.LogAttrs(ctx, slog.LevelWarn, "provider request failed", append(attrs,
+			slog.Bool("retry", unbilled(err) && ctx.Err() == nil && i+1 < attempts), slog.Any("error", ports.LogError(err)))...)
 		last = err
 		if !unbilled(err) {
 			return Response{}, maybeBilled(err)

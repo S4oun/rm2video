@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"rm2video/internal/domain"
 	"rm2video/internal/ports"
@@ -51,7 +52,10 @@ func (p *Pipeline) startRun(ctx context.Context, b *budget, proj domain.Project,
 		return nil, fmt.Errorf("record run start: %w", err)
 	}
 	rec.ID = id
-	return &runState{budget: b, record: rec, paidBefore: paid}, nil
+	run := &runState{budget: b, record: rec, paidBefore: paid}
+	p.logger().LogAttrs(ctx, slog.LevelInfo, "run started", append(run.attrs(),
+		slog.String("rights", string(rec.Rights)), slog.Float64("max_usd", rec.MaxUSD))...)
+	return run, nil
 }
 
 // checkpoint saves the ledger so far into the run's record. It runs after
@@ -71,8 +75,10 @@ func (p *Pipeline) checkpoint(ctx context.Context, run *runState) error {
 // finishRun records how the run ended and returns runErr, joined with the
 // error of saving the record if that failed. The record is saved even if
 // ctx was canceled: a run stopped with Ctrl-C must still show its spend.
-func (p *Pipeline) finishRun(ctx context.Context, run *runState, runErr error) error {
-	rec, err := run.snapshot()
+func (p *Pipeline) finishRun(ctx context.Context, run *runState, runErr error) (err error) {
+	var rec ports.RunRecord
+	defer func() { p.logRunEnd(ctx, run, rec, err) }()
+	rec, err = run.snapshot()
 	if err != nil {
 		return errors.Join(runErr, err)
 	}
@@ -85,6 +91,21 @@ func (p *Pipeline) finishRun(ctx context.Context, run *runState, runErr error) e
 		return errors.Join(runErr, fmt.Errorf("record end of run %s: %w", rec.ID, err))
 	}
 	return runErr
+}
+
+// logRunEnd reports how the run ended. rec is the record finishRun saved, or
+// tried to; err also covers a failure to save it.
+func (p *Pipeline) logRunEnd(ctx context.Context, run *runState, rec ports.RunRecord, err error) {
+	attrs := append(run.attrs(),
+		slog.String("outcome", string(rec.Outcome)),
+		slog.Duration("duration", rec.FinishedAt.Sub(rec.StartedAt)),
+		slog.Float64("spent_usd", rec.SpentUSD),
+		slog.Int("steps", len(run.ledger.Entries)),
+		slog.Int("cache_hits", run.ledger.CacheHits()))
+	if err != nil {
+		attrs = append(attrs, slog.Any("error", ports.LogError(err)))
+	}
+	p.logger().LogAttrs(ctx, levelOf(ctx, err), "run finished", attrs...)
 }
 
 // snapshot is the run's record with the ledger as it is now.

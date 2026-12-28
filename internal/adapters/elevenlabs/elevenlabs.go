@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -56,6 +57,7 @@ type Adapter struct {
 	USDPer1KChars float64
 	Retry         ttskit.Retry
 	Client        *http.Client
+	Logger        *slog.Logger // gets one record per HTTP try; nil means no logging
 }
 
 // ErrNoPrice means the price per 1000 characters was not given. There is
@@ -122,7 +124,7 @@ func (a *Adapter) Speak(ctx context.Context, req ports.SpeechRequest) (ports.Gen
 	}
 	endpoint := strings.TrimSuffix(a.BaseURL, "/") + "/v1/text-to-speech/" +
 		url.PathEscape(voice) + "?output_format=" + format
-	resp, err := a.Retry.Do(ctx, a.Client, "elevenlabs", func() (*http.Request, error) {
+	resp, err := a.Retry.WithLogger(a.Logger).Do(ctx, a.Client, "elevenlabs", func() (*http.Request, error) {
 		r, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
